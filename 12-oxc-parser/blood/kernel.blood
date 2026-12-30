@@ -1,0 +1,70 @@
+namespace bench_kernel;
+
+priv const P: u64 = 0x100000001b3u64
+priv const FNV0: u64 = 0xcbf29ce484222325u64
+priv const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * P
+}
+
+@overflow(wrap)
+priv fn step_outer(h: u64, payload: u64, seed: u64, idx: u64) -> u64 {
+    (h * P) ^ (payload ^ seed ^ idx)
+}
+
+priv fn stmt_tag(kind: oxc_parser.StmtKind) -> u64 {
+    match kind {
+        .ImportDecl { .. } => 1u64,
+        .ExportNamedDecl { .. } => 2u64,
+        .FuncDecl(_) => 3u64,
+        .ClassDecl(_) => 4u64,
+        .VarDecl { .. } => 5u64,
+        .TsInterfaceDecl { .. } => 6u64,
+        .TsTypeAliasDecl { .. } => 7u64,
+        .Expr(_) => 8u64,
+        _ => 9u64,
+    }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let src: str = std.text.from_utf8_slice(data) catch { _ => return REJECTED }
+    let res = oxc_parser.parse(src, .Tsx)
+    if !res.is_ok() {
+        return REJECTED
+    }
+    let h: u64 = FNV0
+    let body = res.program.body
+    h = mix(h, body.len())
+    for i in 0u64..body.len() {
+        let st = res.arena.stmt(body[i])
+        h = mix(h, stmt_tag(st.kind))
+        h = mix(h, st.span.start)
+        h = mix(h, st.span.end)
+    }
+    h
+}
+
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let seed64: u64 = seed.to_u64()
+    let n: u64 = iters.to_u64()
+    for i in 0u64..n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = step_outer(h, payload, seed64, i)
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let sample: str = "import { foo } from './bar';\nimport type { Baz } from './baz';\ninterface Item { id: string; score: number }\ntype Kind = 'a' | 'b';\nexport interface Props { title: string; items: readonly Item[] }\nexport type State = { count: number; label: `p_$${number}` };\nclass Svc { #x: number = 1; async run(n: number): Promise<number> { return this.#x + n; } }\nasync function calc<T extends Item>(xs: readonly T[]): Promise<number> { let s = 0; for (const x of xs) { s += await Promise.resolve(x.score); } return s; }\nconst View = ({ title }: Props): JSX.Element => (<section data-testid=\"v\"><h1>{title}</h1><><span /></></section>);\nexport const go = async (xs: readonly Item[]): Promise<number> => calc(xs);\nexport { View, Svc };\nenum Flag { Off = 0, On = 1 }\nfoo(View, Flag.On);\n"
+    let bytes: Vec<u8> = std.bytes.of_str(sample)
+    let cs: u64 = one_call(bytes)
+    assert(cs != REJECTED)
+    let r1: u64 = run_kernel(bytes, 0u32, 1u32)
+    assert(r1 == cs)
+}

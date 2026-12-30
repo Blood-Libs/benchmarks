@@ -1,0 +1,160 @@
+namespace bench_kernel;
+
+priv const P: u64 = 0x100000001b3u64
+priv const FNV0: u64 = 0xcbf29ce484222325u64
+priv const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * P
+}
+
+@overflow(wrap)
+priv fn outer_step(h: u64, payload: u64, seed: u64, i: u64) -> u64 {
+    (h * P) ^ (payload ^ seed ^ i)
+}
+
+priv fn count_set_expr(se: sqlparser.SetExpr) -> u64 {
+    match se {
+        .Select(sel) => sel.view().projection.len(),
+        .Query(q) => count_set_expr(q.view().body.view()),
+        .SetOperation { left, right, .. } => count_set_expr(left.view()) + count_set_expr(right.view()),
+        .Values(rows) => rows.len(),
+    }
+}
+
+priv fn fold_statement(h_in: u64, stmt: sqlparser.Statement) -> u64 {
+    let h: u64 = h_in
+    match stmt {
+        .Query(q) => {
+            let qv: view sqlparser.Query = q.view()
+            h = mix(h, 1u64)
+            let cte_cnt: u64 = if qv.with is .Some(w) { w.cte_tables.len() } else { 0u64 }
+            h = mix(h, cte_cnt)
+            h = mix(h, count_set_expr(qv.body.view()))
+        },
+        .Insert(ins) => {
+            h = mix(h, 2u64)
+            h = mix(h, ins.columns.len())
+            h = mix(h, ins.returning.len())
+        },
+        .Update(upd) => {
+            h = mix(h, 3u64)
+            h = mix(h, upd.assignments.len())
+            h = mix(h, upd.returning.len())
+        },
+        .Delete(del) => {
+            h = mix(h, 4u64)
+            h = mix(h, del.returning.len())
+        },
+        .CreateTable(ct) => {
+            h = mix(h, 5u64)
+            h = mix(h, ct.columns.len())
+            h = mix(h, ct.constraints.len())
+        },
+        .CreateIndex(_) => {
+            h = mix(h, 6u64)
+        },
+        .AlterTable(_) => {
+            h = mix(h, 7u64)
+        },
+        .Drop(_) => {
+            h = mix(h, 8u64)
+        },
+        .CreateView(_) => {
+            h = mix(h, 9u64)
+        },
+        .StartTransaction(_) => {
+            h = mix(h, 10u64)
+        },
+        .Commit(_) => {
+            h = mix(h, 11u64)
+        },
+        .Rollback(_) => {
+            h = mix(h, 12u64)
+        },
+        .Savepoint { .. } => {
+            h = mix(h, 13u64)
+        },
+        .ReleaseSavepoint { .. } => {
+            h = mix(h, 14u64)
+        },
+        .Explain(_) => {
+            h = mix(h, 15u64)
+        },
+    }
+    h
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return REJECTED
+    }
+
+    let h: u64 = FNV0
+    let query_count: u64 = 0u64
+    let start: u64 = 0u64
+    let pos: u64 = 0u64
+
+    while pos <= n {
+        let is_sep: bool = if pos == n { true } else { data[pos] == 0u8 }
+        if is_sep {
+            if pos > start {
+                let sql: str = std.text.from_utf8_slice(data[start..pos]) catch {
+                    std.Malformed { .. } => return REJECTED,
+                }
+                let stmts: Vec<sqlparser.Statement> = sqlparser.parse_sql(.PostgreSql, sql) catch {
+                    _ => return REJECTED,
+                }
+                h = mix(h, stmts.len())
+                for stmt in stmts {
+                    h = fold_statement(h, stmt)
+                }
+                query_count += 1u64
+            }
+            start = pos + 1u64
+        }
+        pos += 1u64
+    }
+
+    if query_count == 0u64 {
+        return REJECTED
+    }
+    h = mix(h, query_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let s: u64 = seed.to_u64()
+    let n: u64 = iters.to_u64()
+    for i in 0u64..n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = outer_step(h, payload, s, i)
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("WITH c AS (SELECT id FROM t1 WHERE active = true) SELECT c.id, COUNT(*) AS n FROM c JOIN t2 ON c.id = t2.id GROUP BY c.id HAVING COUNT(*) > 1 ORDER BY n DESC LIMIT 10")
+    buf.push_byte(0u8)
+    buf.push_str("INSERT INTO users (email, name) VALUES ('a@b.com', 'Ana') ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name RETURNING id")
+    buf.push_byte(0u8)
+    buf.push_str("UPDATE orders AS o SET status = 'paid' FROM payments AS p WHERE o.id = p.order_id RETURNING o.id")
+    buf.push_byte(0u8)
+    buf.push_str("DELETE FROM sessions WHERE expires_at < NOW() RETURNING id")
+    buf.push_byte(0u8)
+    buf.push_str("CREATE TABLE IF NOT EXISTS items (id BIGSERIAL PRIMARY KEY, price NUMERIC(12, 2) NOT NULL DEFAULT 0.00)")
+
+    let sample: [u8] = buf.view_of()
+    let cs1: u64 = one_call(sample)
+    assert cs1 != REJECTED
+    assert run_kernel(sample, 0u32, 1u32) == cs1
+    let empty: [u8] = ""
+    assert one_call(empty) == REJECTED
+}

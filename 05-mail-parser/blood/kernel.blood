@@ -1,0 +1,124 @@
+namespace bench_kernel;
+
+priv const P: u64 = 0x100000001b3u64
+priv const FNV0: u64 = 0xcbf29ce484222325u64
+priv const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * P
+}
+
+@overflow(wrap)
+priv fn fold_bytes(h: u64, bs: [u8]) -> u64 {
+    let acc: u64 = h
+    for b in bs {
+        acc = (acc ^ b.to_u64()) * P
+    }
+    acc
+}
+
+@overflow(wrap)
+priv fn fold_str(h: u64, s: str) -> u64 {
+    let bs: [u8] = s
+    let acc: u64 = mix(h, bs.len())
+    fold_bytes(acc, bs)
+}
+
+@overflow(wrap)
+priv fn outer_step(h: u64, payload: u64, seed: u64, i: u64) -> u64 {
+    (h * P) ^ (payload ^ seed ^ i)
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return REJECTED
+    }
+    let parser: mail_parser.MessageParser = mail_parser.MessageParser.new()
+    let h: u64 = FNV0
+    let count: u64 = 0u64
+    let start: u64 = 0u64
+    let pos: u64 = 0u64
+
+    while pos <= n {
+        let is_sep: bool = if pos == n { true } else { data[pos] == 0u8 }
+        if is_sep {
+            if pos > start {
+                let raw_email: [u8] = data[start..pos]
+                let .Some(msg) = parser.parse(raw_email) else {
+                    return REJECTED
+                }
+                let subj: str = msg.subject() ?? ""
+                h = fold_str(h, subj)
+
+                let from_cnt: u64 = if msg.from() is .Some(al) {
+                    al.mailboxes().len()
+                } else {
+                    0u64
+                }
+                h = mix(h, from_cnt)
+
+                let to_cnt: u64 = if msg.to() is .Some(al) {
+                    al.mailboxes().len()
+                } else {
+                    0u64
+                }
+                h = mix(h, to_cnt)
+
+                let mid: str = msg.message_id() ?? ""
+                h = fold_str(h, mid)
+
+                let bt: str = msg.body_text() ?? ""
+                h = fold_str(h, bt)
+
+                let bh: str = msg.body_html() ?? ""
+                h = fold_str(h, bh)
+
+                let atts: Vec<mail_parser.MessagePart> = msg.attachments()
+                h = mix(h, atts.len())
+                for att in atts {
+                    let dec: Vec<u8> = msg.part_decoded(att.id)
+                    let dec_view: [u8] = dec.view_of()
+                    h = mix(h, dec_view.len())
+                    h = fold_bytes(h, dec_view)
+                }
+
+                count += 1u64
+            }
+            start = pos + 1u64
+        }
+        pos += 1u64
+    }
+
+    if count == 0u64 {
+        return REJECTED
+    }
+    h = mix(h, count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let s: u64 = seed.to_u64()
+    let n: u64 = iters.to_u64()
+    for i in 0u64..n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = outer_step(h, payload, s, i)
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let sample_str: str = "From: =?UTF-8?Q?Jo=C3=A3o?= <joao@example.com>\r\nTo: \"Ana\" <ana@example.com>,\r\n \"Bob\" <bob@example.com>\r\nMessage-ID: <smoke-1@example.org>\r\nSubject: =?UTF-8?B?UmVsYXTDs3Jpbw==?= #1\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"mix1\"\r\n\r\n--mix1\r\nContent-Type: multipart/alternative; boundary=\"alt1\"\r\n\r\n--alt1\r\nContent-Type: text/plain; charset=\"utf-8\"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nOl=C3=A1 mundo=3D1\r\n--alt1\r\nContent-Type: text/html; charset=\"utf-8\"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n<p>Ol=C3=A1</p>\r\n--alt1--\r\n--mix1\r\nContent-Type: application/pdf; name=\"a.pdf\"\r\nContent-Disposition: attachment; filename=\"a.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--mix1--\r\n"
+    let sample: [u8] = sample_str
+    let cs1: u64 = one_call(sample)
+    assert cs1 != REJECTED
+    let cs2: u64 = run_kernel(sample, 0u32, 1u32)
+    assert cs2 == cs1
+    let empty: [u8] = ""
+    assert one_call(empty) == REJECTED
+}

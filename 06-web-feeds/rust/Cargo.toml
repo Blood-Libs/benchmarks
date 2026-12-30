@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[lib]
+name = "bench_rust"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+feed-rs = { path = "../../../06-web-feeds/_upstream/feed-rs/feed-rs", default-features = false }
+texting_robots = { path = "../../../06-web-feeds/_upstream/texting_robots" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

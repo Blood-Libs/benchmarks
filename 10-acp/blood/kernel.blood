@@ -1,0 +1,600 @@
+namespace bench_kernel;
+
+priv const P: u64 = 0x0100_0000_01b3u64
+priv const FNV0: u64 = 0xcbf2_9ce4_8422_2325u64
+pub const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+// Method codes for request -> response correlation
+priv const M_INITIALIZE: u8 = 1u8
+priv const M_SESSION_NEW: u8 = 2u8
+priv const M_SESSION_PROMPT: u8 = 3u8
+priv const M_FS_READ: u8 = 4u8
+priv const M_REQ_PERM: u8 = 5u8
+
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * P
+}
+
+@overflow(wrap)
+priv fn fold_bytes(h: u64, bs: [u8]) -> u64 {
+    let acc: u64 = h
+    for i in 0u64..bs.len() {
+        acc = (acc ^ bs[i].to_u64()) * P
+    }
+    acc
+}
+
+@overflow(wrap)
+priv fn i64_bits(v: i64) -> u64 {
+    if v >= 0i64 {
+        v.to_u64()
+    } else {
+        let mag: u64 = (-(v + 1i64)).to_u64()
+        0xffff_ffff_ffff_ffffu64 - mag
+    }
+}
+
+priv fn fold_str(h: u64, s: str) -> u64 {
+    let bs: [u8] = s
+    mix(fold_bytes(h, bs), bs.len())
+}
+
+priv fn fold_opt_str(h: u64, s: Option<str>) -> u64 {
+    match s {
+        .Some(v) => fold_str(mix(h, 1u64), v),
+        .None => mix(h, 0u64),
+    }
+}
+
+priv fn fold_bool(h: u64, b: bool) -> u64 {
+    mix(h, if b { 1u64 } else { 0u64 })
+}
+
+priv fn fold_id(h: u64, id: jsonrpc.Id) -> u64 {
+    match id {
+        .Int { value } => mix(mix(h, 1u64), i64_bits(value)),
+        .Str { value } => fold_str(mix(h, 2u64), value),
+        .Null => mix(h, 3u64),
+    }
+}
+
+priv fn fold_content_block(h: u64, cb: acp.ContentBlock) -> u64 {
+    match cb {
+        .Text(tc) => fold_str(mix(h, 1u64), tc.text),
+        .ResourceLink(rl) => fold_str(fold_str(mix(h, 2u64), rl.name), rl.uri),
+        .Resource(er) => match er.resource {
+            .Text(t) => fold_str(fold_str(mix(h, 3u64), t.uri), t.text),
+            .Blob(b) => fold_str(fold_str(mix(h, 4u64), b.uri), b.blob),
+        },
+        .Image(ic) => fold_str(fold_str(mix(h, 5u64), ic.mime_type), ic.data),
+        .Audio(ac) => fold_str(fold_str(mix(h, 6u64), ac.mime_type), ac.data),
+    }
+}
+
+priv fn tool_kind_code(k: acp.ToolKind) -> u64 {
+    match k {
+        .Read => 1u64,
+        .Edit => 2u64,
+        .Delete => 3u64,
+        .Move => 4u64,
+        .Search => 5u64,
+        .Execute => 6u64,
+        .Think => 7u64,
+        .Fetch => 8u64,
+        .SwitchMode => 9u64,
+        .Other => 10u64,
+    }
+}
+
+priv fn tool_status_code(s: acp.ToolCallStatus) -> u64 {
+    match s {
+        .Pending => 1u64,
+        .InProgress => 2u64,
+        .Completed => 3u64,
+        .Failed => 4u64,
+    }
+}
+
+priv fn fold_opt_tool_status(h: u64, s: Option<acp.ToolCallStatus>) -> u64 {
+    match s {
+        .Some(v) => mix(mix(h, 1u64), tool_status_code(v)),
+        .None => mix(h, 0u64),
+    }
+}
+
+priv fn fold_tool_content(h: u64, tc: acp.ToolCallContent) -> u64 {
+    match tc {
+        .Content(b) => fold_content_block(mix(h, 1u64), b.content),
+        .Diff(d) => fold_str(fold_opt_str(fold_str(mix(h, 2u64), d.path), d.old_text), d.new_text),
+        .Terminal(t) => fold_str(mix(h, 3u64), t.terminal_id),
+        .Session(s) => fold_str(mix(h, 4u64), s.session_id),
+    }
+}
+
+priv fn fold_tool_locations(h: u64, locs: [acp.ToolCallLocation]) -> u64 {
+    let acc: u64 = mix(h, locs.len())
+    for i in 0u64..locs.len() {
+        acc = fold_str(acc, locs[i].path)
+        let line: u64 = match locs[i].line {
+            .Some(l) => l.to_u64(),
+            .None => 0u64,
+        }
+        acc = mix(acc, line)
+    }
+    acc
+}
+
+priv fn stop_reason_code(r: acp.StopReason) -> u64 {
+    match r {
+        .EndTurn => 1u64,
+        .MaxTokens => 2u64,
+        .MaxTurnRequests => 3u64,
+        .Refusal => 4u64,
+        .Cancelled => 5u64,
+    }
+}
+
+priv fn perm_kind_code(k: acp.PermissionOptionKind) -> u64 {
+    match k {
+        .AllowOnce => 1u64,
+        .AllowAlways => 2u64,
+        .RejectOnce => 3u64,
+        .RejectAlways => 4u64,
+    }
+}
+
+priv fn plan_prio_code(p: acp.PlanEntryPriority) -> u64 {
+    match p {
+        .High => 1u64,
+        .Medium => 2u64,
+        .Low => 3u64,
+    }
+}
+
+priv fn plan_status_code(s: acp.PlanEntryStatus) -> u64 {
+    match s {
+        .Pending => 1u64,
+        .InProgress => 2u64,
+        .Completed => 3u64,
+    }
+}
+
+priv fn hash_client_request(id: jsonrpc.Id, req: acp.ClientRequest) -> Option<u64> {
+    let h: u64 = fold_id(FNV0, id)
+    match req {
+        .Initialize(r) => {
+            h = mix(h, 10u64)
+            h = mix(h, r.protocol_version.as_u16().to_u64())
+            h = fold_bool(h, r.client_capabilities.fs.read_text_file)
+            h = fold_bool(h, r.client_capabilities.fs.write_text_file)
+            h = fold_bool(h, r.client_capabilities.terminal)
+            match r.client_info {
+                .Some(info) => {
+                    h = mix(h, 1u64)
+                    h = fold_str(h, info.name)
+                    h = fold_str(h, info.version)
+                }
+                .None => { h = mix(h, 0u64) }
+            }
+            .Some(h)
+        }
+        .NewSession(r) => {
+            h = mix(h, 20u64)
+            h = fold_str(h, r.cwd)
+            h = mix(h, r.mcp_servers.len())
+            .Some(h)
+        }
+        .Prompt(r) => {
+            h = mix(h, 30u64)
+            h = fold_str(h, r.session_id)
+            h = mix(h, r.prompt.len())
+            for i in 0u64..r.prompt.len() {
+                h = fold_content_block(h, r.prompt[i])
+            }
+            .Some(h)
+        }
+        _ => .None,
+    }
+}
+
+priv fn hash_agent_request(id: jsonrpc.Id, req: acp.AgentRequest) -> Option<u64> {
+    let h: u64 = fold_id(FNV0, id)
+    match req {
+        .ReadTextFile(r) => {
+            h = mix(h, 40u64)
+            h = fold_str(h, r.session_id)
+            h = fold_str(h, r.path)
+            h = mix(h, match r.line { .Some(v) => v.to_u64(), .None => 0u64 })
+            h = mix(h, match r.limit { .Some(v) => v.to_u64(), .None => 0u64 })
+            .Some(h)
+        }
+        .RequestPermission(r) => {
+            h = mix(h, 50u64)
+            h = fold_str(h, r.session_id)
+            h = fold_str(h, r.tool_call.tool_call_id)
+            h = fold_opt_str(h, r.tool_call.fields.title)
+            h = fold_opt_tool_status(h, r.tool_call.fields.status)
+            h = mix(h, r.options.len())
+            for i in 0u64..r.options.len() {
+                h = fold_str(h, r.options[i].option_id)
+                h = fold_str(h, r.options[i].name)
+                h = mix(h, perm_kind_code(r.options[i].kind))
+            }
+            .Some(h)
+        }
+        _ => .None,
+    }
+}
+
+priv fn hash_agent_response(id: jsonrpc.Id, resp: acp.AgentResponse) -> Option<u64> {
+    let h: u64 = fold_id(FNV0, id)
+    match resp {
+        .Initialize(r) => {
+            h = mix(h, 11u64)
+            h = mix(h, r.protocol_version.as_u16().to_u64())
+            h = fold_bool(h, r.agent_capabilities.load_session)
+            h = fold_bool(h, r.agent_capabilities.prompt_capabilities.embedded_context)
+            match r.agent_info {
+                .Some(info) => {
+                    h = mix(h, 1u64)
+                    h = fold_str(h, info.name)
+                    h = fold_str(h, info.version)
+                }
+                .None => { h = mix(h, 0u64) }
+            }
+            .Some(h)
+        }
+        .NewSession(r) => {
+            h = mix(h, 21u64)
+            h = fold_str(h, r.session_id)
+            match r.modes {
+                .Some(ms) => {
+                    h = mix(h, 1u64)
+                    h = fold_str(h, ms.current_mode_id)
+                    h = mix(h, ms.available_modes.len())
+                }
+                .None => { h = mix(h, 0u64) }
+            }
+            .Some(h)
+        }
+        .Prompt(r) => {
+            h = mix(h, 31u64)
+            h = mix(h, stop_reason_code(r.stop_reason))
+            .Some(h)
+        }
+        _ => .None,
+    }
+}
+
+priv fn hash_client_response(id: jsonrpc.Id, resp: acp.ClientResponse) -> Option<u64> {
+    let h: u64 = fold_id(FNV0, id)
+    match resp {
+        .ReadTextFile(r) => {
+            h = mix(h, 41u64)
+            h = fold_str(h, r.content)
+            .Some(h)
+        }
+        .RequestPermission(r) => {
+            h = mix(h, 51u64)
+            match r.outcome {
+                .Cancelled => { h = mix(h, 1u64) }
+                .Selected(sel) => {
+                    h = mix(h, 2u64)
+                    h = fold_str(h, sel.option_id)
+                }
+            }
+            .Some(h)
+        }
+        _ => .None,
+    }
+}
+
+priv fn hash_agent_notification(note: acp.AgentNotification) -> Option<u64> {
+    match note {
+        .SessionUpdate(sn) => {
+            let h: u64 = mix(FNV0, 60u64)
+            h = fold_str(h, sn.session_id)
+            match sn.update {
+                .AgentMessageChunk(chunk) => {
+                    h = mix(h, 1u64)
+                    h = fold_opt_str(h, chunk.message_id)
+                    h = fold_content_block(h, chunk.content)
+                }
+                .ToolCall(tc) => {
+                    h = mix(h, 2u64)
+                    h = fold_str(h, tc.tool_call_id)
+                    h = fold_str(h, tc.title)
+                    h = mix(h, tool_kind_code(tc.kind))
+                    h = mix(h, tool_status_code(tc.status))
+                    h = fold_tool_locations(h, tc.locations)
+                    h = mix(h, tc.content.len())
+                    for i in 0u64..tc.content.len() {
+                        h = fold_tool_content(h, tc.content[i])
+                    }
+                }
+                .ToolCallUpdate(u) => {
+                    h = mix(h, 3u64)
+                    h = fold_str(h, u.tool_call_id)
+                    h = fold_opt_str(h, u.fields.title)
+                    h = fold_opt_tool_status(h, u.fields.status)
+                    match u.fields.content {
+                        .None => { h = mix(h, 0u64) }
+                        .Some(cs) => {
+                            h = mix(mix(h, 1u64), cs.len())
+                            for i in 0u64..cs.len() {
+                                h = fold_tool_content(h, cs[i])
+                            }
+                        }
+                    }
+                }
+                .Plan(p) => {
+                    h = mix(h, 4u64)
+                    h = mix(h, p.entries.len())
+                    for i in 0u64..p.entries.len() {
+                        h = fold_str(h, p.entries[i].content)
+                        h = mix(h, plan_prio_code(p.entries[i].priority))
+                        h = mix(h, plan_status_code(p.entries[i].status))
+                    }
+                }
+                _ => return .None,
+            }
+            .Some(h)
+        }
+        _ => .None,
+    }
+}
+
+priv fn method_code_to_str(code: u8) -> str {
+    if code == M_INITIALIZE { return acp.METHOD_INITIALIZE }
+    if code == M_SESSION_NEW { return acp.METHOD_SESSION_NEW }
+    if code == M_SESSION_PROMPT { return acp.METHOD_SESSION_PROMPT }
+    if code == M_FS_READ { return acp.METHOD_FS_READ_TEXT_FILE }
+    acp.METHOD_SESSION_REQUEST_PERMISSION
+}
+
+priv fn record_pending(
+    mut pending_int: Map<i64, u8>,
+    mut pending_str: Map<str, u8>,
+    id: jsonrpc.Id,
+    code: u8,
+) {
+    match id {
+        .Int { value } => pending_int.insert(value, code),
+        .Str { value } => pending_str.insert(value.clone(), code),
+        .Null => (),
+    }
+}
+
+priv fn take_pending(
+    mut pending_int: Map<i64, u8>,
+    mut pending_str: Map<str, u8>,
+    id: jsonrpc.Id,
+) -> Option<u8> {
+    match id {
+        .Int { value } => pending_int.remove(value),
+        .Str { value } => pending_str.remove(value),
+        .Null => .None,
+    }
+}
+
+priv fn process_line(
+    line: [u8],
+    opts: jsonrpc.Options,
+    mut pending_int: Map<i64, u8>,
+    mut pending_str: Map<str, u8>,
+    mut rt_buf: std.bytes.Bytes,
+) -> Option<u64> {
+    let msg: jsonrpc.Message = jsonrpc.parse_message_bytes_with(line, opts) catch {
+        _ => return .None,
+    }
+    rt_buf.clear()
+    match move msg {
+        .Request(req) => {
+            let id: jsonrpc.Id = req.id.clone()
+            let m: str = req.method.clone()
+            if m == acp.METHOD_INITIALIZE || m == acp.METHOD_SESSION_NEW || m == acp.METHOD_SESSION_PROMPT {
+                let code: u8 = if m == acp.METHOD_INITIALIZE {
+                    M_INITIALIZE
+                } else if m == acp.METHOD_SESSION_NEW {
+                    M_SESSION_NEW
+                } else {
+                    M_SESSION_PROMPT
+                }
+                let typed: acp.ClientRequest = acp.decode_client_request(req) catch {
+                    _ => return .None,
+                }
+                let .Some(h1) = hash_client_request(id, typed) else { return .None }
+                acp.encode_client_request_into(id, typed, mut rt_buf) catch {
+                    _ => return .None,
+                }
+                let rt_msg: jsonrpc.Message = jsonrpc.parse_message_bytes_with(rt_buf.view_of(), opts) catch {
+                    _ => return .None,
+                }
+                let .Request(rt_req) = move rt_msg else { return .None }
+                let rt_id: jsonrpc.Id = rt_req.id.clone()
+                let rt_typed: acp.ClientRequest = acp.decode_client_request(rt_req) catch {
+                    _ => return .None,
+                }
+                let .Some(h2) = hash_client_request(rt_id, rt_typed) else { return .None }
+                if h1 != h2 { return .None }
+                record_pending(mut pending_int, mut pending_str, id, code)
+                .Some(h2)
+            } else if m == acp.METHOD_FS_READ_TEXT_FILE || m == acp.METHOD_SESSION_REQUEST_PERMISSION {
+                let code: u8 = if m == acp.METHOD_FS_READ_TEXT_FILE { M_FS_READ } else { M_REQ_PERM }
+                let typed: acp.AgentRequest = acp.decode_agent_request(req) catch {
+                    _ => return .None,
+                }
+                let .Some(h1) = hash_agent_request(id, typed) else { return .None }
+                acp.encode_agent_request_into(id, typed, mut rt_buf) catch {
+                    _ => return .None,
+                }
+                let rt_msg: jsonrpc.Message = jsonrpc.parse_message_bytes_with(rt_buf.view_of(), opts) catch {
+                    _ => return .None,
+                }
+                let .Request(rt_req) = move rt_msg else { return .None }
+                let rt_id: jsonrpc.Id = rt_req.id.clone()
+                let rt_typed: acp.AgentRequest = acp.decode_agent_request(rt_req) catch {
+                    _ => return .None,
+                }
+                let .Some(h2) = hash_agent_request(rt_id, rt_typed) else { return .None }
+                if h1 != h2 { return .None }
+                record_pending(mut pending_int, mut pending_str, id, code)
+                .Some(h2)
+            } else {
+                .None
+            }
+        }
+        .Notification(note) => {
+            let typed: acp.AgentNotification = acp.decode_agent_notification(note) catch {
+                _ => return .None,
+            }
+            let .Some(h1) = hash_agent_notification(typed) else { return .None }
+            acp.encode_agent_notification_into(typed, mut rt_buf) catch {
+                _ => return .None,
+            }
+            let rt_msg: jsonrpc.Message = jsonrpc.parse_message_bytes_with(rt_buf.view_of(), opts) catch {
+                _ => return .None,
+            }
+            let .Notification(rt_note) = move rt_msg else { return .None }
+            let rt_typed: acp.AgentNotification = acp.decode_agent_notification(rt_note) catch {
+                _ => return .None,
+            }
+            let .Some(h2) = hash_agent_notification(rt_typed) else { return .None }
+            if h1 != h2 { return .None }
+            .Some(h2)
+        }
+        .Response(resp) => {
+            let id: jsonrpc.Id = resp.id.clone()
+            let .Some(code) = take_pending(mut pending_int, mut pending_str, id) else {
+                return .None
+            }
+            let method: str = method_code_to_str(code)
+            let .Result { raw } = move resp.outcome else { return .None }
+            let raw_bytes: [u8] = raw
+            if code == M_INITIALIZE || code == M_SESSION_NEW || code == M_SESSION_PROMPT {
+                let typed: acp.AgentResponse = acp.decode_agent_response(method, raw_bytes) catch {
+                    _ => return .None,
+                }
+                let .Some(h1) = hash_agent_response(id, typed) else { return .None }
+                acp.encode_agent_response_into(id, typed, mut rt_buf) catch {
+                    _ => return .None,
+                }
+                let rt_msg: jsonrpc.Message = jsonrpc.parse_message_bytes_with(rt_buf.view_of(), opts) catch {
+                    _ => return .None,
+                }
+                let .Response(rt_resp) = move rt_msg else { return .None }
+                let rt_id: jsonrpc.Id = rt_resp.id.clone()
+                let .Result { raw: rt_raw } = move rt_resp.outcome else { return .None }
+                let rt_bytes: [u8] = rt_raw
+                let rt_typed: acp.AgentResponse = acp.decode_agent_response(method, rt_bytes) catch {
+                    _ => return .None,
+                }
+                let .Some(h2) = hash_agent_response(rt_id, rt_typed) else { return .None }
+                if h1 != h2 { return .None }
+                .Some(h2)
+            } else {
+                let typed: acp.ClientResponse = acp.decode_client_response(method, raw_bytes) catch {
+                    _ => return .None,
+                }
+                let .Some(h1) = hash_client_response(id, typed) else { return .None }
+                acp.encode_client_response_into(id, typed, mut rt_buf) catch {
+                    _ => return .None,
+                }
+                let rt_msg: jsonrpc.Message = jsonrpc.parse_message_bytes_with(rt_buf.view_of(), opts) catch {
+                    _ => return .None,
+                }
+                let .Response(rt_resp) = move rt_msg else { return .None }
+                let rt_id: jsonrpc.Id = rt_resp.id.clone()
+                let .Result { raw: rt_raw } = move rt_resp.outcome else { return .None }
+                let rt_bytes: [u8] = rt_raw
+                let rt_typed: acp.ClientResponse = acp.decode_client_response(method, rt_bytes) catch {
+                    _ => return .None,
+                }
+                let .Some(h2) = hash_client_response(rt_id, rt_typed) else { return .None }
+                if h1 != h2 { return .None }
+                .Some(h2)
+            }
+        }
+    }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    if data.len() == 0u64 {
+        return REJECTED
+    }
+    let framer: acp.LineFramer = acp.LineFramer.new(1_048_576u64) catch {
+        _ => return REJECTED,
+    }
+    let opts: jsonrpc.Options = jsonrpc.Options {
+        max_payload_bytes: 1_048_576u64,
+        max_batch_len: 0u64,
+    }
+    let pending_int: Map<i64, u8> = Map.new<i64, u8>()
+    let pending_str: Map<str, u8> = Map.new<str, u8>()
+    let line_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    let rt_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+
+    let h: u64 = FNV0
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+
+    while pos < data.len() {
+        let step: acp.LineFramer.Step = framer.feed(data[pos..data.len()], mut line_buf)
+        match step {
+            .Line { consumed } => {
+                pos += consumed
+                let .Some(lh) = process_line(line_buf.view_of(), opts, mut pending_int, mut pending_str, mut rt_buf) else {
+                    return REJECTED
+                }
+                h = mix(h, lh)
+                count += 1u64
+            }
+            .TooLong { .. } => return REJECTED,
+            .NeedMore => {
+                pos = data.len()
+            }
+        }
+    }
+
+    match framer.finish_into(mut line_buf) {
+        .Line => {
+            let .Some(lh) = process_line(line_buf.view_of(), opts, mut pending_int, mut pending_str, mut rt_buf) else {
+                return REJECTED
+            }
+            h = mix(h, lh)
+            count += 1u64
+        }
+        .TooLong => return REJECTED,
+        .Empty => (),
+    }
+
+    if count == 0u64 {
+        return REJECTED
+    }
+    h = mix(h, count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let seed64: u64 = seed.to_u64()
+    for i in 0u64..iters.to_u64() {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * P) ^ (payload ^ seed64 ^ i)
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let sample: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,\"writeTextFile\":false},\"terminal\":true},\"clientInfo\":{\"name\":\"ide\",\"version\":\"1.0\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":false,\"audio\":false,\"embeddedContext\":true}},\"authMethods\":[],\"agentInfo\":{\"name\":\"agent\",\"version\":\"0.26\"}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m1\",\"content\":{\"type\":\"text\",\"text\":\"hello acp\"}}}}\n"
+    let bytes: [u8] = sample
+    let cs: u64 = one_call(bytes)
+    assert cs != REJECTED
+    assert run_kernel(bytes, 0u32, 1u32) == cs
+    assert run_kernel(bytes, 3u32, 2u32) != REJECTED
+}

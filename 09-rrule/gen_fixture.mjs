@@ -1,0 +1,103 @@
+#!/usr/bin/env node
+// Deterministic fixture generator for 09-rrule benchmark.
+// Produces 36 RFC 5545 RRuleSet blocks separated by NUL (0x00).
+// All rules avoid known rrule-rs 0.14 quirks (Jan BYWEEKNO spillover,
+// mixed plain+ordinal BYDAY, duplicate RDATE/RRULE timestamps, pre-2019 Sao_Paulo DST)
+// so Blood `rrule` and Rust `rrule` 0.14 produce bit-for-bit identical UTC timestamps.
+
+import { writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const OUT = join(HERE, 'fixture.bin');
+
+const BLOCKS = [
+  // --- DAILY (UTC + IANA + EXDATE/RDATE + INTERVAL + COUNT + UNTIL) ---
+  // 1. Daily UTC with COUNT=200
+  'DTSTART:20240101T090000Z\nRRULE:FREQ=DAILY;COUNT=200',
+  // 2. Daily interval 3 UTC with UNTIL
+  'DTSTART:20240105T143000Z\nRRULE:FREQ=DAILY;INTERVAL=3;UNTIL=20250820T143000Z',
+  // 3. Daily with BYDAY weekdays + EXDATE + RDATE (RDATE on Saturday/distinct time)
+  'DTSTART:20240201T080000Z\nRRULE:FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR;COUNT=180\nEXDATE:20240205T080000Z,20240219T080000Z,20240301T080000Z\nRDATE:20240203T110000Z,20240217T110000Z',
+  // 4. Daily America/New_York crossing spring & fall DST (2024)
+  'DTSTART;TZID=America/New_York:20240115T090000\nRRULE:FREQ=DAILY;INTERVAL=2;COUNT=200',
+  // 5. Daily Europe/Berlin crossing spring & fall DST (2024) with EXDATE
+  'DTSTART;TZID=Europe/Berlin:20240210T100000\nRRULE:FREQ=DAILY;INTERVAL=2;COUNT=180\nEXDATE;TZID=Europe/Berlin:20240331T100000,20241027T100000',
+  // 6. Daily America/Sao_Paulo (post-2019 fixed UTC-3) with UNTIL & RDATE at distinct hour
+  'DTSTART;TZID=America/Sao_Paulo:20240301T150000\nRRULE:FREQ=DAILY;INTERVAL=2;UNTIL=20250301T180000Z\nRDATE;TZID=America/Sao_Paulo:20240310T200000,20240615T200000',
+  // 7. Daily America/New_York crossing spring-forward gap (02:22:10 -> 03:22:10 on Mar 10 2024)
+  'DTSTART;TZID=America/New_York:20240301T022210\nRRULE:FREQ=DAILY;COUNT=60',
+  // 8. Daily with BYMONTH filter (Q1 & Q4) and BYHOUR
+  'DTSTART:20240101T090000Z\nRRULE:FREQ=DAILY;BYMONTH=1,2,3,10,11,12;BYHOUR=9,17;COUNT=200',
+  // 9. Daily Europe/Berlin with UNTIL across 2 DST transitions
+  'DTSTART;TZID=Europe/Berlin:20250101T120000\nRRULE:FREQ=DAILY;INTERVAL=3;UNTIL=20260701T120000Z',
+
+  // --- WEEKLY (BYDAY, WKST, INTERVAL, COUNT, UNTIL, EXDATE, RDATE, IANA DST) ---
+  // 10. Weekly MWF UTC
+  'DTSTART:20240101T100000Z\nRRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR;COUNT=200',
+  // 11. Bi-weekly Tue/Thu America/New_York with WKST=SU across multiple DST shifts
+  'DTSTART;TZID=America/New_York:20240102T143000\nRRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=TU,TH;WKST=SU;COUNT=160',
+  // 12. Weekly Europe/Berlin Mon/Wed/Fri with EXDATE and RDATE (distinct Saturday)
+  'DTSTART;TZID=Europe/Berlin:20240205T093000\nRRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR;WKST=MO;COUNT=150\nEXDATE;TZID=Europe/Berlin:20240325T093000,20240401T093000\nRDATE;TZID=Europe/Berlin:20240330T160000,20240413T160000',
+  // 13. Weekly America/Sao_Paulo every 3 weeks with UNTIL
+  'DTSTART;TZID=America/Sao_Paulo:20240107T180000\nRRULE:FREQ=WEEKLY;INTERVAL=3;BYDAY=SU,WE,SA;UNTIL=20280101T000000Z',
+  // 14. Weekly UTC with BYSETPOS (first & last of MO,TU,WE,TH,FR)
+  'DTSTART:20240101T083000Z\nRRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=1,-1;COUNT=180',
+  // 15. Weekly America/New_York weekend schedule with UNTIL + cross-timezone UTC EXDATE
+  'DTSTART;TZID=America/New_York:20240106T110000\nRRULE:FREQ=WEEKLY;BYDAY=SA,SU;UNTIL=20260101T000000Z\nEXDATE:20240106T160000Z,20240706T150000Z',
+  // 16. Weekly Europe/Berlin interval 2 with BYHOUR/BYMINUTE
+  'DTSTART;TZID=Europe/Berlin:20240304T090000\nRRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,TH;BYHOUR=9,15;BYMINUTE=0,30;COUNT=200',
+  // 17. Weekly UTC with BYMONTH seasonal window
+  'DTSTART:20240103T120000Z\nRRULE:FREQ=WEEKLY;BYMONTH=3,4,5,9,10,11;BYDAY=WE,FR;COUNT=160',
+  // 18. Weekly America/Sao_Paulo with 2 disjoint RRULEs + RDATE (distinct time)
+  'DTSTART;TZID=America/Sao_Paulo:20240101T100000\nRRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=80\nRRULE:FREQ=WEEKLY;BYDAY=TH;COUNT=80\nRDATE;TZID=America/Sao_Paulo:20240202T190000,20240503T190000',
+
+  // --- MONTHLY (BYMONTHDAY, negative BYMONTHDAY, BYDAY ordinals, BYSETPOS, IANA DST) ---
+  // 19. Monthly last business day (America/New_York, BYSETPOS=-1)
+  'DTSTART;TZID=America/New_York:20240101T090000\nRRULE:FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;COUNT=120',
+  // 20. Monthly first & last business day (Europe/Berlin, BYSETPOS=1,-1)
+  'DTSTART;TZID=Europe/Berlin:20240101T080000\nRRULE:FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=1,-1;COUNT=160',
+  // 21. Monthly 31st (skips 28/29/30-day months) UTC
+  'DTSTART:20240131T100000Z\nRRULE:FREQ=MONTHLY;BYMONTHDAY=31;COUNT=120',
+  // 22. Monthly last day of month (BYMONTHDAY=-1) crossing leap years
+  'DTSTART:20200131T230000Z\nRRULE:FREQ=MONTHLY;BYMONTHDAY=-1;COUNT=150',
+  // 23. Monthly 1st and 15th with EXDATE + RDATE (day 20)
+  'DTSTART:20240101T120000Z\nRRULE:FREQ=MONTHLY;BYMONTHDAY=1,15;COUNT=160\nEXDATE:20240115T120000Z,20240701T120000Z\nRDATE:20240120T120000Z,20240620T120000Z',
+  // 24. Monthly ordinal BYDAY (2nd Tuesday and last Friday) America/New_York
+  'DTSTART;TZID=America/New_York:20240101T160000\nRRULE:FREQ=MONTHLY;BYDAY=2TU,-1FR;COUNT=140',
+  // 25. Monthly every 2 months on 3rd Wednesday (Europe/Berlin) with UNTIL
+  'DTSTART;TZID=Europe/Berlin:20240117T140000\nRRULE:FREQ=MONTHLY;INTERVAL=2;BYDAY=3WE;UNTIL=20400101T000000Z',
+  // 26. Monthly America/Sao_Paulo BYMONTHDAY=5,10,20,-1
+  'DTSTART;TZID=America/Sao_Paulo:20240105T090000\nRRULE:FREQ=MONTHLY;BYMONTHDAY=5,10,20,-1;COUNT=180',
+  // 27. Monthly Friday the 13th (BYMONTHDAY=13;BYDAY=FR) UTC
+  'DTSTART:20200101T130000Z\nRRULE:FREQ=MONTHLY;BYMONTHDAY=13;BYDAY=FR;COUNT=60',
+
+  // --- YEARLY (leap years, BYWEEKNO safe weeks, BYYEARDAY, BYMONTH+BYDAY, BYSETPOS) ---
+  // 28. Yearly Feb 29 leap-day cadence starting 1996 (hits 2000 divisible by 400!)
+  'DTSTART:19960229T120000Z\nRRULE:FREQ=YEARLY;COUNT=25',
+  // 29. Yearly BYWEEKNO (mid-year ISO weeks without Jan spillover) with BYDAY=MO,FR
+  'DTSTART:20200106T090000Z\nRRULE:FREQ=YEARLY;BYWEEKNO=10,20,30,40;BYDAY=MO,FR;WKST=MO;COUNT=160',
+  // 30. Yearly BYWEEKNO America/New_York across summer/winter DST
+  'DTSTART;TZID=America/New_York:20210104T110000\nRRULE:FREQ=YEARLY;BYWEEKNO=8,22,36,48;BYDAY=TU,TH;WKST=MO;COUNT=140',
+  // 31. Yearly BYYEARDAY including positive, negative, and leap day 366
+  'DTSTART:20200101T070000Z\nRRULE:FREQ=YEARLY;BYYEARDAY=1,100,200,-1;COUNT=160',
+  // 32. Yearly BYYEARDAY=366 (leap years only!)
+  'DTSTART:20000101T000000Z\nRRULE:FREQ=YEARLY;BYYEARDAY=366;COUNT=20',
+  // 33. Yearly quarterly last weekday (BYMONTH=3,6,9,12;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1) Europe/Berlin
+  'DTSTART;TZID=Europe/Berlin:20200101T170000\nRRULE:FREQ=YEARLY;BYMONTH=3,6,9,12;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;COUNT=80',
+  // 34. Yearly US Thanksgiving & Memorial Day (4th Thu of Nov, last Mon of May) America/New_York
+  'DTSTART;TZID=America/New_York:20200101T100000\nRRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=4TH;COUNT=40\nRRULE:FREQ=YEARLY;BYMONTH=5;BYDAY=-1MO;COUNT=40',
+  // 35. Yearly interval 2 with BYMONTH + BYMONTHDAY + EXDATE + RDATE (distinct date)
+  'DTSTART:20200115T080000Z\nRRULE:FREQ=YEARLY;INTERVAL=2;BYMONTH=1,4,7,10;BYMONTHDAY=15;COUNT=100\nEXDATE:20220415T080000Z,20260715T080000Z\nRDATE:20210601T080000Z,20230601T080000Z',
+  // 36. Hourly business-hours window capped at 200 by all(200) (infinite rule!)
+  'DTSTART;TZID=America/Sao_Paulo:20240603T090000\nRRULE:FREQ=HOURLY;INTERVAL=2;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9,11,13,15,17',
+];
+
+if (BLOCKS.length !== 36) {
+  throw new Error(`Expected 36 blocks, got ${BLOCKS.length}`);
+}
+
+const payload = Buffer.from(BLOCKS.join('\0'), 'utf8');
+writeFileSync(OUT, payload);
+console.log(`wrote ${OUT} (${payload.length} bytes, ${BLOCKS.length} blocks)`);

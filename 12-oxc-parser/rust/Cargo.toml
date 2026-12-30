@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+oxc_allocator = { path = "../../../12-oxc-parser/_upstream/oxc/crates/oxc_allocator" }
+oxc_ast = { path = "../../../12-oxc-parser/_upstream/oxc/crates/oxc_ast" }
+oxc_parser = { path = "../../../12-oxc-parser/_upstream/oxc/crates/oxc_parser", default-features = false }
+oxc_span = { path = "../../../12-oxc-parser/_upstream/oxc/crates/oxc_span" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

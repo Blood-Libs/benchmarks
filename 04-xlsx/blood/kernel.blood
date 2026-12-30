@@ -1,0 +1,214 @@
+namespace bench_kernel;
+
+priv const FNV_PRIME: u64 = 0x0000_0100_0000_01b3u64
+priv const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+pub const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, bytes: [u8]) -> u64 {
+    let h: u64 = h0
+    let n: u64 = bytes.len()
+    for i in 0..n {
+        h = (h ^ bytes[i].to_u64()) * FNV_PRIME
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn int_x100_u64(n: i64) -> u64 {
+    (n * 100i64).to_u64()
+}
+
+priv fn round_x100_u64(x: f64) -> u64 {
+    let scaled: f64 = x * 100.0
+    let r: i64 = if scaled >= 0.0 {
+        (scaled + 0.5).to_i64()
+    } else {
+        (scaled - 0.5).to_i64()
+    }
+    r.to_u64()
+}
+
+priv fn fold_workbook(h0: u64, phase_tag: u64, bytes: [u8]) -> Option<(u64, u64)> {
+    let wb: xlsx.Workbook = try { xlsx.Workbook.from_bytes(bytes)? } catch { _ => return .None }
+    let names: Vec<str> = wb.sheet_names()
+    let sheet_count: u64 = names.len()
+    if sheet_count == 0u64 {
+        return .None
+    }
+
+    let h: u64 = mix(h0, phase_tag)
+    h = mix(h, sheet_count)
+
+    for s_idx in 0u64..sheet_count {
+        let sname: str = names[s_idx].clone()
+        let ws: xlsx.Worksheet = try { wb.worksheet(sname)? } catch { _ => return .None }
+        let sb: [u8] = sname
+        h = mix(h, s_idx)
+        h = fold_bytes(h, sb)
+        h = mix(h, sb.len())
+
+        let height: u32 = ws.range.height()
+        let width: u32 = ws.range.width()
+        h = mix(h, height.to_u64())
+        h = mix(h, width.to_u64())
+
+        let (start_r, start_c): (u32, u32) = match ws.range.start() {
+            .Some(c) => (c.row, c.col),
+            .None => (0u32, 0u32),
+        }
+
+        for rel_r in 0u32..height {
+            let row_cells: [xlsx.CellValue] = ws.range.row(rel_r)
+            let abs_r: u64 = (start_r + rel_r).to_u64()
+            for rel_c in 0u32..width {
+                let abs_c: u64 = (start_c + rel_c).to_u64()
+                h = mix(h, s_idx)
+                h = mix(h, abs_r)
+                h = mix(h, abs_c)
+                match row_cells[rel_c.to_u64()] {
+                    .Empty => {
+                        h = mix(h, 0u64)
+                        h = mix(h, 0u64)
+                    },
+                    .Str(s) => {
+                        let cb: [u8] = s
+                        h = mix(h, 1u64)
+                        h = fold_bytes(h, cb)
+                        h = mix(h, cb.len())
+                    },
+                    .Int(n) => {
+                        h = mix(h, 2u64)
+                        h = mix(h, int_x100_u64(n))
+                    },
+                    .Float(x) => {
+                        h = mix(h, 2u64)
+                        h = mix(h, round_x100_u64(x))
+                    },
+                    .Bool(b) => {
+                        h = mix(h, 3u64)
+                        h = mix(h, if b { 1u64 } else { 0u64 })
+                    },
+                    _ => return .None,
+                }
+            }
+        }
+    }
+    .Some((h, sheet_count))
+}
+
+priv fn build_summary_xlsx(read_sheets: u64) -> Option<Vec<u8>> {
+    let ws: xlsx.WorksheetWriter = try { xlsx.WorksheetWriter.new("Summary")? } catch { _ => return .None }
+    let ok_hdr: bool = try {
+        ws.write_str(0u32, 0u32, "RowID")?
+        ws.write_str(0u32, 1u32, "Code")?
+        ws.write_str(0u32, 2u32, "Units")?
+        ws.write_str(0u32, 3u32, "Amount")?
+        ws.write_str(0u32, 4u32, "Verified")?
+        true
+    } catch {
+        _ => false,
+    }
+    if !ok_hdr {
+        return .None
+    }
+
+    for r in 1u32..150u32 {
+        let ru: u64 = r.to_u64()
+        let code_num: u64 = 1000u64 + ru
+        let code_str: str = if ru % 2u64 == 0u64 {
+            "REC-${code_num}_A&B"
+        } else {
+            "REC-${code_num}_OK"
+        }
+        let units: i64 = ((ru * 7u64 + read_sheets * 13u64) % 500u64).to_i64()
+        let amount_tenths: u64 = 25u64 + ((ru * 37u64 + read_sheets * 11u64) % 9500u64)
+        let amount: f64 = amount_tenths.to_f64() / 10.0
+        let verified: bool = ru % 3u64 == 0u64
+
+        let ok_row: bool = try {
+            ws.write_int(r, 0u32, ru.to_i64())?
+            ws.write_str(r, 1u32, code_str)?
+            ws.write_int(r, 2u32, units)?
+            ws.write_float(r, 3u32, amount)?
+            ws.write_bool(r, 4u32, verified)?
+            true
+        } catch {
+            _ => false,
+        }
+        if !ok_row {
+            return .None
+        }
+    }
+
+    let wb = xlsx.WorkbookWriter.new()
+    let push_ok: bool = try {
+        let _ = wb.push_worksheet(move ws)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !push_ok {
+        return .None
+    }
+    try { .Some(wb.to_bytes()?) } catch { _ => .None }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    if data.is_empty() {
+        return REJECTED
+    }
+    // Phase (a): read input .xlsx fixture and fold all cells
+    let .Some((h1, read_sheets)) = fold_workbook(FNV_OFFSET, 1u64, data) else { return REJECTED }
+
+    // Phase (b): build 150x5 workbook in memory, serialize, re-read and fold all cells
+    let .Some(written_bytes) = build_summary_xlsx(read_sheets) else { return REJECTED }
+    let .Some((h2, _)) = fold_workbook(h1, 2u64, written_bytes.view_of()) else { return REJECTED }
+
+    if h2 == REJECTED { h2 ^ 1u64 } else { h2 }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let s: u64 = seed.to_u64()
+    let n: u64 = iters.to_u64()
+    for i in 0u64..n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let ws: xlsx.WorksheetWriter = xlsx.WorksheetWriter.new("Sales")?
+    ws.write_str(0u32, 0u32, "ID")?
+    ws.write_str(0u32, 1u32, "SKU")?
+    ws.write_str(0u32, 2u32, "Category")?
+    ws.write_str(0u32, 3u32, "Qty")?
+    ws.write_str(0u32, 4u32, "Price")?
+    ws.write_str(0u32, 5u32, "Active")?
+    ws.write_int(1u32, 0u32, 10002i64)?
+    ws.write_str(1u32, 1u32, "SKU-S1-0002")?
+    ws.write_str(1u32, 2u32, "Audio & Studio")?
+    ws.write_int(1u32, 3u32, 42i64)?
+    ws.write_float(1u32, 4u32, 124.2)?
+    ws.write_bool(1u32, 5u32, true)?
+
+    let wb = xlsx.WorkbookWriter.new()
+    let _ = wb.push_worksheet(move ws)?
+    let sample: Vec<u8> = wb.to_bytes()?
+
+    let cs: u64 = one_call(sample.view_of())
+    assert cs != REJECTED
+    assert round_x100_u64(124.2) == 12420u64
+    assert run_kernel(sample.view_of(), 0u32, 1u32) == cs
+}

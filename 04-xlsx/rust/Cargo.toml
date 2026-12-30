@@ -1,0 +1,28 @@
+[workspace]
+
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+calamine = { path = "../../../04-xlsx/_upstream/calamine", default-features = false }
+rust_xlsxwriter = { path = "../../../04-xlsx/_upstream/xlsxwriter", default-features = false }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rust_xlsxwriter = { path = "../../../04-xlsx/_upstream/xlsxwriter", default-features = false, features = ["wasm"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

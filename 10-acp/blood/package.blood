@@ -1,0 +1,9 @@
+Package {
+    name: "bench_kernel"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "acp", caps: [] }
+        Dep { name: "jsonrpc", source: .Blood }
+    ]
+}

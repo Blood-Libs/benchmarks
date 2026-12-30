@@ -1,0 +1,396 @@
+namespace bench_kernel;
+
+priv const P: u64 = 0x100000001b3u64
+priv const FNV0: u64 = 0xcbf29ce484222325u64
+priv const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * P
+}
+
+@overflow(wrap)
+priv fn outer_step(h: u64, payload: u64, seed: u64, i: u64) -> u64 {
+    (h * P) ^ (payload ^ seed ^ i)
+}
+
+@overflow(wrap)
+priv fn i64_bits(v: i64) -> u64 {
+    if v >= 0i64 {
+        v.to_u64()
+    } else {
+        0u64 - (0i64 - v).to_u64()
+    }
+}
+
+priv fn quantize_tenth(v: f32) -> u64 {
+    let scaled: f32 = (v * 10.0).round()
+    let iv: i64 = scaled.to_i64()
+    i64_bits(iv)
+}
+
+priv fn read_u8(data: [u8], mut pos: u64) -> Option<u8> {
+    if pos >= data.len() {
+        return .None
+    }
+    let v: u8 = data[pos]
+    pos += 1u64
+    .Some(v)
+}
+
+priv fn read_u16(data: [u8], mut pos: u64) -> Option<u16> {
+    if pos + 2u64 > data.len() {
+        return .None
+    }
+    let lo: u16 = data[pos].to_u16()
+    let hi: u16 = data[pos + 1u64].to_u16()
+    pos += 2u64
+    .Some(lo | (hi << 8u16))
+}
+
+priv fn decode_display(code: u8) -> taffy.Display {
+    match code {
+        0u8 => .Flex,
+        1u8 => .Grid,
+        2u8 => .Block,
+        3u8 => .FlowRoot,
+        _ => .Flex,
+    }
+}
+
+priv fn decode_flex_dir(code: u8) -> taffy.FlexDirection {
+    match code {
+        0u8 => .Row,
+        1u8 => .Column,
+        2u8 => .RowReverse,
+        3u8 => .ColumnReverse,
+        _ => .Row,
+    }
+}
+
+priv fn decode_flex_wrap(code: u8) -> taffy.FlexWrap {
+    match code {
+        0u8 => .NoWrap,
+        1u8 => .Wrap,
+        2u8 => .WrapReverse,
+        _ => .NoWrap,
+    }
+}
+
+priv fn decode_align_items(code: u8) -> taffy.AlignItems {
+    match code {
+        1u8 => taffy.AlignItems.start(),
+        2u8 => taffy.AlignItems.end(),
+        3u8 => taffy.AlignItems.center(),
+        4u8 => taffy.AlignItems.stretch(),
+        _ => taffy.AlignItems.normal(),
+    }
+}
+
+priv fn decode_justify_content(code: u8) -> taffy.JustifyContent {
+    match code {
+        1u8 => taffy.JustifyContent.start(),
+        2u8 => taffy.JustifyContent.end(),
+        3u8 => taffy.JustifyContent.center(),
+        4u8 => taffy.JustifyContent.space_between(),
+        5u8 => taffy.JustifyContent.space_around(),
+        6u8 => taffy.JustifyContent.space_evenly(),
+        _ => taffy.JustifyContent.normal(),
+    }
+}
+
+priv fn decode_align_content(code: u8) -> taffy.AlignContent {
+    match code {
+        1u8 => taffy.AlignContent.start(),
+        2u8 => taffy.AlignContent.end(),
+        3u8 => taffy.AlignContent.center(),
+        4u8 => taffy.AlignContent.stretch(),
+        5u8 => taffy.AlignContent.space_between(),
+        _ => taffy.AlignContent.normal(),
+    }
+}
+
+priv fn decode_dim(kind: u8, val: u16) -> taffy.Dimension {
+    match kind {
+        1u8 => .Length(val.to_f32()),
+        2u8 => .Percent(val.to_f32() / 1000.0),
+        _ => .Auto,
+    }
+}
+
+priv fn decode_lpa(kind: u8, val: u16) -> taffy.LengthPercentageAuto {
+    match kind {
+        1u8 => .Length(val.to_f32()),
+        2u8 => .Percent(val.to_f32() / 1000.0),
+        _ => .Auto,
+    }
+}
+
+priv fn decode_track(kind: u8, val: u16) -> taffy.GridTemplateComponent {
+    let tsf: taffy.TrackSizingFunction = match kind {
+        1u8 => taffy.TrackSizingFunction.length(val.to_f32()),
+        2u8 => taffy.TrackSizingFunction.fr(val.to_f32()),
+        3u8 => taffy.TrackSizingFunction.minmax(.Length(val.to_f32()), .Fraction(1.0)),
+        _ => taffy.TrackSizingFunction.auto(),
+    }
+    taffy.GridTemplateComponent.single(tsf)
+}
+
+priv fn decode_grid_placement(span_n: u8) -> taffy.Line<taffy.GridPlacement> {
+    if span_n == 0u8 {
+        taffy.GridPlacement.line_auto()
+    } else {
+        taffy.Line { start: .Span(span_n.to_u16()), end: .Auto }
+    }
+}
+
+priv fn fold_all_layouts(h_in: u64, tree: taffy.TaffyTree, nodes: [taffy.NodeId]) -> Option<u64> {
+    let h: u64 = h_in
+    for nid in nodes {
+        let l: taffy.Layout = tree.layout(nid) catch {
+            _ => return .None,
+        }
+        h = mix(h, quantize_tenth(l.location.x))
+        h = mix(h, quantize_tenth(l.location.y))
+        h = mix(h, quantize_tenth(l.size.width))
+        h = mix(h, quantize_tenth(l.size.height))
+    }
+    .Some(h)
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    if data.len() < 8u64 {
+        return REJECTED
+    }
+    if data[0] != 0x54u8 || data[1] != 0x41u8 || data[2] != 0x46u8 || data[3] != 0x31u8 {
+        return REJECTED
+    }
+    let pos: u64 = 4u64
+    let .Some(node_count_u16) = read_u16(data, mut pos) else { return REJECTED }
+    let .Some(root_idx_u16) = read_u16(data, mut pos) else { return REJECTED }
+    let node_count: u64 = node_count_u16.to_u64()
+    let root_idx: u64 = root_idx_u16.to_u64()
+    if node_count == 0u64 || root_idx >= node_count {
+        return REJECTED
+    }
+
+    let tree: taffy.TaffyTree = taffy.TaffyTree.with_capacity(node_count)
+    let created: Vec<taffy.NodeId> = Vec.with_capacity(node_count)
+    let child_buf: Vec<taffy.NodeId> = []
+
+    for i in 0u64..node_count {
+        let .Some(disp_c) = read_u8(data, mut pos) else { return REJECTED }
+        let .Some(fdir_c) = read_u8(data, mut pos) else { return REJECTED }
+        let .Some(fwrap_c) = read_u8(data, mut pos) else { return REJECTED }
+        let .Some(ai_c) = read_u8(data, mut pos) else { return REJECTED }
+        let .Some(jc_c) = read_u8(data, mut pos) else { return REJECTED }
+        let .Some(ac_c) = read_u8(data, mut pos) else { return REJECTED }
+
+        let .Some(wk) = read_u8(data, mut pos) else { return REJECTED }
+        let .Some(wv) = read_u16(data, mut pos) else { return REJECTED }
+        let .Some(hk) = read_u8(data, mut pos) else { return REJECTED }
+        let .Some(hv) = read_u16(data, mut pos) else { return REJECTED }
+
+        let .Some(mnwk) = read_u8(data, mut pos) else { return REJECTED }
+        let .Some(mnwv) = read_u16(data, mut pos) else { return REJECTED }
+        let .Some(mnhk) = read_u8(data, mut pos) else { return REJECTED }
+        let .Some(mnhv) = read_u16(data, mut pos) else { return REJECTED }
+
+        let .Some(mxwk) = read_u8(data, mut pos) else { return REJECTED }
+        let .Some(mxwv) = read_u16(data, mut pos) else { return REJECTED }
+        let .Some(mxhk) = read_u8(data, mut pos) else { return REJECTED }
+        let .Some(mxhv) = read_u16(data, mut pos) else { return REJECTED }
+
+        let .Some(pl) = read_u8(data, mut pos) else { return REJECTED }
+        let .Some(pr) = read_u8(data, mut pos) else { return REJECTED }
+        let .Some(pt) = read_u8(data, mut pos) else { return REJECTED }
+        let .Some(pb) = read_u8(data, mut pos) else { return REJECTED }
+
+        let .Some(ml) = read_u8(data, mut pos) else { return REJECTED }
+        let .Some(mr) = read_u8(data, mut pos) else { return REJECTED }
+        let .Some(mt) = read_u8(data, mut pos) else { return REJECTED }
+        let .Some(mb) = read_u8(data, mut pos) else { return REJECTED }
+
+        let .Some(gx) = read_u8(data, mut pos) else { return REJECTED }
+        let .Some(gy) = read_u8(data, mut pos) else { return REJECTED }
+        let .Some(fg) = read_u8(data, mut pos) else { return REJECTED }
+        let .Some(fs) = read_u8(data, mut pos) else { return REJECTED }
+        let .Some(gcs) = read_u8(data, mut pos) else { return REJECTED }
+        let .Some(grs) = read_u8(data, mut pos) else { return REJECTED }
+
+        let .Some(col_cnt) = read_u8(data, mut pos) else { return REJECTED }
+        let gcols: Vec<taffy.GridTemplateComponent> = Vec.with_capacity(col_cnt.to_u64())
+        for _ in 0u64..col_cnt.to_u64() {
+            let .Some(tk) = read_u8(data, mut pos) else { return REJECTED }
+            let .Some(tv) = read_u16(data, mut pos) else { return REJECTED }
+            gcols.push(decode_track(tk, tv))
+        }
+
+        let .Some(row_cnt) = read_u8(data, mut pos) else { return REJECTED }
+        let grows: Vec<taffy.GridTemplateComponent> = Vec.with_capacity(row_cnt.to_u64())
+        for _ in 0u64..row_cnt.to_u64() {
+            let .Some(tk) = read_u8(data, mut pos) else { return REJECTED }
+            let .Some(tv) = read_u16(data, mut pos) else { return REJECTED }
+            grows.push(decode_track(tk, tv))
+        }
+
+        let .Some(ch_cnt) = read_u16(data, mut pos) else { return REJECTED }
+        child_buf.clear()
+        for _ in 0u64..ch_cnt.to_u64() {
+            let .Some(cid_u16) = read_u16(data, mut pos) else { return REJECTED }
+            let cid: u64 = cid_u16.to_u64()
+            if cid >= i {
+                return REJECTED
+            }
+            child_buf.push(created[cid])
+        }
+
+        let style: taffy.Style = taffy.Style {
+            display: decode_display(disp_c),
+            flex_direction: decode_flex_dir(fdir_c),
+            flex_wrap: decode_flex_wrap(fwrap_c),
+            align_items: decode_align_items(ai_c),
+            justify_content: decode_justify_content(jc_c),
+            align_content: decode_align_content(ac_c),
+            size: taffy.Size { width: decode_dim(wk, wv), height: decode_dim(hk, hv) },
+            min_size: taffy.Size { width: decode_lpa(mnwk, mnwv), height: decode_lpa(mnhk, mnhv) },
+            max_size: taffy.Size { width: decode_lpa(mxwk, mxwv), height: decode_lpa(mxhk, mxhv) },
+            padding: taffy.Rect {
+                left: .Length(pl.to_f32()),
+                right: .Length(pr.to_f32()),
+                top: .Length(pt.to_f32()),
+                bottom: .Length(pb.to_f32()),
+            },
+            margin: taffy.Rect {
+                left: .Length(ml.to_f32()),
+                right: .Length(mr.to_f32()),
+                top: .Length(mt.to_f32()),
+                bottom: .Length(mb.to_f32()),
+            },
+            gap: taffy.Size { width: .Length(gx.to_f32()), height: .Length(gy.to_f32()) },
+            flex_grow: fg.to_f32(),
+            flex_shrink: fs.to_f32(),
+            grid_template_columns: move gcols,
+            grid_template_rows: move grows,
+            grid_column: decode_grid_placement(gcs),
+            grid_row: decode_grid_placement(grs),
+            ..taffy.Style.default()
+        }
+
+        let nid: taffy.NodeId = if child_buf.is_empty() {
+            tree.new_leaf(move style)
+        } else {
+            tree.new_with_children(move style, child_buf.view_of()) catch {
+                _ => return REJECTED,
+            }
+        }
+        created.push(nid)
+    }
+
+    let root_id: taffy.NodeId = created[root_idx]
+    let h: u64 = FNV0
+
+    // Viewport 1: Desktop 1440 x 900
+    tree.compute_layout(
+        root_id,
+        taffy.Size { width: .Definite(1440.0), height: .Definite(900.0) },
+    ) catch {
+        _ => return REJECTED,
+    }
+    let .Some(h1) = fold_all_layouts(h, tree, created.view_of()) else { return REJECTED }
+    h = h1
+
+    // Viewport 2: Mobile 390 x 844
+    tree.compute_layout(
+        root_id,
+        taffy.Size { width: .Definite(390.0), height: .Definite(844.0) },
+    ) catch {
+        _ => return REJECTED,
+    }
+    let .Some(h2) = fold_all_layouts(h, tree, created.view_of()) else { return REJECTED }
+    h = mix(h2, node_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let s: u64 = seed.to_u64()
+    let n: u64 = iters.to_u64()
+    for i in 0u64..n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = outer_step(h, payload, s, i)
+    }
+    h
+}
+
+priv fn push_test_node(
+    mut b: std.bytes.Bytes,
+    disp: u8,
+    w_kind: u8,
+    w_val: u16,
+    h_kind: u8,
+    h_val: u16,
+    fg: u8,
+    gcols: [u8],
+    children: [u16],
+) {
+    b.push_byte(disp)
+    b.push_byte(0u8) // flex_dir Row
+    b.push_byte(0u8) // flex_wrap NoWrap
+    b.push_byte(0u8) // align_items Normal
+    b.push_byte(0u8) // justify_content Normal
+    b.push_byte(0u8) // align_content Normal
+    b.push_byte(w_kind)
+    b.push_u16_le(w_val)
+    b.push_byte(h_kind)
+    b.push_u16_le(h_val)
+    // min/max auto
+    b.push_byte(0u8)
+    b.push_u16_le(0u16)
+    b.push_byte(0u8)
+    b.push_u16_le(0u16)
+    b.push_byte(0u8)
+    b.push_u16_le(0u16)
+    b.push_byte(0u8)
+    b.push_u16_le(0u16)
+    // pad 4 + mar 4 + gap 2
+    for _ in 0u64..10u64 { b.push_byte(0u8) }
+    b.push_byte(fg)
+    b.push_byte(1u8) // flex_shrink
+    b.push_byte(0u8) // grid_col_span
+    b.push_byte(0u8) // grid_row_span
+    b.push_byte(gcols.len().to_u8())
+    for fr_v in gcols {
+        b.push_byte(2u8) // Fr
+        b.push_u16_le(fr_v.to_u16())
+    }
+    b.push_byte(0u8) // grid_rows
+    b.push_u16_le(children.len().to_u16())
+    for c in children {
+        b.push_u16_le(c)
+    }
+}
+
+test "bench_kernel_smoke" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("TAF1")
+    b.push_u16_le(3u16) // 3 nodes
+    b.push_u16_le(2u16) // root = 2
+    let no_cols: [u8] = []
+    let no_kids: [u16] = []
+    push_test_node(mut b, 2u8, 0u8, 0u16, 1u8, 40u16, 1u8, no_cols, no_kids)
+    push_test_node(mut b, 2u8, 0u8, 0u16, 1u8, 40u16, 2u8, no_cols, no_kids)
+    let root_cols: [u8] = [1u8, 2u8]
+    let root_kids: [u16] = [0u16, 1u16]
+    push_test_node(mut b, 1u8, 2u8, 1000u16, 0u8, 0u16, 0u8, root_cols, root_kids)
+
+    let sample: [u8] = b.view_of()
+    let cs1: u64 = one_call(sample)
+    assert cs1 != REJECTED
+    assert run_kernel(sample, 0u32, 1u32) == cs1
+    let empty: [u8] = ""
+    assert one_call(empty) == REJECTED
+}

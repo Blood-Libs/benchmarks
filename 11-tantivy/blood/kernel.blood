@@ -1,0 +1,154 @@
+namespace bench_kernel;
+
+priv const P: u64 = 0x0100_0000_01b3u64
+priv const FNV0: u64 = 0xcbf2_9ce4_8422_2325u64
+pub const REJECTED: u64 = 0xdead_beef_dead_beefu64
+priv const NO_HIT_ID: u64 = 0xffff_ffff_ffff_ffffu64
+
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * P
+}
+
+priv fn find_byte(bs: [u8], from: u64, target: u8) -> u64 {
+    let n: u64 = bs.len()
+    let i: u64 = from
+    while i < n {
+        if bs[i] == target {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn run_index_and_queries(docs_bytes: [u8], queries_bytes: [u8]) -> u64 needs { tantivy.Directory } {
+    let sb = tantivy.Schema.builder()
+    let id_field = sb.add_u64_field("id", tantivy.NumericOptions.stored())
+    let price_field = sb.add_u64_field("price", tantivy.NumericOptions.indexed_fast_stored())
+    let cat_field = sb.add_facet_field("cat", tantivy.FacetOptions.default())
+    let title_field = sb.add_text_field("title", tantivy.TextOptions.text())
+    let body_field = sb.add_text_field("body", tantivy.TextOptions.text())
+
+    let index = tantivy.Index.create(sb.build()) catch {
+        _ => return REJECTED,
+    }
+    let writer = index.writer()
+
+    let doc_count: u64 = 0u64
+    let pos: u64 = 0u64
+    let dn: u64 = docs_bytes.len()
+    while pos < dn {
+        let nl: u64 = find_byte(docs_bytes, pos, '\n')
+        let end: u64 = if nl > pos && docs_bytes[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        if end > pos {
+            let t1: u64 = find_byte(docs_bytes, pos, '\t')
+            if t1 >= end { return REJECTED }
+            let t2: u64 = find_byte(docs_bytes, t1 + 1u64, '\t')
+            if t2 >= end { return REJECTED }
+            let t3: u64 = find_byte(docs_bytes, t2 + 1u64, '\t')
+            if t3 >= end { return REJECTED }
+            let t4: u64 = find_byte(docs_bytes, t3 + 1u64, '\t')
+            if t4 >= end { return REJECTED }
+
+            let id_s: str = std.text.from_utf8_slice(docs_bytes[pos..t1]) catch { _ => return REJECTED }
+            let price_s: str = std.text.from_utf8_slice(docs_bytes[(t1 + 1u64)..t2]) catch { _ => return REJECTED }
+            let cat_s: str = std.text.from_utf8_slice(docs_bytes[(t2 + 1u64)..t3]) catch { _ => return REJECTED }
+            let title_s: str = std.text.from_utf8_slice(docs_bytes[(t3 + 1u64)..t4]) catch { _ => return REJECTED }
+            let body_s: str = std.text.from_utf8_slice(docs_bytes[(t4 + 1u64)..end]) catch { _ => return REJECTED }
+
+            let id_val: u64 = std.num.parse_u64(id_s) catch { _ => return REJECTED }
+            let price_val: u64 = std.num.parse_u64(price_s) catch { _ => return REJECTED }
+
+            let doc = tantivy.Document.new()
+            doc.add_u64(id_field, id_val)
+            doc.add_u64(price_field, price_val)
+            doc.add_facet_text(cat_field, cat_s) catch { _ => return REJECTED }
+            doc.add_text(title_field, move title_s)
+            doc.add_text(body_field, move body_s)
+            let _ = writer.add_document(move doc) catch { _ => return REJECTED }
+            doc_count += 1u64
+        }
+        pos = if nl < dn { nl + 1u64 } else { dn }
+    }
+
+    if doc_count == 0u64 {
+        return REJECTED
+    }
+    let _ = writer.commit() catch { _ => return REJECTED }
+
+    let searcher = index.searcher() catch { _ => return REJECTED }
+    let qp = tantivy.QueryParser.for_index(index, [title_field, body_field])
+
+    let h: u64 = mix(FNV0, doc_count)
+    let query_count: u64 = 0u64
+    let qpos: u64 = 0u64
+    let qn: u64 = queries_bytes.len()
+    while qpos < qn {
+        let nl: u64 = find_byte(queries_bytes, qpos, '\n')
+        let end: u64 = if nl > qpos && queries_bytes[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        if end > qpos {
+            let qstr: str = std.text.from_utf8_slice(queries_bytes[qpos..end]) catch { _ => return REJECTED }
+            let q = qp.parse_query(qstr) catch { _ => return REJECTED }
+            let top = searcher.search_top_docs(q, tantivy.TopDocs.with_limit(10u64)) catch { _ => return REJECTED }
+            let total_hits: u64 = searcher.search_count(q) catch { _ => return REJECTED }
+
+            let top1_id: u64 = if top.is_empty() {
+                NO_HIT_ID
+            } else {
+                let stored_doc = searcher.doc(top[0u64].doc_address) catch { _ => return REJECTED }
+                stored_doc.get_first_u64(id_field) ?? return REJECTED
+            }
+
+            h = mix(h, total_hits)
+            h = mix(h, top1_id)
+            query_count += 1u64
+        }
+        qpos = if nl < qn { nl + 1u64 } else { qn }
+    }
+
+    if query_count == 0u64 {
+        return REJECTED
+    }
+    h = mix(h, query_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return REJECTED
+    }
+    let sep: u64 = find_byte(data, 0u64, 0u8)
+    if sep == 0u64 || sep + 1u64 >= n {
+        return REJECTED
+    }
+    let docs_bytes: [u8] = data[0u64..sep]
+    let queries_bytes: [u8] = data[(sep + 1u64)..n]
+    provide { tantivy.RamDirectory } {
+        run_index_and_queries(docs_bytes, queries_bytes)
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let seed64: u64 = seed.to_u64()
+    for i in 0u64..iters.to_u64() {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * P) ^ (payload ^ seed64 ^ i)
+    }
+    h
+}
+
+test "bench_kernel_smoke" (_seed: u64, mut _t: std.Tape) {
+    let sample: str = "1\t350\t/tech/compilers\tcompiler compiler compiler\tcompiler compiler optimizer alpha bravo\n2\t600\t/tech/systems\tkernel guide\tcompiler alpha legacy\u{0}compiler\ncompiler AND optimizer\ncompiler AND -legacy\ncat:/tech/compilers AND price:[200 TO 500]"
+    let bytes: [u8] = sample
+    let cs: u64 = one_call(bytes)
+    assert cs != REJECTED
+    assert run_kernel(bytes, 0u32, 1u32) == cs
+    assert run_kernel(bytes, 5u32, 2u32) != REJECTED
+}

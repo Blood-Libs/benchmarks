@@ -1,0 +1,5 @@
+fixture.bin
+**/fixture.bin
+target/
+**/target/
+out/

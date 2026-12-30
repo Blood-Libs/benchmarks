@@ -1,0 +1,165 @@
+namespace bench_kernel;
+
+priv const P: u64 = 0x100000001b3u64
+priv const FNV0: u64 = 0xcbf29ce484222325u64
+priv const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * P
+}
+
+@overflow(wrap)
+priv fn fold_bytes(h: u64, bs: [u8]) -> u64 {
+    let acc: u64 = h
+    for b in bs {
+        acc = (acc ^ b.to_u64()) * P
+    }
+    acc
+}
+
+@overflow(wrap)
+priv fn fold_str(h: u64, s: str) -> u64 {
+    let bs: [u8] = s
+    let acc: u64 = mix(h, bs.len())
+    fold_bytes(acc, bs)
+}
+
+@overflow(wrap)
+priv fn outer_step(h: u64, payload: u64, seed: u64, i: u64) -> u64 {
+    (h * P) ^ (payload ^ seed ^ i)
+}
+
+priv fn fold_feed(h_in: u64, raw: [u8]) -> Option<u64> {
+    let feed: web_feeds.feed.Feed = web_feeds.feed.parse_bytes(raw) catch {
+        _ => return .None,
+    }
+    let h: u64 = h_in
+    let title_str: str = if feed.title is .Some(t) { t.content } else { "" }
+    h = fold_str(h, title_str)
+    h = mix(h, feed.entries.len())
+    for entry in feed.entries {
+        h = fold_str(h, entry.id)
+        let etitle: str = if entry.title is .Some(t) { t.content } else { "" }
+        h = fold_str(h, etitle)
+        h = mix(h, entry.links.len())
+    }
+    .Some(h)
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return REJECTED
+    }
+
+    // Locate the 5 NUL-separated block boundaries
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let cur_start: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos <= n {
+        let is_sep: bool = if pos == n { true } else { data[pos] == 0u8 }
+        if is_sep {
+            starts.push(cur_start)
+            ends.push(pos)
+            cur_start = pos + 1u64
+        }
+        pos += 1u64
+    }
+    if starts.len() != 5u64 {
+        return REJECTED
+    }
+
+    let h: u64 = FNV0
+
+    // Blocks 0, 1, 2: RSS 2.0, Atom 1.0, JSON Feed 1.1
+    for bi in 0u64..3u64 {
+        let s: u64 = starts[bi]
+        let e: u64 = ends[bi]
+        if e <= s {
+            return REJECTED
+        }
+        let .Some(h_next) = fold_feed(h, data[s..e]) else {
+            return REJECTED
+        }
+        h = h_next
+    }
+
+    // Block 3: robots.txt
+    let r_start: u64 = starts[3]
+    let r_end: u64 = ends[3]
+    if r_end <= r_start {
+        return REJECTED
+    }
+    let robots_doc: web_feeds.robots.RobotsTxt = web_feeds.robots.parse_bytes(data[r_start..r_end])
+    let bot0: web_feeds.robots.Robot = robots_doc.for_agent("Googlebot")
+    let bot1: web_feeds.robots.Robot = robots_doc.for_agent("Bingbot")
+    let bot2: web_feeds.robots.Robot = robots_doc.for_agent("ArchiveBot")
+
+    // Block 4: URLs (1 per line)
+    let u_start: u64 = starts[4]
+    let u_end: u64 = ends[4]
+    if u_end <= u_start {
+        return REJECTED
+    }
+    let urls_str: str = std.text.from_utf8_slice(data[u_start..u_end]) catch {
+        std.Malformed { .. } => return REJECTED,
+    }
+
+    let url_count: u64 = 0u64
+    for raw_line in urls_str.lines() {
+        let line: str = raw_line.trim()
+        if !line.is_empty() {
+            h = mix(h, if bot0.allowed(line) { 1u64 } else { 0u64 })
+            h = mix(h, if bot1.allowed(line) { 1u64 } else { 0u64 })
+            h = mix(h, if bot2.allowed(line) { 1u64 } else { 0u64 })
+            url_count += 1u64
+        }
+    }
+    if url_count == 0u64 {
+        return REJECTED
+    }
+    h = mix(h, url_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let s: u64 = seed.to_u64()
+    let n: u64 = iters.to_u64()
+    for i in 0u64..n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = outer_step(h, payload, s, i)
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let rss: str = "<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>R</title><link>https://example.org</link><item><title>T1</title><guid isPermaLink=\"false\">r1</guid><link>https://example.org/1</link></item></channel></rss>"
+    let atom: str = "<?xml version=\"1.0\"?><feed xmlns=\"http://www.w3.org/2005/Atom\"><id>f1</id><title>A</title><updated>2026-06-15T00:00:00Z</updated><entry><id>e1</id><title>AT1</title><updated>2026-06-15T00:00:00Z</updated><link href=\"https://example.org/a1\"/></entry></feed>"
+    let jf: str = "{\"version\":\"https://jsonfeed.org/version/1.1\",\"title\":\"J\",\"items\":[{\"id\":\"j1\",\"title\":\"JT1\",\"url\":\"https://example.org/j1\"}]}"
+    let robots: str = "User-agent: Googlebot\nDisallow: /private/\nAllow: /private/ok$\n\nUser-agent: Bingbot\nDisallow: /secret/\n\nUser-agent: *\nDisallow: /admin/\n"
+    let urls: str = "https://example.org/private/no\nhttps://example.org/private/ok\nhttps://example.org/admin/x\n"
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str(rss)
+    buf.push_byte(0u8)
+    buf.push_str(atom)
+    buf.push_byte(0u8)
+    buf.push_str(jf)
+    buf.push_byte(0u8)
+    buf.push_str(robots)
+    buf.push_byte(0u8)
+    buf.push_str(urls)
+
+    let sample: [u8] = buf.view_of()
+    let cs1: u64 = one_call(sample)
+    assert cs1 != REJECTED
+    assert run_kernel(sample, 0u32, 1u32) == cs1
+    let empty: [u8] = ""
+    assert one_call(empty) == REJECTED
+}

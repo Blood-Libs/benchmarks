@@ -1,0 +1,6 @@
+Package {
+    name: "bench_kernel"
+    src: "."
+    deps: [Dep { name: "xml_encoding", caps: [] }]
+    caps: []
+}

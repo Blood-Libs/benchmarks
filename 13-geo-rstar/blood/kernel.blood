@@ -1,0 +1,265 @@
+namespace bench_kernel;
+
+priv const P: u64 = 0x100000001b3u64
+priv const FNV0: u64 = 0xcbf29ce484222325u64
+priv const REJECTED: u64 = 0xdead_beef_dead_beefu64
+priv const MAGIC: u32 = 0x4745_4F31u32
+priv const KNN_K: u64 = 8u64
+priv const CONTAINS_PTS: u64 = 500u64
+priv const HAVERSINE_PAIRS: u64 = 600u64
+priv const SIMPLIFY_EPS: f64 = 0.08
+
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * P
+}
+
+@overflow(wrap)
+priv fn step_outer(h: u64, payload: u64, seed: u64, idx: u64) -> u64 {
+    (h * P) ^ (payload ^ seed ^ idx)
+}
+
+@overflow(wrap)
+priv fn add_wrap(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    let b0: u32 = data[off].to_u32()
+    let b1: u32 = data[off + 1u64].to_u32()
+    let b2: u32 = data[off + 2u64].to_u32()
+    let b3: u32 = data[off + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+priv fn read_u64_le(data: [u8], off: u64) -> u64 {
+    let lo: u64 = read_u32_le(data, off).to_u64()
+    let hi: u64 = read_u32_le(data, off + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn read_f64_le(data: [u8], off: u64) -> f64 {
+    std.f64.from_bits(read_u64_le(data, off))
+}
+
+priv fn quant_centi_u64(val: f64) -> u64 {
+    (val * 100.0).round().to_i64().cast_unsigned()
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    if data.len < 32u64 {
+        return REJECTED
+    }
+    if read_u32_le(data, 0u64) != MAGIC {
+        return REJECTED
+    }
+    let n_pts: u64 = read_u32_le(data, 4u64).to_u64()
+    let n_rects: u64 = read_u32_le(data, 8u64).to_u64()
+    let n_knn: u64 = read_u32_le(data, 12u64).to_u64()
+    let n_polys: u64 = read_u32_le(data, 16u64).to_u64()
+    let poly_verts: u64 = read_u32_le(data, 20u64).to_u64()
+    let n_lines: u64 = read_u32_le(data, 24u64).to_u64()
+    let line_verts: u64 = read_u32_le(data, 28u64).to_u64()
+
+    let expected: u64 = 32u64
+        + n_pts * 16u64
+        + n_rects * 32u64
+        + n_knn * 16u64
+        + n_polys * poly_verts * 16u64
+        + n_lines * line_verts * 16u64
+    if data.len != expected || n_pts == 0u64 {
+        return REJECTED
+    }
+
+    let off: u64 = 32u64
+
+    // Decode points and bulk-load RTree
+    let pts: Vec<geo_rstar.Point> = Vec.with_capacity<geo_rstar.Point>(n_pts)
+    let items: Vec<geo_rstar.GeomWithData<geo_rstar.Point, u32>> =
+        Vec.with_capacity<geo_rstar.GeomWithData<geo_rstar.Point, u32>>(n_pts)
+    for i in 0u64..n_pts {
+        let x: f64 = read_f64_le(data, off)
+        let y: f64 = read_f64_le(data, off + 8u64)
+        off += 16u64
+        let pt = geo_rstar.Point.new(x, y)
+        pts.push(pt)
+        items.push(geo_rstar.GeomWithData.new<geo_rstar.Point, u32>(pt, i.to_u32()))
+    }
+
+    let tree = geo_rstar.RTree.bulk_load<geo_rstar.GeomWithData<geo_rstar.Point, u32>>(move items)
+
+    let h: u64 = FNV0
+    h = mix(h, tree.len())
+
+    // (a1) Envelope queries (count + commutative sum of IDs)
+    for _ in 0u64..n_rects {
+        let min_x: f64 = read_f64_le(data, off)
+        let min_y: f64 = read_f64_le(data, off + 8u64)
+        let max_x: f64 = read_f64_le(data, off + 16u64)
+        let max_y: f64 = read_f64_le(data, off + 24u64)
+        off += 32u64
+        let env = geo_rstar.Aabb.from_bounds(min_x, min_y, max_x, max_y)
+        let found = tree.locate_in_envelope(env)
+        let id_sum: u64 = 0u64
+        for k in 0u64..found.len() {
+            id_sum = add_wrap(id_sum, found[k].data.to_u64())
+        }
+        h = mix(h, found.len())
+        h = mix(h, id_sum)
+    }
+
+    // (a2) kNN queries (k = 8, commutative sum of neighbor IDs)
+    for _ in 0u64..n_knn {
+        let qx: f64 = read_f64_le(data, off)
+        let qy: f64 = read_f64_le(data, off + 8u64)
+        off += 16u64
+        let neighbors = tree.nearest_neighbors_k(geo_rstar.Coord.new(qx, qy), KNN_K)
+        let id_sum: u64 = 0u64
+        for k in 0u64..neighbors.len() {
+            id_sum = add_wrap(id_sum, neighbors[k].data.to_u64())
+        }
+        h = mix(h, neighbors.len())
+        h = mix(h, id_sum)
+    }
+
+    // (b1) Polygons: contains(500 pts), convex_hull vertex count, signed_area
+    let n_check: u64 = if n_pts < CONTAINS_PTS { n_pts } else { CONTAINS_PTS }
+    for _ in 0u64..n_polys {
+        let coords: Vec<geo_rstar.Coord> = Vec.with_capacity<geo_rstar.Coord>(poly_verts)
+        for _ in 0u64..poly_verts {
+            let x: f64 = read_f64_le(data, off)
+            let y: f64 = read_f64_le(data, off + 8u64)
+            off += 16u64
+            coords.push(geo_rstar.Coord.new(x, y))
+        }
+        let poly = geo_rstar.Polygon.from_exterior(geo_rstar.LineString.new(move coords))
+
+        // Pack contains bits into 64-bit words
+        let word: u64 = 0u64
+        let bit: u64 = 0u64
+        for j in 0u64..n_check {
+            if geo_rstar.point_in_polygon(pts[j], poly) {
+                word = word | (1u64 << bit)
+            }
+            bit += 1u64
+            if bit == 64u64 {
+                h = mix(h, word)
+                word = 0u64
+                bit = 0u64
+            }
+        }
+        if bit > 0u64 {
+            h = mix(h, word)
+        }
+
+        let hull = geo_rstar.convex_hull_coords(poly.exterior.coords.view_of())
+        h = mix(h, hull.exterior.coords.len())
+
+        let area: f64 = geo_rstar.signed_area_polygon(poly)
+        h = mix(h, quant_centi_u64(area))
+    }
+
+    // (b2) LineStrings: Douglas-Peucker simplify vertex count
+    for _ in 0u64..n_lines {
+        let coords: Vec<geo_rstar.Coord> = Vec.with_capacity<geo_rstar.Coord>(line_verts)
+        for _ in 0u64..line_verts {
+            let x: f64 = read_f64_le(data, off)
+            let y: f64 = read_f64_le(data, off + 8u64)
+            off += 16u64
+            coords.push(geo_rstar.Coord.new(x, y))
+        }
+        let ls = geo_rstar.LineString.new(move coords)
+        let simp = geo_rstar.simplify_rdp_linestring(ls, SIMPLIFY_EPS)
+        h = mix(h, simp.coords.len())
+    }
+
+    // (b3) Haversine distances across point pairs
+    let n_hav: u64 = if n_pts >= 2u64 * HAVERSINE_PAIRS { HAVERSINE_PAIRS } else { n_pts / 2u64 }
+    for i in 0u64..n_hav {
+        let d: f64 = geo_rstar.haversine_distance(pts[i], pts[i + n_hav])
+        h = mix(h, quant_centi_u64(d))
+    }
+
+    h
+}
+
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let seed64: u64 = seed.to_u64()
+    let n: u64 = iters.to_u64()
+    for i in 0u64..n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = step_outer(h, payload, seed64, i)
+    }
+    h
+}
+
+priv fn push_f64_le(mut b: std.bytes.Bytes, v: f64) {
+    b.push_u64_le(v.to_bits())
+}
+
+test "bench_kernel_smoke" {
+    let buf = std.bytes.Bytes.new()
+    // Header: magic, 10 pts, 2 rects, 2 knn, 1 poly (5 verts), 1 line (5 verts)
+    buf.push_u32_le(MAGIC)
+    buf.push_u32_le(10u32)
+    buf.push_u32_le(2u32)
+    buf.push_u32_le(2u32)
+    buf.push_u32_le(1u32)
+    buf.push_u32_le(5u32)
+    buf.push_u32_le(1u32)
+    buf.push_u32_le(5u32)
+
+    // 10 points
+    for i in 0u64..10u64 {
+        let x: f64 = -46.0 + i.to_f64() * 0.37
+        let y: f64 = -23.0 + (i % 4u64).to_f64() * 0.41
+        push_f64_le(mut buf, x)
+        push_f64_le(mut buf, y)
+    }
+    // 2 rects
+    push_f64_le(mut buf, -47.0)
+    push_f64_le(mut buf, -24.0)
+    push_f64_le(mut buf, -44.0)
+    push_f64_le(mut buf, -21.0)
+    push_f64_le(mut buf, -45.0)
+    push_f64_le(mut buf, -23.5)
+    push_f64_le(mut buf, -42.0)
+    push_f64_le(mut buf, -20.0)
+    // 2 knn queries
+    push_f64_le(mut buf, -45.2)
+    push_f64_le(mut buf, -22.4)
+    push_f64_le(mut buf, -43.1)
+    push_f64_le(mut buf, -21.9)
+    // 1 polygon (5 verts closed square)
+    push_f64_le(mut buf, -46.5)
+    push_f64_le(mut buf, -23.5)
+    push_f64_le(mut buf, -43.5)
+    push_f64_le(mut buf, -23.5)
+    push_f64_le(mut buf, -43.5)
+    push_f64_le(mut buf, -20.5)
+    push_f64_le(mut buf, -46.5)
+    push_f64_le(mut buf, -20.5)
+    push_f64_le(mut buf, -46.5)
+    push_f64_le(mut buf, -23.5)
+    // 1 linestring (5 verts)
+    push_f64_le(mut buf, -46.0)
+    push_f64_le(mut buf, -23.0)
+    push_f64_le(mut buf, -45.5)
+    push_f64_le(mut buf, -22.6)
+    push_f64_le(mut buf, -45.0)
+    push_f64_le(mut buf, -23.0)
+    push_f64_le(mut buf, -44.5)
+    push_f64_le(mut buf, -22.99)
+    push_f64_le(mut buf, -44.0)
+    push_f64_le(mut buf, -23.0)
+
+    let data: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
+    let cs: u64 = one_call(data)
+    assert(cs != REJECTED)
+    let r1: u64 = run_kernel(data, 0u32, 1u32)
+    assert(r1 == cs)
+}

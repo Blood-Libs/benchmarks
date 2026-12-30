@@ -1,0 +1,15 @@
+repo	exit_code	elapsed_s	summary
+01-minijinja	0	2.12	ok listed=0 picked=38 executed=38 passed=38 failed=0 skipped=0 refused=0 
+02-jsonschema	0	5.23	ok listed=0 picked=286 executed=286 passed=286 failed=0 skipped=0 refused=0 
+03-cel	0	2.99	ok listed=0 picked=25 executed=25 passed=25 failed=0 skipped=0 refused=0 
+04-xlsx	0	2.48	ok listed=0 picked=18 executed=18 passed=18 failed=0 skipped=0 refused=0 
+05-mail-parser	0	0.92	ok listed=0 picked=39 executed=39 passed=39 failed=0 skipped=0 refused=0 
+06-web-feeds	0	2.31	ok listed=0 picked=36 executed=36 passed=36 failed=0 skipped=0 refused=0 
+07-sqlparser	0	1.70	ok listed=0 picked=51 executed=51 passed=51 failed=0 skipped=0 refused=0 
+08-taffy	0	2.62	ok listed=0 picked=235 executed=235 passed=235 failed=0 skipped=0 refused=0 
+09-rrule	0	2.35	ok listed=0 picked=68 executed=68 passed=68 failed=0 skipped=0 refused=0 
+10-acp	0	3.59	ok listed=0 picked=34 executed=34 passed=34 failed=0 skipped=0 refused=0 
+11-tantivy	0	1.53	ok listed=0 picked=28 executed=28 passed=28 failed=0 skipped=0 refused=0 
+12-oxc-parser	0	0.95	ok listed=0 picked=41 executed=41 passed=41 failed=0 skipped=0 refused=0 
+13-geo-rstar	0	1.34	ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0 
+14-xml-encoding	0	0.93	ok listed=0 picked=24 executed=24 passed=24 failed=0 skipped=0 refused=0 

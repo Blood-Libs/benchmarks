@@ -1,0 +1,93 @@
+namespace bench_kernel;
+
+priv const P: u64 = 0x0100_0000_01b3u64
+priv const FNV0: u64 = 0xcbf2_9ce4_8422_2325u64
+pub const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * P
+}
+
+@overflow(wrap)
+priv fn i64_bits(v: i64) -> u64 {
+    if v >= 0i64 {
+        v.to_u64()
+    } else {
+        // Two's complement bitcast for negative i64 without trapped checked casts.
+        let mag: u64 = (-(v + 1i64)).to_u64()
+        0xffff_ffff_ffff_ffffu64 - mag
+    }
+}
+
+priv fn process_block(block: [u8], h: u64) -> Option<u64> {
+    let text: str = std.text.from_utf8_slice(block) catch {
+        _ => return .None,
+    }
+    let set: rrule.RRuleSet = rrule.RRuleSet.parse(text) catch {
+        _ => return .None,
+    }
+    let res: rrule.RRuleResult = set.all(200u64)
+    let acc: u64 = mix(h, res.dates.len())
+    for i in 0u64..res.dates.len() {
+        acc = mix(acc, i64_bits(res.dates[i].timestamp()))
+    }
+    .Some(acc)
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return REJECTED
+    }
+    let h: u64 = FNV0
+    let blocks: u64 = 0u64
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        if data[i] == 0u8 {
+            if i > start {
+                let .Some(nh) = process_block(data[start..i], h) else {
+                    return REJECTED
+                }
+                h = nh
+                blocks += 1u64
+            }
+            start = i + 1u64
+        }
+    }
+    if n > start {
+        let .Some(nh) = process_block(data[start..n], h) else {
+            return REJECTED
+        }
+        h = nh
+        blocks += 1u64
+    }
+    if blocks == 0u64 {
+        return REJECTED
+    }
+    h = mix(h, blocks)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let seed64: u64 = seed.to_u64()
+    for i in 0u64..iters.to_u64() {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * P) ^ (payload ^ seed64 ^ i)
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let sample: str = "DTSTART:20240101T090000Z\nRRULE:FREQ=DAILY;COUNT=5\u{0}DTSTART;TZID=America/New_York:20240301T090000\nRRULE:FREQ=DAILY;COUNT=15\u{0}DTSTART;TZID=Europe/Berlin:20240101T080000\nRRULE:FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;COUNT=6"
+    let bytes: [u8] = sample
+    let cs: u64 = one_call(bytes)
+    assert cs != REJECTED
+    assert run_kernel(bytes, 0u32, 1u32) == cs
+    assert run_kernel(bytes, 7u32, 3u32) != REJECTED
+}

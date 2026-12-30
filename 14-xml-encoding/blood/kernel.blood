@@ -1,0 +1,157 @@
+namespace bench_kernel;
+
+priv const P: u64 = 0x100000001b3u64
+priv const FNV0: u64 = 0xcbf29ce484222325u64
+priv const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * P
+}
+
+@overflow(wrap)
+priv fn fold_str_bytes(h: u64, s: str) -> u64 {
+    let acc: u64 = h
+    let n: u64 = s.len()
+    for i in 0u64..n {
+        acc = (acc ^ s.byte(i).to_u64()) * P
+    }
+    acc
+}
+
+@overflow(wrap)
+priv fn step_outer(h: u64, payload: u64, seed: u64, idx: u64) -> u64 {
+    (h * P) ^ (payload ^ seed ^ idx)
+}
+
+priv fn node_kind_tag(nt: xml_encoding.xml_dom.NodeType) -> u64 {
+    match nt {
+        .Root => 1u64,
+        .Element => 2u64,
+        .Text => 3u64,
+        .Comment => 4u64,
+        .PI => 5u64,
+    }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    // Locate the 4 '\x00' separators splitting the 5 blocks
+    let seps: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let found: u64 = 0u64
+    for i in 0u64..data.len {
+        if data[i] == 0u8 {
+            if found >= 4u64 {
+                return REJECTED
+            }
+            seps[found] = i
+            found += 1u64
+        }
+    }
+    if found != 4u64 {
+        return REJECTED
+    }
+
+    let b0: [u8] = data[0u64..seps[0u64]]
+    let b1: [u8] = data[(seps[0u64] + 1u64)..seps[1u64]]
+    let b2: [u8] = data[(seps[1u64] + 1u64)..seps[2u64]]
+    let b3: [u8] = data[(seps[2u64] + 1u64)..seps[3u64]]
+    let b4: [u8] = data[(seps[3u64] + 1u64)..data.len]
+
+    let h: u64 = FNV0
+
+    // (a) Decode the 4 legacy encoding buffers without BOM handling and fold UTF-8 bytes
+    let r0 = xml_encoding.encoding.WINDOWS_1252.decode_without_bom_handling(b0)
+    if r0.had_errors { return REJECTED }
+    h = mix(h, r0.text.len())
+    h = fold_str_bytes(h, r0.text)
+
+    let r1 = xml_encoding.encoding.SHIFT_JIS.decode_without_bom_handling(b1)
+    if r1.had_errors { return REJECTED }
+    h = mix(h, r1.text.len())
+    h = fold_str_bytes(h, r1.text)
+
+    let r2 = xml_encoding.encoding.GB18030.decode_without_bom_handling(b2)
+    if r2.had_errors { return REJECTED }
+    h = mix(h, r2.text.len())
+    h = fold_str_bytes(h, r2.text)
+
+    let r3 = xml_encoding.encoding.UTF_16LE.decode_without_bom_handling(b3)
+    if r3.had_errors { return REJECTED }
+    h = mix(h, r3.text.len())
+    h = fold_str_bytes(h, r3.text)
+
+    // (b) Parse XML 1.0 document and traverse all nodes in document order
+    let xml_src: str = std.text.from_utf8_slice(b4) catch { _ => return REJECTED }
+    let doc = xml_encoding.xml_dom.Document.parse(xml_src) catch { _ => return REJECTED }
+
+    let nodes = doc.descendants()
+    h = mix(h, nodes.len())
+    for i in 0u64..nodes.len() {
+        let node = nodes[i]
+        let nt = node.node_type()
+        h = mix(h, node_kind_tag(nt))
+        if nt is .Element {
+            let tn = node.tag_name()
+            h = mix(h, tn.local.len())
+            h = fold_str_bytes(h, tn.local)
+            h = mix(h, node.attributes().len())
+            h = mix(h, 0u64)
+        } else if nt is .Text | .Comment {
+            h = mix(h, 0u64)
+            h = mix(h, 0u64)
+            match node.text() {
+                .Some(t) => {
+                    h = mix(h, t.len())
+                    h = fold_str_bytes(h, t)
+                },
+                .None => {
+                    h = mix(h, 0u64)
+                },
+            }
+        } else {
+            h = mix(h, 0u64)
+            h = mix(h, 0u64)
+            h = mix(h, 0u64)
+        }
+    }
+
+    h
+}
+
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let seed64: u64 = seed.to_u64()
+    let n: u64 = iters.to_u64()
+    for i in 0u64..n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = step_outer(h, payload, seed64, i)
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let buf = std.bytes.Bytes.new()
+    // Block 0: Windows-1252 "Café €"
+    buf.push_bytes([0x43u8, 0x61u8, 0x66u8, 0xe9u8, 0x20u8, 0x80u8])
+    buf.push_byte(0u8)
+    // Block 1: Shift_JIS "東京"
+    buf.push_bytes([0x93u8, 0x8cu8, 0x8bu8, 0x9eu8])
+    buf.push_byte(0u8)
+    // Block 2: GB18030 "中国" + U+1F680 (4-byte)
+    buf.push_bytes([0xd6u8, 0xd0u8, 0xb9u8, 0xfau8, 0x94u8, 0x39u8, 0xfcu8, 0x38u8])
+    buf.push_byte(0u8)
+    // Block 3: UTF-16LE "ΑΒ" + U+1F601 (zero-byte free)
+    buf.push_bytes([0x91u8, 0x03u8, 0x92u8, 0x03u8, 0x3du8, 0xd8u8, 0x01u8, 0xdeu8])
+    buf.push_byte(0u8)
+    // Block 4: XML 1.0 with ns, attr, CDATA, entity, comment, PI
+    buf.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?><?p v=\"1\"?><!-- c --><root xmlns:m=\"urn:m\"><m:item id=\"1\">a &amp; <![CDATA[<b/>]]></m:item></root>")
+
+    let data: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
+    let cs: u64 = one_call(data)
+    assert(cs != REJECTED)
+    let r1: u64 = run_kernel(data, 0u32, 1u32)
+    assert(r1 == cs)
+}

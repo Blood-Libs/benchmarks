@@ -1,0 +1,136 @@
+namespace bench_kernel;
+
+priv const FNV_PRIME: u64 = 0x0000_0100_0000_01b3u64
+priv const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+pub const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, bytes: [u8]) -> u64 {
+    let h: u64 = h0
+    let n: u64 = bytes.len()
+    for i in 0..n {
+        h = (h ^ bytes[i].to_u64()) * FNV_PRIME
+    }
+    h
+}
+
+priv fn find_nul(data: [u8]) -> Option<u64> {
+    let n: u64 = data.len()
+    for i in 0..n {
+        if data[i] == 0u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_records(records_src: str) -> Option<Vec<minijinja.Value>> {
+    let items: Vec<minijinja.Value> = Vec.with_capacity<minijinja.Value>(128)
+    let lines: Vec<str> = records_src.split("\n")
+    for line in lines {
+        if line.is_empty() {
+            continue
+        }
+        let cols: Vec<str> = line.split("\t")
+        if cols.len() != 7u64 {
+            return .None
+        }
+        let id: i64 = try { std.num.parse_i64(cols[0])? } catch { _ => return .None }
+        let price_cents: i64 = try { std.num.parse_i64(cols[4])? } catch { _ => return .None }
+        let stock: i64 = try { std.num.parse_i64(cols[5])? } catch { _ => return .None }
+        let featured: bool = cols[6] == "1"
+
+        let mb = minijinja.Value.map()
+        mb.set_i64("id", id)
+        mb.set_str("name", cols[1])
+        mb.set_str("category", cols[2])
+        mb.set_str("sku", cols[3])
+        mb.set_i64("price_cents", price_cents)
+        mb.set_i64("stock", stock)
+        mb.set_bool("featured", featured)
+        items.push(mb.finish())
+    }
+    .Some(move items)
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let .Some(sep) = find_nul(data) else { return REJECTED }
+    if sep == 0u64 || sep + 1u64 >= data.len() {
+        return REJECTED
+    }
+    let template_src: str = try { std.text.from_utf8_slice(data[0..sep])? } catch { _ => return REJECTED }
+    let records_src: str = try { std.text.from_utf8_slice(data[sep + 1u64..data.len()])? } catch { _ => return REJECTED }
+
+    let .Some(items) = parse_records(records_src) else { return REJECTED }
+    let cats: Vec<minijinja.Value> = [
+        minijinja.Value.from_str("hardware"),
+        minijinja.Value.from_str("audio"),
+        minijinja.Value.from_str("peripherals"),
+        minijinja.Value.from_str("displays"),
+        minijinja.Value.from_str("storage"),
+        minijinja.Value.from_str("networking"),
+    ]
+
+    let root = minijinja.Value.map()
+    root.set_str("title", "Nerd Ofertas — Catalog & Inventory <2026>")
+    root.set("items", minijinja.Value.from_seq(move items))
+    root.set("categories", minijinja.Value.from_seq(move cats))
+    let ctx: minijinja.Value = root.finish()
+
+    let env = minijinja.Environment.new()
+    let add_ok: bool = try {
+        env.add_template("catalog.html", template_src)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !add_ok {
+        return REJECTED
+    }
+
+    let rendered: Option<str> = provide { minijinja.TemplateLoader.Empty } {
+        try { .Some(env.render("catalog.html", ctx)?) } catch { _ => .None }
+    }
+    let .Some(html) = rendered else { return REJECTED }
+    let html_bytes: [u8] = html
+    if html_bytes.is_empty() {
+        return REJECTED
+    }
+
+    let h: u64 = fold_bytes(FNV_OFFSET, html_bytes)
+    let h2: u64 = mix(h, html_bytes.len())
+    if h2 == REJECTED { h2 ^ 1u64 } else { h2 }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let s: u64 = seed.to_u64()
+    let n: u64 = iters.to_u64()
+    for i in 0u64..n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let tpl: str = "{%- macro b(t) %}<b>{{ t|upper }}</b>{% endmacro -%}<h1>{{ title }}</h1>{% for it in items %}{{ b(it.category) }}:{{ it.name|escape }}:{{ it.sku|replace('_', '-') }}:{{ it.price_cents // 100 }}.{{ it.price_cents % 100 }}:{{ it.name|length }}{% endfor %}"
+    let rec: str = "1\tPro <Kit> & \"One\"/v1\thardware\tSKU_0001_HW\t1995\t5\t1"
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(tpl)
+    buf.push_byte(0u8)
+    buf.push_str(rec)
+    let sample: [u8] = buf.view_of()
+    let cs: u64 = one_call(sample)
+    assert cs != REJECTED
+    assert run_kernel(sample, 0u32, 1u32) == cs
+}
