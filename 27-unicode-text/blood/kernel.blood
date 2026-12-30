@@ -1,0 +1,137 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i = i + 1
+    }
+    h
+}
+
+@overflow(wrap)
+fn fold_str(h0: u64, s: str) -> u64 {
+    let b: [u8] = s
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+fn find_byte(data: [u8], start: u64, end: u64, target: u8) -> u64 {
+    let i: u64 = start
+    while i < end {
+        if data[i] == target {
+            return i
+        }
+        i = i + 1
+    }
+    end
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n == 0 {
+        return REJECTED
+    }
+
+    let h: u64 = FNV_OFFSET
+    let line_count: u64 = 0
+    let pos: u64 = 0
+    while pos <= n {
+        let end: u64 = find_byte(data, pos, n, 10u8)
+        if end > pos {
+            let line: str = try { std.text.from_utf8_slice(data[pos..end])? } catch { _ => return REJECTED }
+
+            // 1. UAX #29 Extended Grapheme Clusters
+            let gs: Vec<view str> = unicode_text.grapheme_views(line, true)
+            h = mix(h, gs.len())
+            let gi: u64 = 0
+            while gi < gs.len() {
+                let gb: [u8] = gs[gi]
+                h = mix(h, gb.len())
+                if gb.len() > 0 {
+                    h = mix(h, gb[0].to_u64())
+                }
+                gi = gi + 1
+            }
+
+            // 2. UAX #29 Words
+            let ws: Vec<view str> = unicode_text.unicode_word_views(line)
+            h = mix(h, ws.len())
+            let wi: u64 = 0
+            while wi < ws.len() {
+                h = fold_str(h, ws[wi])
+                wi = wi + 1
+            }
+
+            // 3. UAX #29 Sentences
+            let ss: Vec<view str> = unicode_text.unicode_sentence_views(line)
+            h = mix(h, ss.len())
+            let si: u64 = 0
+            while si < ss.len() {
+                let sb: [u8] = ss[si]
+                h = mix(h, sb.len())
+                si = si + 1
+            }
+
+            // 4. UAX #15 Normalization (is_nfc + NFC + NFD + NFKC)
+            h = mix(h, if unicode_text.is_nfc(line) { 1u64 } else { 0u64 })
+            let s_nfc: str = unicode_text.nfc(line)
+            h = fold_str(h, s_nfc)
+            let s_nfd: str = unicode_text.nfd(line)
+            h = fold_str(h, s_nfd)
+            let s_nfkc: str = unicode_text.nfkc(line)
+            h = fold_str(h, s_nfkc)
+
+            // 5. UAX #11 / UTS #51 Display Width (non-CJK & CJK)
+            h = mix(h, unicode_text.str_width(line))
+            h = mix(h, unicode_text.str_width_cjk(line))
+
+            line_count = line_count + 1
+        }
+        if end == n {
+            break
+        }
+        pos = end + 1
+    }
+
+    if line_count == 0 {
+        return REJECTED
+    }
+    mix(h, line_count)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0
+    let i: u64 = 0
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let sample: str = "Cafe\u{0301} \u{1F1E7}\u{1F1F7} \u{FB01}le\nMr. Fox jumped."
+    let b: [u8] = sample
+    let p: u64 = one_call(b)
+    assert p != REJECTED
+    assert run_kernel(b, 0u32, 1u32) == p
+}

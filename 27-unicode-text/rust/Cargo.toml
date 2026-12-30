@@ -1,0 +1,24 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+unicode-segmentation = { path = "../../../27-unicode-text/_upstream/unicode-segmentation" }
+unicode-normalization = { path = "../../../27-unicode-text/_upstream/unicode-normalization", default-features = false }
+unicode-width = { path = "../../../27-unicode-text/_upstream/unicode-width", default-features = false, features = ["cjk"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

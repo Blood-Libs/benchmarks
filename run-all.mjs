@@ -38,6 +38,14 @@ const ALL_SLUGS = [
   '20-qrcode',
   '21-wasmparser',
   '22-fst',
+  '23-jsonpath',
+  '24-uuid-ulid',
+  '25-zstd',
+  '26-fluent',
+  '27-unicode-text',
+  '28-kdl',
+  '29-crdt',
+  '30-promql',
 ];
 
 const P = 0x100000001b3n;

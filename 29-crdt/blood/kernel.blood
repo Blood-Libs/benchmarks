@@ -1,0 +1,220 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+fn sort_u64(mut xs: Vec<u64>) {
+    let n: u64 = xs.len()
+    let i: u64 = 1
+    while i < n {
+        let key: u64 = xs[i]
+        let j: u64 = i
+        while j > 0 && xs[j - 1] > key {
+            xs[j] = xs[j - 1]
+            j = j - 1
+        }
+        xs[j] = key
+        i = i + 1
+    }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 4 || (n & 3u64) != 0 {
+        return REJECTED
+    }
+
+    let vc: Vec<crdt.VClock> = [
+        crdt.VClock.new(),
+        crdt.VClock.new(),
+        crdt.VClock.new(),
+        crdt.VClock.new(),
+    ]
+    let pn: Vec<crdt.PNCounter> = [
+        crdt.PNCounter.new(),
+        crdt.PNCounter.new(),
+        crdt.PNCounter.new(),
+        crdt.PNCounter.new(),
+    ]
+    let mv: Vec<crdt.MVReg<u64>> = [
+        crdt.MVReg.new<u64>(),
+        crdt.MVReg.new<u64>(),
+        crdt.MVReg.new<u64>(),
+        crdt.MVReg.new<u64>(),
+    ]
+    let sw: Vec<crdt.Orswot<u64>> = [
+        crdt.Orswot.new<u64>(),
+        crdt.Orswot.new<u64>(),
+        crdt.Orswot.new<u64>(),
+        crdt.Orswot.new<u64>(),
+    ]
+
+    let h: u64 = FNV_OFFSET
+    let pos: u64 = 0
+    while pos < n {
+        let op: u8 = data[pos]
+        let a: u64 = (data[pos + 1] & 3u8).to_u64()
+        let b: u64 = data[pos + 2].to_u64()
+        let c: u64 = data[pos + 3].to_u64()
+        let actor: u64 = a + 1u64
+
+        if op == 0u8 {
+            let _ = vc[a].inc_mut(actor)
+        } else if op == 1u8 {
+            let src: u64 = b & 3u64
+            if src != a {
+                let copy: crdt.VClock = vc[src].clone()
+                vc[a].merge(copy)
+            }
+        } else if op == 2u8 {
+            let src: u64 = b & 3u64
+            let ord_tag: u64 = match vc[a].partial_cmp(vc[src]) {
+                .Equal => 1u64,
+                .Less => 2u64,
+                .Greater => 3u64,
+                .Concurrent => 4u64,
+            }
+            h = mix(h, ord_tag)
+        } else if op == 3u8 {
+            let _ = pn[a].inc(actor, b + 1u64)
+        } else if op == 4u8 {
+            let _ = pn[a].dec(actor, b + 1u64)
+        } else if op == 5u8 {
+            let src: u64 = b & 3u64
+            if src != a {
+                let copy: crdt.PNCounter = pn[src].clone()
+                pn[a].merge(copy)
+            }
+        } else if op == 6u8 {
+            let val: u64 = (b << 8u64) | c
+            mv[a].put(val, actor)
+        } else if op == 7u8 {
+            let src: u64 = b & 3u64
+            if src != a {
+                let copy: crdt.MVReg<u64> = mv[src].clone()
+                mv[a].merge(copy)
+            }
+        } else if op == 8u8 {
+            sw[a].insert(b, actor)
+        } else if op == 9u8 {
+            sw[a].remove(b)
+        } else if op == 10u8 {
+            let src: u64 = b & 3u64
+            if src != a {
+                let copy: crdt.Orswot<u64> = sw[src].clone()
+                sw[a].merge(copy)
+            }
+        } else {
+            return REJECTED
+        }
+        pos = pos + 4
+    }
+
+    // Full convergence sync across all 4 replicas (all -> 0, then 0 -> 1..3)
+    let r: u64 = 1
+    while r < 4 {
+        let vc_r: crdt.VClock = vc[r].clone()
+        vc[0].merge(vc_r)
+        let pn_r: crdt.PNCounter = pn[r].clone()
+        pn[0].merge(pn_r)
+        let mv_r: crdt.MVReg<u64> = mv[r].clone()
+        mv[0].merge(mv_r)
+        let sw_r: crdt.Orswot<u64> = sw[r].clone()
+        sw[0].merge(sw_r)
+        r = r + 1
+    }
+    r = 1
+    while r < 4 {
+        let vc0: crdt.VClock = vc[0].clone()
+        vc[r].merge(vc0)
+        let pn0: crdt.PNCounter = pn[0].clone()
+        pn[r].merge(pn0)
+        let mv0: crdt.MVReg<u64> = mv[0].clone()
+        mv[r].merge(mv0)
+        let sw0: crdt.Orswot<u64> = sw[0].clone()
+        sw[r].merge(sw0)
+        r = r + 1
+    }
+
+    // Fold converged states and verify identical convergence on replica 0 and replica 3
+    let a_id: u64 = 1
+    while a_id <= 4 {
+        let v0: u64 = vc[0].get(a_id)
+        if v0 != vc[3].get(a_id) { return REJECTED }
+        h = mix(h, v0)
+        a_id = a_id + 1
+    }
+
+    let pn_val: i64 = pn[0].read()
+    if pn_val != pn[3].read() { return REJECTED }
+    h = mix(h, pn_val.to_u64())
+
+    let mv0_vals: Vec<u64> = mv[0].read()
+    let mv3_vals: Vec<u64> = mv[3].read()
+    sort_u64(mut mv0_vals)
+    sort_u64(mut mv3_vals)
+    if mv0_vals.len() != mv3_vals.len() { return REJECTED }
+    h = mix(h, mv0_vals.len())
+    let mi: u64 = 0
+    while mi < mv0_vals.len() {
+        if mv0_vals[mi] != mv3_vals[mi] { return REJECTED }
+        h = mix(h, mv0_vals[mi])
+        mi = mi + 1
+    }
+
+    let sw0_vals: Vec<u64> = sw[0].read()
+    let sw3_vals: Vec<u64> = sw[3].read()
+    sort_u64(mut sw0_vals)
+    sort_u64(mut sw3_vals)
+    if sw0_vals.len() != sw3_vals.len() { return REJECTED }
+    h = mix(h, sw0_vals.len())
+    let si: u64 = 0
+    while si < sw0_vals.len() {
+        if sw0_vals[si] != sw3_vals[si] { return REJECTED }
+        h = mix(h, sw0_vals[si])
+        si = si + 1
+    }
+
+    h
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0
+    let i: u64 = 0
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let sample: Vec<u8> = [
+        0u8, 0u8, 0u8, 0u8,
+        0u8, 1u8, 0u8, 0u8,
+        2u8, 0u8, 1u8, 0u8,
+        3u8, 0u8, 9u8, 0u8,
+        4u8, 1u8, 2u8, 0u8,
+        6u8, 0u8, 0u8, 42u8,
+        6u8, 1u8, 0u8, 99u8,
+        8u8, 0u8, 7u8, 0u8,
+        8u8, 1u8, 8u8, 0u8,
+        9u8, 0u8, 7u8, 0u8,
+    ]
+    let p: u64 = one_call(sample.view_of())
+    assert p != REJECTED
+    assert run_kernel(sample.view_of(), 0u32, 1u32) == p
+}

@@ -1,0 +1,106 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i = i + 1
+    }
+    h
+}
+
+@overflow(wrap)
+fn fold_str(h0: u64, s: str) -> u64 {
+    let b: [u8] = s
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+fn find_byte(data: [u8], start: u64, end: u64, target: u8) -> u64 {
+    let i: u64 = start
+    while i < end {
+        if data[i] == target {
+            return i
+        }
+        i = i + 1
+    }
+    end
+}
+
+fn vt_tag(vt: promql.ValueType) -> u64 {
+    match vt {
+        .Vector => 1u64,
+        .Matrix => 2u64,
+        .Scalar => 3u64,
+        .String => 4u64,
+    }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n == 0 {
+        return REJECTED
+    }
+
+    let h: u64 = FNV_OFFSET
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos <= n {
+        let end: u64 = find_byte(data, pos, n, 10u8)
+        if end > pos {
+            let q: str = try { std.text.from_utf8_slice(data[pos..end])? } catch { _ => return REJECTED }
+            let ast: promql.Expr = try { promql.parse(q)? } catch { _ => return REJECTED }
+            h = mix(h, vt_tag(ast.value_type()))
+            let formatted: str = promql.format(ast)
+            h = fold_str(h, formatted)
+            let pretty: str = promql.prettify(ast)
+            h = fold_str(h, pretty)
+            count = count + 1
+        }
+        if end == n {
+            break
+        }
+        pos = end + 1
+    }
+
+    if count == 0 {
+        return REJECTED
+    }
+    mix(h, count)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0
+    let i: u64 = 0
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let sample: str = "histogram_quantile(0.95, sum by (job, le) (rate(http_request_duration_seconds_bucket{code=~\"2..\",env!=\"dev\",region=\"us-east\",service=\"api\"}[1m])))\nsum without (instance) (irate(node_cpu_seconds_total{mode!=\"idle\",region=\"eu-west\"}[5m])) / on (cluster) group_left (region) cluster_cpu_cores{env=\"prod\"}\ntopk(5, avg_over_time(process_resident_memory_bytes{job=~\"api|worker\",region=\"sa-east\"}[15m:30s] offset 5m))\npredict_linear(node_filesystem_free_bytes{mountpoint=\"/data\",region=\"ap-north\"}[15m], 4 * 3600) < bool 0\nlabel_replace(up{job=\"api\",region=\"us-east\"}, \"host\", \"$$1\", \"instance\", \"([^:]+):.*\")\nsum(increase(grpc_server_handled_total{grpc_code!=\"OK\",service=\"api\"}[1h30m])) / sum(increase(grpc_server_handled_total{service=\"api\"}[1h30m])) * 100\nquantile by (service) (0.99, rate(db_query_seconds_sum{service=\"api\",region=\"us-east\"}[5m]) / rate(db_query_seconds_count{service=\"api\",region=\"us-east\"}[5m]))\n(sum by (job) (rate(http_requests_total{code=~\"5..\",job=\"api\"}[5m])) unless on (job) maintenance_mode{job=\"api\"} == 1) or vector(0)\nmax_over_time(rate(network_rx_bytes_total{iface=~\"eth[0-9]+\",region=\"us-east\"}[1m])[30m:1m] @ end()) - min_over_time(rate(network_rx_bytes_total{iface=~\"eth[0-9]+\",region=\"us-east\"}[1m])[30m:1m] @ start())\ncount_values(\"version\", build_info{service=\"api\",region=\"us-east\"}) + ignoring (version) group_left () (vector(0) * 3)\nclamp_min(clamp_max(deriv(queue_depth{queue=\"api_0\"}[5m]) * 60, 1000), -1000) + abs(vector(-2 ^ 3 + 5))\nsum by (region, service) (changes(container_restarts_total{region=\"us-east\",service=\"api\"}[5m]) > bool 2) and on (region) cluster_healthy{region=\"us-east\"} == 1"
+    let b: [u8] = sample
+    let p: u64 = one_call(b)
+    assert p != REJECTED
+    assert run_kernel(b, 0u32, 1u32) == p
+}
