@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+jaq-core = { path = "../../../15-jaq/_upstream/jaq/jaq-core", default-features = false }
+jaq-std = { path = "../../../15-jaq/_upstream/jaq/jaq-std", default-features = false }
+jaq-json = { path = "../../../15-jaq/_upstream/jaq/jaq-json", default-features = false, features = ["std"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

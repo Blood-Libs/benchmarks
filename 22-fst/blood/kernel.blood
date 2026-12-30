@@ -1,0 +1,375 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i = i + 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+fn fold_lookup(h: u64, found: bool, val: u64) -> u64 {
+    if found {
+        mix(h, val + 1u64)
+    } else {
+        mix(h, 0u64)
+    }
+}
+
+fn find_byte(data: [u8], from: u64, end: u64, target: u8) -> Option<u64> {
+    let i: u64 = from
+    while i < end {
+        if data[i] == target {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn parse_u64_ascii(b: [u8]) -> Option<u64> {
+    let n: u64 = b.len()
+    if n == 0u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if c < 48u8 || c > 57u8 {
+            return .None
+        }
+        let d: u64 = (c - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        i = i + 1u64
+    }
+    .Some(acc)
+}
+
+fn build_map_from_section(data: [u8], start: u64, end: u64) -> Option<fst.FstMap> {
+    let builder: fst.MapBuilder = fst.MapBuilder.new()
+    let pos: u64 = start
+    while pos < end {
+        let line_end: u64 = match find_byte(data, pos, end, 10u8) {
+            .Some(idx) => idx,
+            .None => end,
+        }
+        if line_end > pos {
+            let tab: u64 = match find_byte(data, pos, line_end, 9u8) {
+                .Some(idx) => idx,
+                .None => return .None,
+            }
+            if tab == pos || tab + 1u64 >= line_end {
+                return .None
+            }
+            let key: [u8] = data[pos..tab]
+            let val: u64 = match parse_u64_ascii(data[tab + 1u64..line_end]) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            try { builder.insert(key, val)? } catch { _ => return .None }
+        }
+        pos = line_end + 1u64
+    }
+    let map: fst.FstMap = builder.into_map()
+    if map.is_empty() {
+        return .None
+    }
+    .Some(move map)
+}
+
+fn fold_entry(h0: u64, key: [u8], val: u64) -> u64 {
+    let h: u64 = mix(h0, key.len())
+    h = fold_bytes(h, key)
+    mix(h, val)
+}
+
+fn fold_op_entry(h0: u64, key: [u8], vals: [fst.IndexedValue]) -> u64 {
+    let mask: u64 = 0u64
+    let v0: u64 = 0u64
+    let v1: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = vals.len()
+    while i < n {
+        let iv: fst.IndexedValue = vals[i]
+        if iv.index == 0u64 {
+            mask = mask | 1u64
+            v0 = iv.value
+        } else if iv.index == 1u64 {
+            mask = mask | 2u64
+            v1 = iv.value
+        }
+        i = i + 1u64
+    }
+    let h: u64 = mix(h0, key.len())
+    h = fold_bytes(h, key)
+    h = mix(h, mask)
+    h = mix(h, v0)
+    mix(h, v1)
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    let s1: u64 = match find_byte(data, 0u64, n, 0u8) {
+        .Some(i) => i,
+        .None => return REJECTED,
+    }
+    let s2: u64 = match find_byte(data, s1 + 1u64, n, 0u8) {
+        .Some(i) => i,
+        .None => return REJECTED,
+    }
+    let s3: u64 = match find_byte(data, s2 + 1u64, n, 0u8) {
+        .Some(i) => i,
+        .None => return REJECTED,
+    }
+    if s1 == 0u64 || s2 <= s1 + 1u64 || s3 <= s2 + 1u64 || s3 + 1u64 >= n {
+        return REJECTED
+    }
+
+    let r1: u64 = match find_byte(data, s2 + 1u64, s3, 30u8) {
+        .Some(i) => i,
+        .None => return REJECTED,
+    }
+    let r2: u64 = match find_byte(data, r1 + 1u64, s3, 30u8) {
+        .Some(i) => i,
+        .None => return REJECTED,
+    }
+
+    // 1. Build FST #1 from Section 1
+    let map1: fst.FstMap = match build_map_from_section(data, 0u64, s1) {
+        .Some(m) => m,
+        .None => return REJECTED,
+    }
+    let h: u64 = mix(FNV_OFFSET, map1.len())
+
+    // 2. Exact point lookups from Section 2
+    let probe_count: u64 = 0u64
+    let hit_count: u64 = 0u64
+    let pos: u64 = s1 + 1u64
+    while pos < s2 {
+        let line_end: u64 = match find_byte(data, pos, s2, 10u8) {
+            .Some(i) => i,
+            .None => s2,
+        }
+        if line_end > pos {
+            let key: [u8] = data[pos..line_end]
+            match map1.get(key) {
+                .Some(v) => {
+                    hit_count = hit_count + 1u64
+                    h = fold_lookup(h, true, v)
+                }
+                .None => {
+                    h = fold_lookup(h, false, 0u64)
+                }
+            }
+            probe_count = probe_count + 1u64
+        }
+        pos = line_end + 1u64
+    }
+    if probe_count == 0u64 {
+        return REJECTED
+    }
+    h = mix(h, probe_count)
+    h = mix(h, hit_count)
+
+    // 3a. Inclusive range queries [lo, hi]
+    let range_q_count: u64 = 0u64
+    pos = s2 + 1u64
+    while pos < r1 {
+        let line_end: u64 = match find_byte(data, pos, r1, 10u8) {
+            .Some(i) => i,
+            .None => r1,
+        }
+        if line_end > pos {
+            let tab: u64 = match find_byte(data, pos, line_end, 9u8) {
+                .Some(i) => i,
+                .None => return REJECTED,
+            }
+            let lo: [u8] = data[pos..tab]
+            let hi: [u8] = data[tab + 1u64..line_end]
+            let st: fst.RangeStream = map1.range(fst.Bound.included(lo), fst.Bound.included(hi))
+            let count: u64 = 0u64
+            while st.next(map1) is .Some(e) {
+                h = fold_entry(h, e.key.view_of(), e.value)
+                count = count + 1u64
+            }
+            h = mix(h, count)
+            range_q_count = range_q_count + 1u64
+        }
+        pos = line_end + 1u64
+    }
+    h = mix(h, range_q_count)
+
+    // 3b. Subsequence automaton queries
+    let subseq_q_count: u64 = 0u64
+    pos = r1 + 1u64
+    while pos < r2 {
+        let line_end: u64 = match find_byte(data, pos, r2, 10u8) {
+            .Some(i) => i,
+            .None => r2,
+        }
+        if line_end > pos {
+            let pat: str = try { std.text.from_utf8_slice(data[pos..line_end])? } catch {
+                _ => return REJECTED,
+            }
+            let st: fst.Stream = map1.search(fst.Automaton.subsequence(pat))
+            let count: u64 = 0u64
+            while st.next(map1) is .Some(e) {
+                h = fold_entry(h, e.key.view_of(), e.value)
+                count = count + 1u64
+            }
+            h = mix(h, count)
+            subseq_q_count = subseq_q_count + 1u64
+        }
+        pos = line_end + 1u64
+    }
+    h = mix(h, subseq_q_count)
+
+    // 3c. Levenshtein distance-1/2 automaton queries
+    let lev_q_count: u64 = 0u64
+    pos = r2 + 1u64
+    while pos < s3 {
+        let line_end: u64 = match find_byte(data, pos, s3, 10u8) {
+            .Some(i) => i,
+            .None => s3,
+        }
+        if line_end > pos {
+            let tab: u64 = match find_byte(data, pos, line_end, 9u8) {
+                .Some(i) => i,
+                .None => return REJECTED,
+            }
+            if tab == pos || tab + 1u64 >= line_end {
+                return REJECTED
+            }
+            let term: str = try { std.text.from_utf8_slice(data[pos..tab])? } catch {
+                _ => return REJECTED,
+            }
+            let dist: u64 = match parse_u64_ascii(data[tab + 1u64..line_end]) {
+                .Some(d) => d,
+                .None => return REJECTED,
+            }
+            if dist > 2u64 {
+                return REJECTED
+            }
+            let st: fst.Stream = map1.search(fst.Automaton.levenshtein(term, dist.to_u32()))
+            let count: u64 = 0u64
+            while st.next(map1) is .Some(e) {
+                h = fold_entry(h, e.key.view_of(), e.value)
+                count = count + 1u64
+            }
+            h = mix(h, count)
+            lev_q_count = lev_q_count + 1u64
+        }
+        pos = line_end + 1u64
+    }
+    h = mix(h, lev_q_count)
+
+    // 4. Build FST #2 from Section 4
+    let map2: fst.FstMap = match build_map_from_section(data, s3 + 1u64, n) {
+        .Some(m) => m,
+        .None => return REJECTED,
+    }
+    h = mix(h, map2.len())
+
+    // 5. Streaming multi-FST union & intersection (order-independent IndexedValue fold)
+    let u_st: fst.OpStream = fst.OpBuilder.new()
+        .add_map(map1.clone())
+        .add_map(map2.clone())
+        .union()
+    let union_count: u64 = 0u64
+    while u_st.next() is .Some(item) {
+        h = fold_op_entry(h, item.key.view_of(), item.values.view_of())
+        union_count = union_count + 1u64
+    }
+    h = mix(h, union_count)
+
+    let i_st: fst.OpStream = fst.OpBuilder.new()
+        .add_map(move map1)
+        .add_map(move map2)
+        .intersection()
+    let inter_count: u64 = 0u64
+    while i_st.next() is .Some(item) {
+        h = fold_op_entry(h, item.key.view_of(), item.values.view_of())
+        inter_count = inter_count + 1u64
+    }
+    mix(h, inter_count)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Section 1: 8 sorted keys
+    buf.push_str("alpha_001\t10\n")
+    buf.push_str("cache\t200\n")
+    buf.push_str("cached\t300\n")
+    buf.push_str("caches\t400\n")
+    buf.push_str("parser\t50\n")
+    buf.push_str("router\t60\n")
+    buf.push_str("shard\t70\n")
+    buf.push_str("shards\t80\n")
+    buf.push_byte(0u8)
+    // Section 2: 4 probes (2 hits, 2 misses)
+    buf.push_str("cache\n")
+    buf.push_str("missing_1\n")
+    buf.push_str("shard\n")
+    buf.push_str("missing_2\n")
+    buf.push_byte(0u8)
+    // Section 3: 3a range, 3b subseq, 3c levenshtein
+    buf.push_str("cache\tparser\n")
+    buf.push_str("zzz_a\tzzz_z\n")
+    buf.push_byte(30u8)
+    buf.push_str("cch\n")
+    buf.push_str("shd\n")
+    buf.push_byte(30u8)
+    buf.push_str("cache\t1\n")
+    buf.push_str("shard\t2\n")
+    buf.push_byte(0u8)
+    // Section 4: 4 sorted keys (2 overlapping with v2 < v1 and v2 > v1, 2 fresh)
+    buf.push_str("beta_001\t15\n")
+    buf.push_str("cache\t50\n")
+    buf.push_str("shard\t900\n")
+    buf.push_str("zeta_001\t99\n")
+
+    let sample: Vec<u8> = buf.into_vec()
+    let p: u64 = one_call(sample.view_of())
+    assert p != REJECTED
+    assert p == 17539514463883456355u64
+    assert run_kernel(sample.view_of(), 0u32, 1u32) == p
+    assert run_kernel(sample.view_of(), 7u32, 2u32) != REJECTED
+
+    let bad: [u8; 1] = [0u8]
+    assert one_call(bad) == REJECTED
+}

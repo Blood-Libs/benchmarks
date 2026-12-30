@@ -30,6 +30,14 @@ const ALL_SLUGS = [
   '12-oxc-parser',
   '13-geo-rstar',
   '14-xml-encoding',
+  '15-jaq',
+  '16-whatwg-url',
+  '17-tiktoken',
+  '18-graphql-parser',
+  '19-hcl',
+  '20-qrcode',
+  '21-wasmparser',
+  '22-fst',
 ];
 
 const P = 0x100000001b3n;

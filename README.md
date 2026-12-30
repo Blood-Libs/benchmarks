@@ -1,20 +1,18 @@
-# Blood-Libs/benchmarks — Blood `v0.0.26` vs Rust `1.101`
+# Blood-Libs/benchmarks — Blood `v0.0.26` vs Rust `1.101` (22 Libraries)
 
-Reproducible, anti-cheat-verified **Native Linux x86_64 + Freestanding `wasm32-unknown-unknown`** benchmark suite comparing all 14 pure-Blood libraries in [`Blood-Libs`](https://github.com/Blood-Libs) against their upstream Rust crates.
+Reproducible, anti-cheat-verified **Native Linux x86_64 + Freestanding `wasm32-unknown-unknown`** benchmark suite comparing all **22 pure-Blood libraries** in [`Blood-Libs`](https://github.com/Blood-Libs) against their upstream Rust crates.
 
-*(Versão detalhada em português: [`RELATORIO.pt-BR.md`](./RELATORIO.pt-BR.md).)*
+## Summary Across All 22 Libraries (No Cherry-Picking)
 
-## Summary (No Cherry-Picking)
-
-| Metric | Score (Blood vs Rust) | Geometric Mean | Notes |
+| Metric | All 22 Libraries (Score) | Geometric Mean (All 22) | Wave 1 `v0.2.0` (14 Optimized Libs) |
 |---|---|---|---|
-| **Native LLVM Tests (`blood test --engine native`)** | **14/14 repos · 949/949 tests** | — | 0 failed, 0 refused, 31.0s total across 119,854 LOC |
-| **Native x86_64 Speed** | **Blood 6/14** · Rust 8/14 | Rust 1.19× faster | Blood wins `sqlparser` (4.20×), `web-feeds` (3.54×), `tantivy` (1.75×), `acp` (1.48×), `cel` (1.35×), `xlsx` (1.03×); Rust wins `minijinja` (8.68×), `mail-parser` (3.37×) |
-| **Freestanding `wasm32-unknown-unknown` (0 host imports)** | **Blood 14/14 (100%)** · Rust 9/14 (64%) | — | 5 Rust crates require `wasm-bindgen` / fail freestanding (`uuid`/`getrandom`/`Date.now`/`getTimezoneOffset`) |
-| **WASM32 Speed (Node v22 V8, 9 shared pairs)** | **Blood 3/9** · Rust 6/9 | Rust 1.81× faster | Blood wins `sqlparser` (2.64×), `acp` (1.28×), `cel` (1.06×) |
-| **WASM32 Size (`size + wasm-opt -Oz` gzip, 9 pairs)** | **Blood 9/9 (100%)** | **-53%** (2.14× smaller) | Unanimous: `17.1 KiB` (`geo-rstar`) to `260.7 KiB` (`cel`), up to −89% |
-| **Native ELF Binary Size** | **Blood 14/14 (100%)** | **-65%** (2.86× smaller) | Unanimous: −22% to −88% |
-| **Native Peak RSS** | **Blood 12/14 (86%)** | **-25%** | Rust wins `oxc-parser` (bumpalo arena: 4.9 vs 12.2 MB) and `xml-encoding` (4.2 vs 6.6 MB) |
+| **Native LLVM Tests (`--engine native`)** | **22/22 repos · 1,251/1,251 tests** | — | `0 failed, 0 refused` (47.1s across 196,128 LOC) |
+| **Native x86_64 Speed** | **Blood 17/22** · Rust 5/22 | **Blood 1.90× faster** | **Blood 12/14** (**Blood 1.97× faster**; **2.34×** over `v0.1.0`) |
+| **Freestanding `wasm32-unknown-unknown` (0 imports)** | **Blood 22/22 (100%)** · Rust 17/22 (77%) | — | 5 Rust crates require `wasm-bindgen` / fail freestanding |
+| **WASM32 Speed (Node v22 V8, 17 shared pairs)** | **Blood 11/17** · Rust 6/17 | **Blood 1.52× faster** | **Blood 6/9** (**Blood 1.39× faster**) |
+| **WASM32 Size (`size + wasm-opt -Oz` gz, 17 pairs)** | **Blood 16/17** | **-48%** (1.93× smaller) | Smallest: `13.3 KiB` (`qrcode`), `16.0 KiB` (`geo-rstar`), up to −88% |
+| **Native ELF Binary Size** | **Blood 21/22** | **-58%** (2.38× smaller) | Up to −87% (`rrule`, `sqlparser`, `tantivy`) |
+| **Native Peak RSS** | **Blood 21/22** | **-31%** | Up to −74% (`tantivy`), −69% (`fst`), −63% (`rrule`) |
 
 ## Hardware, Toolchains & Anti-Cheat Gates
 
@@ -23,60 +21,103 @@ Reproducible, anti-cheat-verified **Native Linux x86_64 + Freestanding `wasm32-u
 - **Build flags:** Blood uses `0 unsafe`, `caps: []`, default overflow traps enabled (`--release --opt 3 --lto thin` native; `--opt 3` / `--opt z` WASM). Rust uses `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`, and `+simd128 --stack-first -zstack-size=1048576` for WASM32.
 - **Hard anti-cheat gates:** deterministic fixture SHA-256; exact FNV-1a 64-bit payload checksum equality (`Blood Native == Rust Native == Blood WASM == Rust WASM`); `imports.length === 0` and stripped `name` section in WASM; `5×` liveness scaling check (`T(5·iters)/T(iters) ∈ [3.2, 7.0]`); 15 ABBA samples (native) and 21 ABBA samples (WASM).
 
-## Native x86_64 Results (14/14)
+## Native x86_64 Results (22/22)
 
-| # | Library | Blood ms/call | Rust ms/call | Faster | Blood RSS | Rust RSS | Blood ELF | Rust ELF | Δ ELF |
-|---|---|---:|---:|---|---:|---:|---:|---:|---:|
-| 01 | [`minijinja`](https://github.com/Blood-Libs/minijinja) | 3.422 | 0.394 | Rust 8.68× | 3228 KiB | 3500 KiB | 680.5 KiB | 1256.4 KiB | -46% |
-| 02 | [`jsonschema`](https://github.com/Blood-Libs/jsonschema) | 2.025 | 0.822 | Rust 2.46× | 4036 KiB | 7196 KiB | 1318.7 KiB | 5870.7 KiB | -78% |
-| 03 | [`cel`](https://github.com/Blood-Libs/cel) | 4.333 | 5.845 | **Blood 1.35×** | 2972 KiB | 5176 KiB | 1146.7 KiB | 2919.2 KiB | -61% |
-| 04 | [`xlsx`](https://github.com/Blood-Libs/xlsx) | 2.014 | 2.072 | **Blood 1.03×** | 3732 KiB | 4580 KiB | 881.1 KiB | 2052.6 KiB | -57% |
-| 05 | [`mail-parser`](https://github.com/Blood-Libs/mail-parser) | 2.299 | 0.681 | Rust 3.37× | 2432 KiB | 2792 KiB | 306.6 KiB | 702.0 KiB | -56% |
-| 06 | [`web-feeds`](https://github.com/Blood-Libs/web-feeds) | 1.006 | 3.558 | **Blood 3.54×** | 3780 KiB | 6432 KiB | 702.8 KiB | 2883.9 KiB | -76% |
-| 07 | [`sqlparser`](https://github.com/Blood-Libs/sqlparser) | 1.383 | 5.801 | **Blood 4.20×** | 2164 KiB | 4280 KiB | 405.9 KiB | 2575.5 KiB | -84% |
-| 08 | [`taffy`](https://github.com/Blood-Libs/taffy) | 0.431 | 0.329 | Rust 1.31× | 2468 KiB | 2708 KiB | 344.1 KiB | 673.4 KiB | -49% |
-| 09 | [`rrule`](https://github.com/Blood-Libs/rrule) | 2.334 | 1.854 | Rust 1.26× | 2212 KiB | 5160 KiB | 396.1 KiB | 3285.4 KiB | -88% |
-| 10 | [`acp`](https://github.com/Blood-Libs/acp) | 1.063 | 1.578 | **Blood 1.48×** | 3004 KiB | 3296 KiB | 1090.3 KiB | 1434.4 KiB | -24% |
-| 11 | [`tantivy`](https://github.com/Blood-Libs/tantivy) | 2.375 | 4.156 | **Blood 1.75×** | 4224 KiB | 16068 KiB | 783.0 KiB | 4445.4 KiB | -82% |
-| 12 | [`oxc-parser`](https://github.com/Blood-Libs/oxc-parser) | 1.709 | 1.080 | Rust 1.58× | 12176 KiB | 4852 KiB | 423.3 KiB | 1285.9 KiB | -67% |
-| 13 | [`geo-rstar`](https://github.com/Blood-Libs/geo-rstar) | 3.015 | 1.404 | Rust 2.15× | 2700 KiB | 3236 KiB | 192.9 KiB | 344.9 KiB | -44% |
-| 14 | [`xml-encoding`](https://github.com/Blood-Libs/xml-encoding) | 1.784 | 1.249 | Rust 1.43× | 6592 KiB | 4168 KiB | 417.6 KiB | 533.0 KiB | -22% |
+| # | Library | Ver | Blood ms/call | Rust ms/call | Faster | Blood RSS | Rust RSS | Blood ELF | Rust ELF | Δ ELF |
+|---|---|---|---:|---:|---|---:|---:|---:|---:|---:|
+| 01 | [`minijinja`](https://github.com/Blood-Libs/minijinja) | `v0.2.0` | 0.188 | 0.407 | **Blood 2.17×** | 2468 KiB | 3364 KiB | 758.1 KiB | 1256.4 KiB | -40% |
+| 02 | [`jsonschema`](https://github.com/Blood-Libs/jsonschema) | `v0.2.0` | 0.453 | 0.803 | **Blood 1.77×** | 3624 KiB | 7632 KiB | 1355.0 KiB | 5870.7 KiB | -77% |
+| 03 | [`cel`](https://github.com/Blood-Libs/cel) | `v0.2.0` | 1.666 | 5.815 | **Blood 3.49×** | 2764 KiB | 5060 KiB | 1165.8 KiB | 2919.2 KiB | -60% |
+| 04 | [`xlsx`](https://github.com/Blood-Libs/xlsx) | `v0.2.0` | 1.684 | 2.090 | **Blood 1.24×** | 3772 KiB | 4880 KiB | 894.0 KiB | 2052.6 KiB | -56% |
+| 05 | [`mail-parser`](https://github.com/Blood-Libs/mail-parser) | `v0.2.0` | 0.870 | 0.719 | Rust 1.21× | 2476 KiB | 2760 KiB | 363.1 KiB | 702.0 KiB | -48% |
+| 06 | [`web-feeds`](https://github.com/Blood-Libs/web-feeds) | `v0.2.0` | 0.690 | 3.444 | **Blood 4.99×** | 3440 KiB | 6428 KiB | 770.0 KiB | 2883.9 KiB | -73% |
+| 07 | [`sqlparser`](https://github.com/Blood-Libs/sqlparser) | `v0.2.0` | 0.852 | 5.560 | **Blood 6.53×** | 2216 KiB | 4588 KiB | 379.1 KiB | 2575.5 KiB | -85% |
+| 08 | [`taffy`](https://github.com/Blood-Libs/taffy) | `v0.2.0` | 0.274 | 0.323 | **Blood 1.18×** | 2424 KiB | 2800 KiB | 332.9 KiB | 673.4 KiB | -51% |
+| 09 | [`rrule`](https://github.com/Blood-Libs/rrule) | `v0.2.0` | 0.527 | 1.900 | **Blood 3.60×** | 1884 KiB | 5136 KiB | 416.1 KiB | 3285.4 KiB | -87% |
+| 10 | [`acp`](https://github.com/Blood-Libs/acp) | `v0.2.0` | 0.867 | 1.569 | **Blood 1.81×** | 3020 KiB | 3300 KiB | 1156.5 KiB | 1434.4 KiB | -19% |
+| 11 | [`tantivy`](https://github.com/Blood-Libs/tantivy) | `v0.2.0` | 1.263 | 3.547 | **Blood 2.81×** | 4248 KiB | 16112 KiB | 801.3 KiB | 4445.4 KiB | -82% |
+| 12 | [`oxc-parser`](https://github.com/Blood-Libs/oxc-parser) | `v0.2.0` | 0.902 | 1.141 | **Blood 1.26×** | 8328 KiB | 4748 KiB | 452.9 KiB | 1285.9 KiB | -65% |
+| 13 | [`geo-rstar`](https://github.com/Blood-Libs/geo-rstar) | `v0.2.0` | 1.559 | 1.480 | Rust 1.05× | 2920 KiB | 3224 KiB | 194.3 KiB | 344.9 KiB | -44% |
+| 14 | [`xml-encoding`](https://github.com/Blood-Libs/xml-encoding) | `v0.2.0` | 1.097 | 1.281 | **Blood 1.17×** | 3808 KiB | 4220 KiB | 456.6 KiB | 533.0 KiB | -14% |
+| 15 | [`jaq`](https://github.com/Blood-Libs/jaq) | `v0.1.0` | 0.594 | 6.680 | **Blood 11.24×** | 4332 KiB | 4704 KiB | 1707.4 KiB | 1235.2 KiB | 38% |
+| 16 | [`whatwg-url`](https://github.com/Blood-Libs/whatwg-url) | `v0.1.0` | 1.841 | 1.375 | Rust 1.34× | 2112 KiB | 2320 KiB | 239.5 KiB | 525.8 KiB | -54% |
+| 17 | [`tiktoken`](https://github.com/Blood-Libs/tiktoken) | `v0.1.0` | 1.121 | 5.112 | **Blood 4.56×** | 2976 KiB | 4796 KiB | 679.8 KiB | 1927.5 KiB | -65% |
+| 18 | [`graphql-parser`](https://github.com/Blood-Libs/graphql-parser) | `v0.1.0` | 0.814 | 2.470 | **Blood 3.03×** | 2124 KiB | 2428 KiB | 293.8 KiB | 606.2 KiB | -52% |
+| 19 | [`hcl`](https://github.com/Blood-Libs/hcl) | `v0.1.0` | 0.705 | 1.504 | **Blood 2.13×** | 1936 KiB | 2480 KiB | 317.9 KiB | 643.6 KiB | -51% |
+| 20 | [`qrcode`](https://github.com/Blood-Libs/qrcode) | `v0.1.0` | 41.310 | 81.476 | **Blood 1.97×** | 1596 KiB | 2184 KiB | 196.6 KiB | 337.8 KiB | -42% |
+| 21 | [`wasmparser`](https://github.com/Blood-Libs/wasmparser) | `v0.1.0` | 1.535 | 0.639 | Rust 2.40× | 2396 KiB | 2676 KiB | 249.8 KiB | 674.7 KiB | -63% |
+| 22 | [`fst`](https://github.com/Blood-Libs/fst) | `v0.1.0` | 17.009 | 8.303 | Rust 2.05× | 2404 KiB | 7792 KiB | 236.3 KiB | 394.0 KiB | -40% |
 
 ## WASM32 Results (`wasm32-unknown-unknown`, Node v22 V8, 0 Host Imports)
 
 | # | Library | Blood ms | Rust ms | Faster | Blood `speed` gz | Rust `speed` gz | Blood `Oz` gz | Rust `Oz` gz | Δ `Oz` gz |
 |---|---|---:|---:|---|---:|---:|---:|---:|---:|
-| 01 | [`minijinja`](https://github.com/Blood-Libs/minijinja) | 7.646 | 0.681 | Rust 11.23× | 201.0 KiB | 314.4 KiB | **167.0 KiB** | 229.3 KiB | -27% |
-| 02 | [`jsonschema`](https://github.com/Blood-Libs/jsonschema) | 5.195 | N/A | **Blood only** | 402.7 KiB | N/A | **289.9 KiB** | N/A | — |
-| 03 | [`cel`](https://github.com/Blood-Libs/cel) | 10.427 | 11.025 | **Blood 1.06×** | 334.7 KiB | 584.4 KiB | **260.7 KiB** | 493.5 KiB | -47% |
-| 04 | [`xlsx`](https://github.com/Blood-Libs/xlsx) | 3.272 | N/A | **Blood only** | 273.6 KiB | N/A | **213.4 KiB** | N/A | — |
-| 05 | [`mail-parser`](https://github.com/Blood-Libs/mail-parser) | 3.413 | 0.958 | Rust 3.56× | 68.9 KiB | 134.0 KiB | **59.2 KiB** | 121.0 KiB | -51% |
-| 06 | [`web-feeds`](https://github.com/Blood-Libs/web-feeds) | 1.842 | N/A | **Blood only** | 219.2 KiB | N/A | **167.6 KiB** | N/A | — |
-| 07 | [`sqlparser`](https://github.com/Blood-Libs/sqlparser) | 2.705 | 7.135 | **Blood 2.64×** | 88.0 KiB | 729.5 KiB | **51.0 KiB** | 464.2 KiB | -89% |
-| 08 | [`taffy`](https://github.com/Blood-Libs/taffy) | 0.829 | 0.499 | Rust 1.66× | 83.8 KiB | 117.3 KiB | **57.3 KiB** | 96.5 KiB | -41% |
-| 09 | [`rrule`](https://github.com/Blood-Libs/rrule) | 4.799 | N/A | **Blood only** | 92.5 KiB | N/A | **67.9 KiB** | N/A | — |
-| 10 | [`acp`](https://github.com/Blood-Libs/acp) | 1.734 | 2.216 | **Blood 1.28×** | 259.5 KiB | 295.0 KiB | **169.8 KiB** | 222.0 KiB | -24% |
-| 11 | [`tantivy`](https://github.com/Blood-Libs/tantivy) | 4.183 | N/A | **Blood only** | 178.1 KiB | N/A | **124.5 KiB** | N/A | — |
-| 12 | [`oxc-parser`](https://github.com/Blood-Libs/oxc-parser) | 3.224 | 1.001 | Rust 3.22× | 115.2 KiB | 313.2 KiB | **78.5 KiB** | 217.5 KiB | -64% |
-| 13 | [`geo-rstar`](https://github.com/Blood-Libs/geo-rstar) | 3.231 | 2.361 | Rust 1.37× | 21.8 KiB | 29.6 KiB | **17.1 KiB** | 27.9 KiB | -39% |
-| 14 | [`xml-encoding`](https://github.com/Blood-Libs/xml-encoding) | 3.509 | 1.395 | Rust 2.51× | 82.4 KiB | 162.8 KiB | **79.0 KiB** | 155.1 KiB | -49% |
+| 01 | [`minijinja`](https://github.com/Blood-Libs/minijinja) | 0.303 | 0.678 | **Blood 2.23×** | 230.9 KiB | 314.4 KiB | **182.1 KiB** | 229.3 KiB | -21% |
+| 02 | [`jsonschema`](https://github.com/Blood-Libs/jsonschema) | 0.971 | N/A | **Blood only** | 401.8 KiB | N/A | **292.8 KiB** | N/A | — |
+| 03 | [`cel`](https://github.com/Blood-Libs/cel) | 3.698 | 10.977 | **Blood 2.97×** | 340.9 KiB | 584.4 KiB | **264.9 KiB** | 493.5 KiB | -46% |
+| 04 | [`xlsx`](https://github.com/Blood-Libs/xlsx) | 2.380 | N/A | **Blood only** | 277.6 KiB | N/A | **214.3 KiB** | N/A | — |
+| 05 | [`mail-parser`](https://github.com/Blood-Libs/mail-parser) | 1.535 | 1.042 | Rust 1.47× | 88.0 KiB | 134.0 KiB | **72.3 KiB** | 121.0 KiB | -40% |
+| 06 | [`web-feeds`](https://github.com/Blood-Libs/web-feeds) | 1.301 | N/A | **Blood only** | 230.8 KiB | N/A | **177.4 KiB** | N/A | — |
+| 07 | [`sqlparser`](https://github.com/Blood-Libs/sqlparser) | 1.563 | 6.746 | **Blood 4.32×** | 89.5 KiB | 729.5 KiB | **56.8 KiB** | 464.2 KiB | -88% |
+| 08 | [`taffy`](https://github.com/Blood-Libs/taffy) | 0.470 | 0.506 | **Blood 1.08×** | 69.6 KiB | 117.3 KiB | **49.7 KiB** | 96.5 KiB | -48% |
+| 09 | [`rrule`](https://github.com/Blood-Libs/rrule) | 1.044 | N/A | **Blood only** | 93.1 KiB | N/A | **68.2 KiB** | N/A | — |
+| 10 | [`acp`](https://github.com/Blood-Libs/acp) | 1.464 | 2.321 | **Blood 1.59×** | 269.4 KiB | 295.0 KiB | **169.3 KiB** | 222.0 KiB | -24% |
+| 11 | [`tantivy`](https://github.com/Blood-Libs/tantivy) | 2.122 | N/A | **Blood only** | 179.0 KiB | N/A | **130.2 KiB** | N/A | — |
+| 12 | [`oxc-parser`](https://github.com/Blood-Libs/oxc-parser) | 1.615 | 0.954 | Rust 1.69× | 112.7 KiB | 313.2 KiB | **80.6 KiB** | 217.5 KiB | -63% |
+| 13 | [`geo-rstar`](https://github.com/Blood-Libs/geo-rstar) | 1.982 | 2.535 | **Blood 1.28×** | 19.2 KiB | 29.6 KiB | **16.0 KiB** | 27.9 KiB | -43% |
+| 14 | [`xml-encoding`](https://github.com/Blood-Libs/xml-encoding) | 1.825 | 1.389 | Rust 1.31× | 91.2 KiB | 162.8 KiB | **87.7 KiB** | 155.1 KiB | -43% |
+| 15 | [`jaq`](https://github.com/Blood-Libs/jaq) | 0.967 | 13.462 | **Blood 13.91×** | 550.4 KiB | 298.7 KiB | **423.3 KiB** | 221.8 KiB | 91% |
+| 16 | [`whatwg-url`](https://github.com/Blood-Libs/whatwg-url) | 3.923 | 2.062 | Rust 1.90× | 38.6 KiB | 90.4 KiB | **33.1 KiB** | 83.3 KiB | -60% |
+| 17 | [`tiktoken`](https://github.com/Blood-Libs/tiktoken) | 1.663 | 8.588 | **Blood 5.16×** | 56.9 KiB | 412.2 KiB | **50.8 KiB** | 345.5 KiB | -85% |
+| 18 | [`graphql-parser`](https://github.com/Blood-Libs/graphql-parser) | 1.352 | 3.427 | **Blood 2.54×** | 65.8 KiB | 102.6 KiB | **55.1 KiB** | 87.7 KiB | -37% |
+| 19 | [`hcl`](https://github.com/Blood-Libs/hcl) | 1.427 | 2.123 | **Blood 1.49×** | 80.5 KiB | 132.6 KiB | **65.0 KiB** | 108.7 KiB | -40% |
+| 20 | [`qrcode`](https://github.com/Blood-Libs/qrcode) | 52.238 | 124.044 | **Blood 2.37×** | 18.2 KiB | 21.8 KiB | **13.3 KiB** | 21.0 KiB | -37% |
+| 21 | [`wasmparser`](https://github.com/Blood-Libs/wasmparser) | 2.644 | 1.220 | Rust 2.17× | 45.3 KiB | 119.8 KiB | **38.4 KiB** | 102.5 KiB | -62% |
+| 22 | [`fst`](https://github.com/Blood-Libs/fst) | 25.360 | 11.015 | Rust 2.30× | 55.0 KiB | 56.5 KiB | **50.4 KiB** | 52.4 KiB | -4% |
 
-## Honest Caveats
+## Wave 1 Optimization Evolution (`v0.1.0` → `v0.2.0`)
 
-- **`minijinja`**: Rust `minijinja` compiles templates into a flat bytecode VM with zero-copy `Cow<str>` slices, whereas this initial Blood port evaluates the AST with per-node string/value allocations (clear future optimization target). Blood produces a 46% smaller native binary and 27–36% smaller gzipped WASM with 0 `unsafe`.
-- **`jsonschema`**: Rust `jsonschema` fails the freestanding `wasm32-unknown-unknown` (0 host imports) gate because `ahash`/`getrandom` pulls 6 `wasm-bindgen` imports (`getRandomValues`). Blood runs 100% freestanding with 0 host imports, 78% smaller native ELF, 44% lower Peak RSS, and 7× faster release compile.
-- **`cel`**: Blood is faster than Rust on both Native (1.35×) and WASM32 (1.06×), with 43% lower Peak RSS, 61% smaller native binary, and 47% smaller `wasm-opt -Oz` gzipped WASM. (Rust `chrono` feature disabled to keep Rust freestanding in WASM32; workload uses non-timestamp expressions.)
-- **`xlsx`**: Blood edges out Rust natively (1.03×) with 57% smaller ELF and 19% lower RSS, and runs 100% freestanding in WASM32 (0 host imports). Rust `rust_xlsxwriter` calls `SystemTime::now()` on `Workbook::new()`, trapping in freestanding WASM unless its `wasm` feature is enabled (which adds 9 `wasm-bindgen`/`Date.now` host imports).
-- **`mail-parser`**: Rust `mail-parser` leads on throughput (3.37× native / 3.56× WASM) via mature bitmask-tuned zero-copy scanning. Blood runs with 0 `unsafe`, 56% smaller native ELF, 51% smaller gzipped WASM (`59.2 KiB`), and 13% lower RSS.
-- **`web-feeds`**: Blood is 3.54× faster than Rust natively with 76% smaller ELF and 41% lower RSS, and compiles cleanly to freestanding WASM32 (`167.6 KiB` Oz gz, 0 host imports). Upstream `feed-rs` does not compile on freestanding `wasm32-unknown-unknown` because it unconditionally depends on `uuid` v4 (`getrandom`).
-- **`sqlparser`**: Blood is 4.20× faster natively and 2.64× faster in WASM32, with an 89% smaller gzipped WASM (`51.0 KiB` vs `464.2 KiB`) and 49% lower RSS. Caveat: `datafusion-sqlparser-rs` carries a much broader >15-dialect AST enum (Snowflake, BigQuery, Hive, DuckDB, etc.), while this package targets PostgreSQL/ANSI/Generic/MySQL/SQLite with a compact AST.
-- **`taffy`**: Blood tracks within 1.31× of upstream Rust natively (`0.431 ms` vs `0.329 ms`) and 1.66× in WASM32, while shipping a 49% smaller native binary and 41% smaller gzipped WASM (`57.3 KiB`).
-- **`rrule`**: Blood is within 1.26× of Rust natively with 88% smaller binary (`396 KiB` vs `3.28 MB`) and 57% lower RSS, and runs 100% freestanding in WASM32 (`67.9 KiB` Oz gz, 0 host imports). Rust `rrule` pulls 11 `wasm-bindgen` host imports (`Date::getTimezoneOffset`) via `chrono`.
-- **`acp`**: Blood beats Rust on both Native (1.48×) and WASM32 (1.28×), with 24% smaller native ELF and `wasm-opt -Oz` gzipped WASM (`169.8 KiB` vs `222.0 KiB`), 9% lower RSS, and 8× faster cold compile.
-- **`tantivy`**: Caveat: in this ephemeral in-RAM 400-doc benchmark, Blood is 1.75× faster with 74% lower RSS (`4.2 MB` vs `16.1 MB`) because Rust `tantivy` allocates a 15 MB writer arena engineered for multi-GB persistent disk (`mmap`) indexes where Rust Tantivy excels. Blood also compiles to freestanding WASM32 (`124.5 KiB` Oz gz, 0 host imports), whereas Rust `tantivy` does not compile freestanding (`uuid`/`getrandom`/threads).
-- **`oxc-parser`**: With `0 unsafe`, Blood parses at ~119 MB/s natively — within 1.58× of Oxc Rust (~188 MB/s, bumpalo arena + `unsafe`) — while producing a 67% smaller native binary, 64% smaller gzipped WASM (`78.5 KiB` vs `217.5 KiB`), and 18.7× faster build (`1.9s` vs `35.5s`). Oxc Rust wins on Peak RSS (`4.9 MB` vs `12.2 MB`) thanks to its bumpalo arena.
-- **`geo-rstar`**: Rust leads 2.15× natively and 1.37× in WASM32. Blood ships a 44% smaller native binary, 17% lower RSS, and a tiny `17.1 KiB` gzipped WASM (`wasm-opt -Oz`, 39% smaller than Rust).
-- **`xml-encoding`**: Against Firefox's hand-tuned SIMD `encoding_rs` + `roxmltree`, zero-`unsafe` Blood stays within 1.43× natively (`1.784 ms` vs `1.249 ms`) and 2.51× in WASM32, with a 49% smaller gzipped WASM (`79.0 KiB` vs `155.1 KiB`).
+| # | Library | `v0.1.0` Native | `v0.2.0` Native | Native Speedup | `v0.1.0` WASM | `v0.2.0` WASM | WASM Speedup | `v0.1.0 → v0.2.0` RSS |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 01 | [`minijinja`](https://github.com/Blood-Libs/minijinja) | 3.422 ms | **0.188 ms** | **18.20×** | 7.646 ms | **0.303 ms** | **25.21×** | 3228 → 2468 KiB |
+| 02 | [`jsonschema`](https://github.com/Blood-Libs/jsonschema) | 2.025 ms | **0.453 ms** | **4.47×** | 5.195 ms | **0.971 ms** | **5.35×** | 4036 → 3624 KiB |
+| 03 | [`cel`](https://github.com/Blood-Libs/cel) | 4.333 ms | **1.666 ms** | **2.60×** | 10.427 ms | **3.698 ms** | **2.82×** | 2972 → 2764 KiB |
+| 04 | [`xlsx`](https://github.com/Blood-Libs/xlsx) | 2.014 ms | **1.684 ms** | **1.20×** | 3.272 ms | **2.380 ms** | **1.37×** | 3732 → 3772 KiB |
+| 05 | [`mail-parser`](https://github.com/Blood-Libs/mail-parser) | 2.299 ms | **0.870 ms** | **2.64×** | 3.413 ms | **1.535 ms** | **2.22×** | 2432 → 2476 KiB |
+| 06 | [`web-feeds`](https://github.com/Blood-Libs/web-feeds) | 1.006 ms | **0.690 ms** | **1.46×** | 1.842 ms | **1.301 ms** | **1.42×** | 3780 → 3440 KiB |
+| 07 | [`sqlparser`](https://github.com/Blood-Libs/sqlparser) | 1.383 ms | **0.852 ms** | **1.62×** | 2.705 ms | **1.563 ms** | **1.73×** | 2164 → 2216 KiB |
+| 08 | [`taffy`](https://github.com/Blood-Libs/taffy) | 0.431 ms | **0.274 ms** | **1.57×** | 0.829 ms | **0.470 ms** | **1.76×** | 2468 → 2424 KiB |
+| 09 | [`rrule`](https://github.com/Blood-Libs/rrule) | 2.334 ms | **0.527 ms** | **4.43×** | 4.799 ms | **1.044 ms** | **4.60×** | 2212 → 1884 KiB |
+| 10 | [`acp`](https://github.com/Blood-Libs/acp) | 1.063 ms | **0.867 ms** | **1.23×** | 1.734 ms | **1.464 ms** | **1.18×** | 3004 → 3020 KiB |
+| 11 | [`tantivy`](https://github.com/Blood-Libs/tantivy) | 2.375 ms | **1.263 ms** | **1.88×** | 4.183 ms | **2.122 ms** | **1.97×** | 4224 → 4248 KiB |
+| 12 | [`oxc-parser`](https://github.com/Blood-Libs/oxc-parser) | 1.709 ms | **0.902 ms** | **1.89×** | 3.224 ms | **1.615 ms** | **2.00×** | 12176 → 8328 KiB |
+| 13 | [`geo-rstar`](https://github.com/Blood-Libs/geo-rstar) | 3.015 ms | **1.559 ms** | **1.93×** | 3.231 ms | **1.982 ms** | **1.63×** | 2700 → 2920 KiB |
+| 14 | [`xml-encoding`](https://github.com/Blood-Libs/xml-encoding) | 1.784 ms | **1.097 ms** | **1.63×** | 3.509 ms | **1.825 ms** | **1.92×** | 6592 → 3808 KiB |
+
+## Honest Caveats & Notes
+
+- **`minijinja`**: In `v0.2.0`, zero-copy template/context borrowing, reusable loop/macro frames, and chunked `std.text.Builder` output delivered an **18.2× speedup** over `v0.1.0` (`3.422 ms` → `0.188 ms`), making zero-`unsafe` Blood **2.17× faster natively** and **2.23× faster in WASM32** than Rust `minijinja`, with 27% lower RSS and 40% smaller native ELF.
+- **`jsonschema`**: In `v0.2.0`, static `needs_annotations` analysis and a zero-allocation boolean `is_valid()` fast path (proven with `@budget(max_heap_allocs: 0)`) delivered a **4.47× speedup** (`2.025 ms` → `0.453 ms`), beating Rust by **1.77×** with 53% lower RSS and 77% smaller ELF. Rust `jsonschema` still fails freestanding `wasm32-unknown-unknown` (6 `wasm-bindgen`/`getRandomValues` host imports), while Blood runs 100% freestanding (`0` imports) at `0.971 ms`.
+- **`cel`**: In `v0.2.0`, comprehension/evaluator optimizations and compiled-regex caching delivered a **2.60× speedup** (`4.333 ms` → `1.666 ms`), putting Blood **3.49× faster natively** and **2.97× faster in WASM32**, with 45% lower RSS, 60% smaller ELF, and 46% smaller `Oz` gzipped WASM. (Rust `chrono` feature disabled to keep Rust freestanding in WASM32; workload uses non-timestamp expressions.)
+- **`xlsx`**: In `v0.2.0`, SIMD XML escaping and shared-string optimizations improved throughput by 20% (`2.014 ms` → `1.684 ms`), putting Blood **1.24× faster natively** with 56% smaller ELF and 23% lower RSS. Blood runs 100% freestanding in WASM32 (`0` host imports), whereas Rust `rust_xlsxwriter` traps on `SystemTime::now()` unless its `wasm` feature adds 9 `wasm-bindgen` host imports.
+- **`mail-parser`**: In `v0.2.0`, SIMD Base64 (`std.enc.base64_decode_into`), chunked Quoted-Printable, `std.bytes.find` boundary scans, and zero-alloc header/date parsing achieved a **2.64× speedup** (`2.299 ms` → `0.870 ms`). Rust `mail-parser` still leads narrowly (**1.21×** native / **1.47×** WASM) via mature bitmask-tuned zero-copy scanning; Blood ships with `0 unsafe`, 48% smaller ELF, 40% smaller `Oz` gzipped WASM, and 10% lower RSS.
+- **`web-feeds`**: In `v0.2.0`, streaming `std.json.Pull`, SIMD XML/robots scanning, static namespace interning, and zero-alloc RFC 2822/3339 date parsing sped up Blood to `0.690 ms` — **4.99× faster than Rust natively**, with 73% smaller ELF and 46% lower RSS, plus freestanding WASM32 (`0` host imports; upstream `feed-rs` fails freestanding WASM due to `uuid`/`getrandom`).
+- **`sqlparser`**: In `v0.2.0`, packed SWAR `& 0xDF` matching for all 226 keywords, a 256-byte LUT + SIMD lexer, and a zero-clone parser pushed Blood to `0.852 ms` — **6.53× faster natively** and **4.32× faster in WASM32**, with 88% smaller `Oz` gzipped WASM (`56.8 KiB` vs `464.2 KiB`) and 52% lower RSS. Caveat: `datafusion-sqlparser-rs` supports >15 dialects (Snowflake, BigQuery, Hive, DuckDB, etc.), while this package targets PostgreSQL/ANSI/Generic/MySQL/SQLite with a compact AST.
+- **`taffy`**: In `v0.2.0`, flat scratch reuse and layout fast paths delivered a **1.57× speedup** (`0.431 ms` → `0.274 ms`), flipping the lead to **Blood 1.18× faster natively** and **1.08× faster in WASM32**, with 51% smaller ELF, 49% smaller `Oz` gzipped WASM (`49.7 KiB`), and 13% lower RSS.
+- **`rrule`**: In `v0.2.0`, zero-alloc `TzKind.Builtin(u8)`, a 32-byte `Copy` `TzYearCache`, and stack `BitSet384` delivered a **4.43× speedup** (`2.334 ms` → `0.527 ms`), putting Blood **3.60× faster than Rust natively** with 87% smaller ELF (`416 KiB` vs `3.28 MB`) and 63% lower RSS, plus freestanding WASM32 (`68.2 KiB` Oz gz, `0` imports vs Rust's 11 `wasm-bindgen` imports).
+- **`acp`**: In `v0.2.0`, in-place tagged object encoding (`encode_*_typed_into`) and zero-copy `LineFramer` widened Blood's lead to **1.81× faster natively** and **1.59× faster in WASM32**, with 19% smaller ELF, 24% smaller `Oz` gzipped WASM, and 8% lower RSS.
+- **`tantivy`**: In `v0.2.0`, `term_to_slot` postings, a fused ASCII tokenizer, and streaming BM25 achieved a **1.88× speedup** (`2.375 ms` → `1.263 ms`, **2.81× faster than Rust**). Caveat: this is an ephemeral 400-doc in-RAM workload where Rust `tantivy` pays a 15 MB writer arena designed for multi-GB persistent `mmap` indexes (where Rust Tantivy excels). Blood also runs 100% freestanding in WASM32 (`130.2 KiB` Oz gz), whereas Rust `tantivy` does not compile freestanding (`uuid`/`getrandom`/threads).
+- **`oxc-parser`**: In `v0.2.0`, a zero-clone lazy lexer, 256B `ASCII_CLASS`, SWAR 85-keyword matching, and pre-sized `AstArena` delivered a **1.89× speedup** (`1.709 ms` → `0.902 ms`, **~226 MB/s** with `0 unsafe`!), beating Oxc Rust (**1.26× faster natively**) while cutting Blood RSS by 32% (`12.2 MB` → `8.3 MB`) and producing a 65% smaller ELF and 63% smaller `Oz` gzipped WASM (`80.6 KiB` vs `217.5 KiB`). Oxc Rust still leads in WASM32 speed (**1.69×**) and Peak RSS (`4.7 MB` via bumpalo arena).
+- **`geo-rstar`**: In `v0.2.0`, a flat `child_pool` arena, in-place STR quickselect, iterative `[u64; 64]` stack traversals, and a 16-byte `Copy` kNN heap achieved a **1.93× speedup** (`3.015 ms` → `1.559 ms`), pulling to a virtual tie natively (Rust **1.05×**) and flipping WASM32 to **Blood 1.28× faster**, in just **`16.0 KiB`** `Oz` gzipped WASM (−43% vs Rust) with 44% smaller ELF and 9% lower RSS.
+- **`xml-encoding`**: In `v0.2.0`, compacting `NodeRecord` (280B → 72B) and `AttrRecord` (120B → 40B `Copy`) plus SIMD `from_windows_1252` and `Bytes.write_spare` delivered a **1.63× speedup** and **−42% Peak RSS** (`6.6 MB` → `3.8 MB`), beating Firefox's hand-tuned SIMD `encoding_rs` + `roxmltree` natively by **1.17×** with `0 unsafe` and 10% lower RSS! Rust still leads in WASM32 speed (**1.31×**), while Blood ships a 43% smaller `Oz` gzipped WASM (`87.7 KiB` vs `155.1 KiB`).
+- **`jaq`**: With a zero-copy direct fast-path evaluator, in-place `|=` updates, and a single-pass JSON parser/encoder, zero-`unsafe` Blood `jaq` runs **11.24× faster than Rust `jaq` natively** (`0.594 ms` vs `6.680 ms`) and **13.91× faster in WASM32** (`0.967 ms` vs `13.462 ms`) with lower Peak RSS (`4332` vs `4704 KiB`), bit-identical JSON outputs, and fatal `EvalLimits` DoS guards. Trade-off: the dual direct + continuation evaluator produces a larger binary than Rust `jaq` (`1,707` vs `1,235 KiB` ELF; `423` vs `222 KiB` `Oz` gz WASM).
+- **`whatwg-url`**: On its initial `v0.1.0` release, pure-Blood `whatwg_url` (passing 1,143/1,143 WPT tests with `@budget(max_heap_allocs: 0)` getters) stays within **1.34×** of Servo's mature `rust-url` natively while producing a **54% smaller ELF**, **60% smaller `Oz` gzipped WASM** (`33.1 KiB` vs `83.3 KiB`), 9% lower RSS, and **5.4× faster cold build** (`1.6s` vs `8.6s`).
+- **`tiktoken`**: Blood is **4.56× faster natively** and **5.16× faster in WASM32**, with **65% smaller ELF**, **85% smaller `Oz` gzipped WASM** (`50.8 KiB` vs `345.5 KiB`, 6.8× smaller!), and 38% lower RSS — with `0 unsafe`. Honest caveat: `one_call` includes `CoreBPE` construction from the `.tiktoken` table; Blood uses a dedicated zero-alloc UCD 16.0.0 pre-tokenizer scanner, whereas upstream Rust `tiktoken` compiles the PCRE `cl100k_base` regex with backtracking `fancy-regex` and clones it 128× per `CoreBPE::new` for thread-local slots (steady-state throughput gap is smaller when `CoreBPE` is reused across many requests).
+- **`graphql-parser`**: Hand-written byte-sliced lexer and recursive-descent parser make Blood **3.03× faster natively** and **2.54× faster in WASM32** than `combine`-based Rust `graphql-parser`, with 52% smaller ELF, 37% smaller `Oz` gzipped WASM (`55.1 KiB`), 13% lower RSS, and full October 2021 Spec + DoS-proof static validator included.
+- **`hcl`**: Blood's single-pass lexer/Pratt parser is **2.13× faster natively** and **1.49× faster in WASM32** than `hcl-rs`, with 51% smaller ELF, 40% smaller `Oz` gzipped WASM (`65.0 KiB`), 22% lower RSS, and 6.3× faster cold build (`1.9s` vs `11.9s`).
+- **`qrcode`**: With exact ISO/IEC 18004 pixel-for-pixel matrix parity across all 80 payloads, Blood is **1.97× faster natively** and **2.37× faster in WASM32**, while compiling a full QR + Reed-Solomon encoder into just **`13.3 KiB`** `Oz` gzipped WASM (−37% vs Rust), 42% smaller ELF, and 27% lower RSS.
+- **`wasmparser`**: Bytecode Alliance's streaming `wasmparser` validates operators on the fly without materializing per-function `Vec<Operator>` buffers and leads **2.40× natively** (`0.639 ms` vs `1.535 ms`, **~140 MB/s** in Blood with `0 unsafe`) and **2.17× in WASM32**. Blood produces a **63% smaller ELF**, **63% smaller `Oz` gzipped WASM** (`38.4 KiB` vs `102.5 KiB`), 10% lower RSS, and 5.5× faster cold build.
+- **`fst`**: Against Andrew Gallant's hand-tuned `BurntSushi/fst`, Blood's initial `v0.1.0` release trails **2.05× natively** and **2.30× in WASM32**, while using **69% less Peak RSS** (`2.4 MB` vs `7.8 MB`, 3.2× less RAM!), a **40% smaller ELF**, and a smaller `Oz` gzipped WASM (`50.4 KiB` vs `52.4 KiB`, `0` host imports).
 
 ## License
 
