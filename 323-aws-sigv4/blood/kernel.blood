@@ -1,0 +1,452 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+fn read_u16_le(data: [u8], pos: u64) -> Option<u64> {
+    if pos + 2u64 > data.len() {
+        return .None
+    }
+    let b0: u64 = data[pos].to_u64()
+    let b1: u64 = data[pos + 1u64].to_u64()
+    .Some(b0 | (b1 << 8u64))
+}
+
+@overflow(wrap)
+fn read_u32_le(data: [u8], pos: u64) -> Option<u64> {
+    if pos + 4u64 > data.len() {
+        return .None
+    }
+    let b0: u64 = data[pos].to_u64()
+    let b1: u64 = data[pos + 1u64].to_u64()
+    let b2: u64 = data[pos + 2u64].to_u64()
+    let b3: u64 = data[pos + 3u64].to_u64()
+    .Some(b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64))
+}
+
+@overflow(wrap)
+fn read_u64_le(data: [u8], pos: u64) -> Option<u64> {
+    if pos + 8u64 > data.len() {
+        return .None
+    }
+    let b0: u64 = data[pos].to_u64()
+    let b1: u64 = data[pos + 1u64].to_u64()
+    let b2: u64 = data[pos + 2u64].to_u64()
+    let b3: u64 = data[pos + 3u64].to_u64()
+    let b4: u64 = data[pos + 4u64].to_u64()
+    let b5: u64 = data[pos + 5u64].to_u64()
+    let b6: u64 = data[pos + 6u64].to_u64()
+    let b7: u64 = data[pos + 7u64].to_u64()
+    .Some(
+        b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)
+            | (b4 << 32u64) | (b5 << 40u64) | (b6 << 48u64) | (b7 << 56u64),
+    )
+}
+
+fn read_str16(data: [u8], mut pos: u64) -> Option<str> {
+    let .Some(len) = read_u16_le(data, pos) else { return .None }
+    pos += 2u64
+    if pos + len > data.len() {
+        return .None
+    }
+    let slice: [u8] = data[pos..pos + len]
+    pos += len
+    match try std.bytes.to_str(slice) {
+        .Ok(s) => .Some(move s),
+        .Err(_) => .None,
+    }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 8u64 {
+        return REJECTED
+    }
+    if data[0u64] != 'A' || data[1u64] != 'S' || data[2u64] != 'V' || data[3u64] != '4' {
+        return REJECTED
+    }
+    let .Some(n_reqs) = read_u32_le(data, 4u64) else { return REJECTED }
+    if n_reqs == 0u64 {
+        return REJECTED
+    }
+
+    let pos: u64 = 8u64
+    let scratch: aws_sigv4.SigningScratch = aws_sigv4.SigningScratch.with_capacity(
+        512u64,
+        24u64,
+        24u64,
+        4096u64,
+    )
+    let hdrs: Vec<aws_sigv4.HeaderPair> = Vec.with_capacity(16u64)
+    let empty_excl: [str; 0] = []
+    let h: u64 = FNV_OFFSET
+
+    let i: u64 = 0u64
+    while i < n_reqs {
+        if pos + 14u64 > n {
+            return REJECTED
+        }
+        let flags: u8 = data[pos]
+        let body_kind: u8 = data[pos + 1u64]
+        let .Some(time_u64) = read_u64_le(data, pos + 2u64) else { return REJECTED }
+        let .Some(expires_secs) = read_u32_le(data, pos + 10u64) else { return REJECTED }
+        pos += 14u64
+
+        let .Some(method) = read_str16(data, mut pos) else { return REJECTED }
+        let .Some(uri) = read_str16(data, mut pos) else { return REJECTED }
+        let .Some(r#region) = read_str16(data, mut pos) else { return REJECTED }
+        let .Some(service) = read_str16(data, mut pos) else { return REJECTED }
+        let .Some(akid) = read_str16(data, mut pos) else { return REJECTED }
+        let .Some(secret) = read_str16(data, mut pos) else { return REJECTED }
+        let .Some(token) = read_str16(data, mut pos) else { return REJECTED }
+
+        let .Some(n_hdrs) = read_u16_le(data, pos) else { return REJECTED }
+        pos += 2u64
+        hdrs.clear()
+        let hi: u64 = 0u64
+        while hi < n_hdrs {
+            let .Some(hk) = read_str16(data, mut pos) else { return REJECTED }
+            let .Some(hv) = read_str16(data, mut pos) else { return REJECTED }
+            hdrs.push(aws_sigv4.HeaderPair { name: move hk, value: move hv })
+            hi += 1u64
+        }
+
+        let .Some(body_len) = read_u32_le(data, pos) else { return REJECTED }
+        pos += 4u64
+        if pos + body_len > n {
+            return REJECTED
+        }
+        let body_slice: [u8] = data[pos..pos + body_len]
+        pos += body_len
+
+        let is_query: bool = (flags & 0x01u8) != 0u8
+        let single_enc: bool = (flags & 0x02u8) != 0u8
+        let no_norm: bool = (flags & 0x04u8) != 0u8
+        let add_sha256: bool = (flags & 0x08u8) != 0u8
+        let excl_tok: bool = (flags & 0x10u8) != 0u8
+        let s3_express_hdr: bool = (flags & 0x20u8) != 0u8 && !is_query
+
+        let pmode: aws_sigv4.PayloadMode = if body_kind == 0u8 {
+            .Bytes
+        } else if body_kind == 1u8 {
+            .UnsignedPayload
+        } else if body_kind == 2u8 {
+            .PrecomputedHex
+        } else if body_kind == 3u8 {
+            .StreamingUnsignedPayloadTrailer
+        } else if body_kind == 4u8 {
+            .StreamingSignedPayloadTrailer
+        } else {
+            return REJECTED
+        }
+
+        let precomp: str = if body_kind == 2u8 {
+            match try std.bytes.to_str(body_slice) {
+                .Ok(s) => move s,
+                .Err(_) => return REJECTED,
+            }
+        } else {
+            ""
+        }
+
+        let cfg: aws_sigv4.SigningConfig = aws_sigv4.SigningConfig {
+            percent_encoding_mode: if single_enc { .Single } else { .Double },
+            payload_checksum_kind: if add_sha256 { .XAmzSha256 } else { .NoHeader },
+            signature_location: if is_query { .QueryParams } else { .Headers },
+            expires_in_secs: if is_query { .Some(expires_secs) } else { .None },
+            uri_path_normalization_mode: if no_norm { .Disabled } else { .Enabled },
+            session_token_mode: if excl_tok { .Exclude } else { .Include },
+            use_default_excluded_headers: true,
+            payload_mode: pmode,
+        }
+
+        let tok_opt: Option<str> = if token.is_empty() {
+            .None
+        } else {
+            .Some(move token)
+        }
+        let ov_opt: Option<str> = if s3_express_hdr {
+            .Some("x-amz-s3session-token")
+        } else {
+            .None
+        }
+
+        let res: Result<(), aws_sigv4.SigningError> = try aws_sigv4.sign_into(
+            method,
+            uri,
+            hdrs.view_of(),
+            body_slice,
+            precomp,
+            akid,
+            secret,
+            tok_opt,
+            r#region,
+            service,
+            time_u64.to_i64(),
+            cfg,
+            empty_excl,
+            ov_opt,
+            mut scratch,
+        )
+        if res is .Err(_) {
+            return REJECTED
+        }
+
+        let sig_b: [u8] = scratch.signature_bytes()
+        h = fold_bytes(mix(h, sig_b.len()), sig_b)
+
+        if !is_query {
+            let hc: u64 = scratch.header_count()
+            h = mix(mix(h, 1u64), hc)
+            let j: u64 = 0u64
+            while j < hc {
+                let kb: [u8] = scratch.header_name(j)
+                let vb: [u8] = scratch.header_value(j)
+                h = fold_bytes(mix(h, kb.len()), kb)
+                h = fold_bytes(mix(h, vb.len()), vb)
+                j += 1u64
+            }
+        } else {
+            let pc: u64 = scratch.param_count()
+            h = mix(mix(h, 2u64), pc)
+            let j: u64 = 0u64
+            while j < pc {
+                let kb: [u8] = scratch.param_name(j)
+                let vb: [u8] = scratch.param_value(j)
+                h = fold_bytes(mix(h, kb.len()), kb)
+                h = fold_bytes(mix(h, vb.len()), vb)
+                j += 1u64
+            }
+        }
+
+        i += 1u64
+    }
+
+    if pos != n {
+        return REJECTED
+    }
+    mix(h, n_reqs)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i += 1u64
+    }
+    h
+}
+
+priv fn push_str16(mut b: std.bytes.Bytes, s: str) {
+    b.push_u16_le(s.len().to_u16())
+    b.push_str(s)
+}
+
+priv fn push_req(
+    mut b: std.bytes.Bytes,
+    flags: u8,
+    body_kind: u8,
+    ts: u64,
+    expires: u32,
+    method: str,
+    uri: str,
+    r#region: str,
+    service: str,
+    akid: str,
+    secret: str,
+    token: str,
+    hdrs: [aws_sigv4.HeaderPair],
+    body: str,
+) {
+    b.push_byte(flags)
+    b.push_byte(body_kind)
+    b.push_u64_le(ts)
+    b.push_u32_le(expires)
+    push_str16(mut b, method)
+    push_str16(mut b, uri)
+    push_str16(mut b, r#region)
+    push_str16(mut b, service)
+    push_str16(mut b, akid)
+    push_str16(mut b, secret)
+    push_str16(mut b, token)
+    b.push_u16_le(hdrs.len().to_u16())
+    let i: u64 = 0u64
+    while i < hdrs.len() {
+        push_str16(mut b, hdrs[i].name)
+        push_str16(mut b, hdrs[i].value)
+        i += 1u64
+    }
+    b.push_u32_le(body.len().to_u32())
+    b.push_str(body)
+}
+
+test "bench_kernel_smoke" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("ASV4")
+    b.push_u32_le(6u32)
+
+    // 1. S3 Single-Encode + UnsignedPayload + XAmzSha256 + S3 Express token override
+    let h1: [aws_sigv4.HeaderPair; 2] = [
+        aws_sigv4.HeaderPair.new("X-Amz-Meta-Note", "  hi\t\tworld  "),
+        aws_sigv4.HeaderPair.new("User-Agent", "ignored/1.0"),
+    ]
+    push_req(
+        mut b,
+        0x2Eu8,
+        1u8,
+        1700000000u64,
+        0u32,
+        "PUT",
+        "https://my-bucket.s3.us-east-1.amazonaws.com/dir/a%20b%2Bc.bin?partNumber=1",
+        "us-east-1",
+        "s3",
+        "AKIDEXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        "s3-express-tok",
+        h1,
+        "",
+    )
+
+    // 2. DynamoDB POST JSON with hashed Bytes body
+    let h2: [aws_sigv4.HeaderPair; 2] = [
+        aws_sigv4.HeaderPair.new("Content-Type", "application/x-amz-json-1.0"),
+        aws_sigv4.HeaderPair.new("X-Amz-Target", "DynamoDB_20120810.GetItem"),
+    ]
+    push_req(
+        mut b,
+        0x00u8,
+        0u8,
+        1440938160u64,
+        0u32,
+        "POST",
+        "https://dynamodb.us-east-1.amazonaws.com/",
+        "us-east-1",
+        "dynamodb",
+        "AKIDEXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        "tok-123",
+        h2,
+        "{\"TableName\":\"T\"}",
+    )
+
+    // 3. STS POST sorted query params + SessionTokenMode.Exclude
+    let h3: [aws_sigv4.HeaderPair; 1] = [
+        aws_sigv4.HeaderPair.new("Content-Type", "application/x-www-form-urlencoded"),
+    ]
+    push_req(
+        mut b,
+        0x10u8,
+        0u8,
+        1440938160u64,
+        0u32,
+        "POST",
+        "https://sts.us-east-1.amazonaws.com/?Z=a+b&%E1%88%B4=1&A=2",
+        "us-east-1",
+        "sts",
+        "AKIDEXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        "excluded-sts-tok",
+        h3,
+        "Action=GetCallerIdentity",
+    )
+
+    // 4. API Gateway double-encode + path norm + non-default port + UTF-8 & duplicate headers
+    let h4: [aws_sigv4.HeaderPair; 3] = [
+        aws_sigv4.HeaderPair.new("X-Utf8", "テスト"),
+        aws_sigv4.HeaderPair.new("X-Dup", "v2"),
+        aws_sigv4.HeaderPair.new("X-Dup", "v1"),
+    ]
+    push_req(
+        mut b,
+        0x00u8,
+        0u8,
+        1620747645u64,
+        0u32,
+        "POST",
+        "https://api.execute-api.us-east-2.amazonaws.com:8443/a/../b//%40c/id%3D",
+        "us-east-2",
+        "execute-api",
+        "ANOTREAL",
+        "notrealrnrELgWzOk3IfjzDKtFBhDby",
+        "",
+        h4,
+        "",
+    )
+
+    // 5. S3 Presigned QueryParams URL + presign header exclusions
+    let h5: [aws_sigv4.HeaderPair; 2] = [
+        aws_sigv4.HeaderPair.new("x-amz-user-agent", "skip-in-presign"),
+        aws_sigv4.HeaderPair.new("x-amz-checksum-mode", "ENABLED"),
+    ]
+    push_req(
+        mut b,
+        0x07u8,
+        1u8,
+        1700000000u64,
+        900u32,
+        "GET",
+        "https://my-bucket.s3.us-east-1.amazonaws.com/key%201.csv?b=2&a=1",
+        "us-east-1",
+        "s3",
+        "AKIDEXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        "presign-tok",
+        h5,
+        "",
+    )
+
+    // 6. S3 StreamingSignedPayloadTrailer + XAmzSha256
+    let h6: [aws_sigv4.HeaderPair; 1] = [
+        aws_sigv4.HeaderPair.new("x-amz-trailer", "x-amz-checksum-crc32"),
+    ]
+    push_req(
+        mut b,
+        0x0Eu8,
+        4u8,
+        1700000000u64,
+        0u32,
+        "PUT",
+        "https://my-bucket.s3.us-east-1.amazonaws.com/stream.bin",
+        "us-east-1",
+        "s3",
+        "AKIDEXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        "",
+        h6,
+        "",
+    )
+
+    let raw: [u8] = b.view_of()
+    let cs: u64 = one_call(raw)
+    assert cs != REJECTED
+    assert run_kernel(raw, 0u32, 1u32) == cs
+    // Cross-checked bit-exact against independent Node.js node:crypto SigV4 oracle.
+    assert cs == 16943537724253585066u64
+}

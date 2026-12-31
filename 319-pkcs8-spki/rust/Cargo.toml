@@ -1,0 +1,27 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Upstream `pkcs8 0.11.0` (`RustCrypto/formats`, Apache-2.0 OR MIT, crates.io VCS
+# commit `a582243775ec15a53ac1797b679e63344d0104d1`). With `default-features = false`
+# and `features = ["alloc", "pem", "pkcs5"]`, `pkcs8` builds `#![no_std]` + `alloc`
+# (der 0.8, spki 0.8, pem-rfc7468 1.0, pkcs5 0.8, without getrandom/std), compiling
+# 100% freestanding on `wasm32-unknown-unknown` with 0 host imports.
+pkcs8 = { version = "=0.11.0", default-features = false, features = ["alloc", "pem", "pkcs5"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

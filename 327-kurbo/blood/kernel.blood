@@ -1,0 +1,472 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline
+fn q1000(val: f64) -> u64 {
+    (val * 1000.0).round().to_i64().to_u64()
+}
+
+@inline
+fn q100(val: f64) -> u64 {
+    (val * 100.0).round().to_i64().to_u64()
+}
+
+@overflow(wrap)
+fn read_u32_le(data: [u8], pos: u64) -> Option<u64> {
+    if pos + 4u64 > data.len() {
+        return .None
+    }
+    let b0 = data[pos].to_u64()
+    let b1 = data[pos + 1u64].to_u64()
+    let b2 = data[pos + 2u64].to_u64()
+    let b3 = data[pos + 3u64].to_u64()
+    .Some(b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64))
+}
+
+@overflow(wrap)
+fn read_f64_le(data: [u8], pos: u64) -> Option<f64> {
+    if pos + 8u64 > data.len() {
+        return .None
+    }
+    let b0 = data[pos].to_u64()
+    let b1 = data[pos + 1u64].to_u64()
+    let b2 = data[pos + 2u64].to_u64()
+    let b3 = data[pos + 3u64].to_u64()
+    let b4 = data[pos + 4u64].to_u64()
+    let b5 = data[pos + 5u64].to_u64()
+    let b6 = data[pos + 6u64].to_u64()
+    let b7 = data[pos + 7u64].to_u64()
+    let bits = b0
+        | (b1 << 8u64)
+        | (b2 << 16u64)
+        | (b3 << 24u64)
+        | (b4 << 32u64)
+        | (b5 << 40u64)
+        | (b6 << 48u64)
+        | (b7 << 56u64)
+    .Some(std.f64.from_bits(bits))
+}
+
+fn sort_hits(mut hits: kurbo.LineIntersections) {
+    if hits.len >= 2u64 && hits.items[0u64].segment_t > hits.items[1u64].segment_t {
+        let tmp = hits.items[0u64]
+        hits.items[0u64] = hits.items[1u64]
+        hits.items[1u64] = tmp
+    }
+    if hits.len == 3u64 {
+        if hits.items[1u64].segment_t > hits.items[2u64].segment_t {
+            let tmp = hits.items[1u64]
+            hits.items[1u64] = hits.items[2u64]
+            hits.items[2u64] = tmp
+        }
+        if hits.items[0u64].segment_t > hits.items[1u64].segment_t {
+            let tmp = hits.items[0u64]
+            hits.items[0u64] = hits.items[1u64]
+            hits.items[1u64] = tmp
+        }
+    }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n = data.len()
+    if n < 20u64 {
+        return REJECTED
+    }
+    if data[0u64] != 'K' || data[1u64] != 'R' || data[2u64] != 'B' || data[3u64] != '1' {
+        return REJECTED
+    }
+    let .Some(n_svg_ok) = read_u32_le(data, 4u64) else { return REJECTED }
+    let .Some(n_svg_bad) = read_u32_le(data, 8u64) else { return REJECTED }
+    let .Some(n_cubics) = read_u32_le(data, 12u64) else { return REJECTED }
+    let .Some(n_quads) = read_u32_le(data, 16u64) else { return REJECTED }
+    if n_svg_ok == 0u64 || n_svg_bad == 0u64 || n_cubics == 0u64 || n_quads == 0u64 {
+        return REJECTED
+    }
+
+    let pos: u64 = 20u64
+    let h: u64 = FNV_OFFSET
+
+    // Phase 1: SVG path parsing, affine transform, bbox, area, perimeter, winding, flatten, reverse
+    let si: u64 = 0u64
+    while si < n_svg_ok {
+        let .Some(svg_len) = read_u32_le(data, pos) else { return REJECTED }
+        pos += 4u64
+        if pos + svg_len > n {
+            return REJECTED
+        }
+        let svg_slice: [u8] = data[pos..pos + svg_len]
+        pos += svg_len
+
+        let .Some(a0) = read_f64_le(data, pos) else { return REJECTED }
+        let .Some(a1) = read_f64_le(data, pos + 8u64) else { return REJECTED }
+        let .Some(a2) = read_f64_le(data, pos + 16u64) else { return REJECTED }
+        let .Some(a3) = read_f64_le(data, pos + 24u64) else { return REJECTED }
+        let .Some(a4) = read_f64_le(data, pos + 32u64) else { return REJECTED }
+        let .Some(a5) = read_f64_le(data, pos + 40u64) else { return REJECTED }
+        pos += 48u64
+
+        let .Some(n_queries) = read_u32_le(data, pos) else { return REJECTED }
+        pos += 4u64
+        if pos + n_queries * 16u64 > n {
+            return REJECTED
+        }
+
+        let path: kurbo.BezPath = try {
+            kurbo.BezPath.from_svg_bytes(svg_slice)?
+        } catch {
+            kurbo.SvgParseError.Wrong
+                | kurbo.SvgParseError.UnexpectedEof
+                | kurbo.SvgParseError.UnknownCommand(_)
+                | kurbo.SvgParseError.UninitializedPath => return REJECTED,
+        }
+
+        h = mix(mix(h, 1u64), path.elements().len())
+
+        let aff = kurbo.Affine.new([a0, a1, a2, a3, a4, a5])
+        path.apply_affine(aff)
+
+        let bb = path.bounding_box()
+        h = mix(h, q1000(bb.x0))
+        h = mix(h, q1000(bb.y0))
+        h = mix(h, q1000(bb.x1))
+        h = mix(h, q1000(bb.y1))
+
+        h = mix(h, q1000(path.area()))
+        h = mix(h, q1000(path.perimeter(1e-4)))
+
+        let qi: u64 = 0u64
+        while qi < n_queries {
+            let .Some(qx) = read_f64_le(data, pos) else { return REJECTED }
+            let .Some(qy) = read_f64_le(data, pos + 8u64) else { return REJECTED }
+            pos += 16u64
+            let qp = kurbo.Point.new(qx, qy)
+            let w = path.winding(qp)
+            let inside: u64 = if path.contains(qp) { 1u64 } else { 0u64 }
+            h = mix(mix(h, w.to_i64().to_u64()), inside)
+            qi += 1u64
+        }
+
+        let moveto_cnt: u64 = 0u64
+        let close_cnt: u64 = 0u64
+        let flat_len: f64 = 0.0
+        let has_prev: bool = false
+        let prev = kurbo.Point.ZERO
+        let sub_start = kurbo.Point.ZERO
+        let has_fb: bool = false
+        let fx0: f64 = 0.0
+        let fy0: f64 = 0.0
+        let fx1: f64 = 0.0
+        let fy1: f64 = 0.0
+        path.flatten(0.25) { el =>
+            match el {
+                .MoveTo(p) => {
+                    moveto_cnt += 1u64
+                    sub_start = p
+                    prev = p
+                    has_prev = true
+                    if !has_fb {
+                        fx0 = p.x
+                        fy0 = p.y
+                        fx1 = p.x
+                        fy1 = p.y
+                        has_fb = true
+                    } else {
+                        fx0 = fx0.min(p.x)
+                        fy0 = fy0.min(p.y)
+                        fx1 = fx1.max(p.x)
+                        fy1 = fy1.max(p.y)
+                    }
+                },
+                .LineTo(p) => {
+                    if has_prev {
+                        flat_len += p.distance(prev)
+                    }
+                    prev = p
+                    has_prev = true
+                    if !has_fb {
+                        fx0 = p.x
+                        fy0 = p.y
+                        fx1 = p.x
+                        fy1 = p.y
+                        has_fb = true
+                    } else {
+                        fx0 = fx0.min(p.x)
+                        fy0 = fy0.min(p.y)
+                        fx1 = fx1.max(p.x)
+                        fy1 = fy1.max(p.y)
+                    }
+                },
+                .ClosePath => {
+                    close_cnt += 1u64
+                    if has_prev {
+                        flat_len += sub_start.distance(prev)
+                        prev = sub_start
+                    }
+                },
+                _ => {},
+            }
+        }
+        h = mix(mix(h, moveto_cnt), close_cnt)
+        h = mix(h, q100(flat_len))
+        h = mix(h, q100(fx0))
+        h = mix(h, q100(fy0))
+        h = mix(h, q100(fx1))
+        h = mix(h, q100(fy1))
+
+        let rev = path.reverse_subpaths()
+        h = mix(mix(h, rev.elements().len()), q1000(rev.area()))
+
+        si += 1u64
+    }
+
+    // Phase 2: Malformed SVG path rejection
+    let bi: u64 = 0u64
+    while bi < n_svg_bad {
+        let .Some(svg_len) = read_u32_le(data, pos) else { return REJECTED }
+        pos += 4u64
+        if pos + svg_len > n {
+            return REJECTED
+        }
+        let svg_slice: [u8] = data[pos..pos + svg_len]
+        pos += svg_len
+
+        let err_tag: u64 = try {
+            let _ = kurbo.BezPath.from_svg_bytes(svg_slice)?
+            return REJECTED
+        } catch {
+            kurbo.SvgParseError.Wrong => 1u64,
+            kurbo.SvgParseError.UnexpectedEof => 2u64,
+            kurbo.SvgParseError.UnknownCommand(ch) => 3u64 + (ch.to_u64() << 4u64),
+            kurbo.SvgParseError.UninitializedPath => 4u64,
+        }
+        h = mix(mix(h, 2u64), err_tag)
+        bi += 1u64
+    }
+
+    // Phase 3: Batch CubicBez calculus
+    let ci: u64 = 0u64
+    while ci < n_cubics {
+        if pos + 112u64 > n {
+            return REJECTED
+        }
+        let .Some(p0x) = read_f64_le(data, pos) else { return REJECTED }
+        let .Some(p0y) = read_f64_le(data, pos + 8u64) else { return REJECTED }
+        let .Some(p1x) = read_f64_le(data, pos + 16u64) else { return REJECTED }
+        let .Some(p1y) = read_f64_le(data, pos + 24u64) else { return REJECTED }
+        let .Some(p2x) = read_f64_le(data, pos + 32u64) else { return REJECTED }
+        let .Some(p2y) = read_f64_le(data, pos + 40u64) else { return REJECTED }
+        let .Some(p3x) = read_f64_le(data, pos + 48u64) else { return REJECTED }
+        let .Some(p3y) = read_f64_le(data, pos + 56u64) else { return REJECTED }
+        let .Some(qx) = read_f64_le(data, pos + 64u64) else { return REJECTED }
+        let .Some(qy) = read_f64_le(data, pos + 72u64) else { return REJECTED }
+        let .Some(lx0) = read_f64_le(data, pos + 80u64) else { return REJECTED }
+        let .Some(ly0) = read_f64_le(data, pos + 88u64) else { return REJECTED }
+        let .Some(lx1) = read_f64_le(data, pos + 96u64) else { return REJECTED }
+        let .Some(ly1) = read_f64_le(data, pos + 104u64) else { return REJECTED }
+        pos += 112u64
+
+        let c = kurbo.CubicBez.new(
+            kurbo.Point.new(p0x, p0y),
+            kurbo.Point.new(p1x, p1y),
+            kurbo.Point.new(p2x, p2y),
+            kurbo.Point.new(p3x, p3y),
+        )
+        h = mix(mix(h, 3u64), q1000(c.arclen(1e-6)))
+        h = mix(h, q1000(c.signed_area()))
+
+        let bb = c.bounding_box()
+        h = mix(h, q1000(bb.x0))
+        h = mix(h, q1000(bb.y0))
+        h = mix(h, q1000(bb.x1))
+        h = mix(h, q1000(bb.y1))
+
+        let ext = c.extrema()
+        h = mix(h, ext.len)
+        let ei: u64 = 0u64
+        while ei < ext.len {
+            h = mix(h, q1000(ext.items[ei]))
+            ei += 1u64
+        }
+
+        let inf = c.inflections()
+        h = mix(h, inf.len)
+        let ii: u64 = 0u64
+        while ii < inf.len {
+            h = mix(h, q1000(inf.items[ii]))
+            ii += 1u64
+        }
+
+        let near = c.nearest(kurbo.Point.new(qx, qy), 1e-9)
+        h = mix(mix(h, q1000(near.t)), q1000(near.distance_sq))
+
+        let probe = kurbo.Line.new(kurbo.Point.new(lx0, ly0), kurbo.Point.new(lx1, ly1))
+        let hits = kurbo.PathSeg.Cubic(c).intersect_line(probe)
+        sort_hits(mut hits)
+        h = mix(h, hits.len)
+        let hi: u64 = 0u64
+        while hi < hits.len {
+            h = mix(mix(h, q1000(hits.items[hi].line_t)), q1000(hits.items[hi].segment_t))
+            hi += 1u64
+        }
+
+        let (left, right) = c.subdivide()
+        h = mix(mix(h, q1000(left.arclen(1e-6))), q1000(right.arclen(1e-6)))
+        h = mix(mix(h, q1000(left.p3.x)), q1000(left.p3.y))
+
+        ci += 1u64
+    }
+
+    // Phase 4: Batch QuadBez calculus
+    let qi: u64 = 0u64
+    while qi < n_quads {
+        if pos + 96u64 > n {
+            return REJECTED
+        }
+        let .Some(p0x) = read_f64_le(data, pos) else { return REJECTED }
+        let .Some(p0y) = read_f64_le(data, pos + 8u64) else { return REJECTED }
+        let .Some(p1x) = read_f64_le(data, pos + 16u64) else { return REJECTED }
+        let .Some(p1y) = read_f64_le(data, pos + 24u64) else { return REJECTED }
+        let .Some(p2x) = read_f64_le(data, pos + 32u64) else { return REJECTED }
+        let .Some(p2y) = read_f64_le(data, pos + 40u64) else { return REJECTED }
+        let .Some(qx) = read_f64_le(data, pos + 48u64) else { return REJECTED }
+        let .Some(qy) = read_f64_le(data, pos + 56u64) else { return REJECTED }
+        let .Some(lx0) = read_f64_le(data, pos + 64u64) else { return REJECTED }
+        let .Some(ly0) = read_f64_le(data, pos + 72u64) else { return REJECTED }
+        let .Some(lx1) = read_f64_le(data, pos + 80u64) else { return REJECTED }
+        let .Some(ly1) = read_f64_le(data, pos + 88u64) else { return REJECTED }
+        pos += 96u64
+
+        let q = kurbo.QuadBez.new(
+            kurbo.Point.new(p0x, p0y),
+            kurbo.Point.new(p1x, p1y),
+            kurbo.Point.new(p2x, p2y),
+        )
+        h = mix(mix(h, 4u64), q1000(q.arclen(1e-6)))
+        h = mix(h, q1000(q.signed_area()))
+
+        let bb = q.bounding_box()
+        h = mix(h, q1000(bb.x0))
+        h = mix(h, q1000(bb.y0))
+        h = mix(h, q1000(bb.x1))
+        h = mix(h, q1000(bb.y1))
+
+        let ext = q.extrema()
+        h = mix(h, ext.len)
+        let ei: u64 = 0u64
+        while ei < ext.len {
+            h = mix(h, q1000(ext.items[ei]))
+            ei += 1u64
+        }
+
+        let near = q.nearest(kurbo.Point.new(qx, qy), 1e-6)
+        h = mix(mix(h, q1000(near.t)), q1000(near.distance_sq))
+
+        let probe = kurbo.Line.new(kurbo.Point.new(lx0, ly0), kurbo.Point.new(lx1, ly1))
+        let hits = kurbo.PathSeg.Quad(q).intersect_line(probe)
+        sort_hits(mut hits)
+        h = mix(h, hits.len)
+        let hi: u64 = 0u64
+        while hi < hits.len {
+            h = mix(mix(h, q1000(hits.items[hi].line_t)), q1000(hits.items[hi].segment_t))
+            hi += 1u64
+        }
+
+        let (left, right) = q.subdivide()
+        h = mix(mix(h, q1000(left.arclen(1e-6))), q1000(right.arclen(1e-6)))
+
+        let raised = q.raise()
+        let rp = raised.eval(0.37)
+        h = mix(mix(h, q1000(rp.x)), q1000(rp.y))
+
+        qi += 1u64
+    }
+
+    if pos != n {
+        return REJECTED
+    }
+    mix(mix(mix(mix(h, n_svg_ok), n_svg_bad), n_cubics), n_quads)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let seed64 = seed.to_u64()
+    let i: u64 = 0u64
+    let n = iters.to_u64()
+    while i < n {
+        let payload = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i += 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let buf = std.bytes.Bytes.new()
+    // Header: KRB1, 1 svg_ok, 1 svg_bad, 1 cubic, 1 quad
+    buf.push_str("KRB1")
+    buf.push_u32_le(1u32)
+    buf.push_u32_le(1u32)
+    buf.push_u32_le(1u32)
+    buf.push_u32_le(1u32)
+
+    // Phase 1: 1 valid SVG path
+    let svg: str = "M 10 10 H 90 A 20 20 0 0 1 90 50 C 70 80 30 80 10 50 Z"
+    buf.push_u32_le(svg.len().to_u32())
+    buf.push_str(svg)
+    // Identity-like rotated affine
+    let coeffs: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 5.0, -3.0]
+    let ci: u64 = 0u64
+    while ci < 6u64 {
+        buf.push_u64_le(coeffs[ci].to_bits())
+        ci += 1u64
+    }
+    buf.push_u32_le(2u32)
+    buf.push_u64_le(50.0f64.to_bits())
+    buf.push_u64_le(35.0f64.to_bits())
+    buf.push_u64_le(-20.0f64.to_bits())
+    buf.push_u64_le(-20.0f64.to_bits())
+
+    // Phase 2: 1 malformed SVG path
+    let bad: str = "M 0 0 X 10 10"
+    buf.push_u32_le(bad.len().to_u32())
+    buf.push_str(bad)
+
+    // Phase 3: 1 cubic
+    let cub: [f64; 14] = [
+        0.0, 0.0, 20.0, 80.0, 80.0, -30.0, 100.0, 10.0,
+        45.0, 15.0, -10.0, 10.0, 110.0, 10.0,
+    ]
+    let ki: u64 = 0u64
+    while ki < 14u64 {
+        buf.push_u64_le(cub[ki].to_bits())
+        ki += 1u64
+    }
+
+    // Phase 4: 1 quad
+    let quad: [f64; 12] = [
+        0.0, 0.0, 45.0, 90.0, 100.0, 0.0,
+        50.0, 25.0, -10.0, 20.0, 110.0, 20.0,
+    ]
+    let qi: u64 = 0u64
+    while qi < 12u64 {
+        buf.push_u64_le(quad[qi].to_bits())
+        qi += 1u64
+    }
+
+    let payload = one_call(buf.view_of())
+    assert payload != REJECTED
+    assert run_kernel(buf.view_of(), 0u32, 1u32) == payload
+    assert run_kernel(buf.view_of(), 7u32, 2u32) != REJECTED
+}

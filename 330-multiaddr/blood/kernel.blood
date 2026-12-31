@@ -1,0 +1,308 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_len_bytes(h0: u64, b: [u8]) -> u64 {
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+@inline(always)
+priv fn read_u16_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u16_le(data, at).to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_protocol_ref(h0: u64, p: multiaddr.ProtocolRef) -> u64 {
+    let h: u64 = h0
+    match p {
+        .Ip4(a) => fold_bytes(mix(h, 4u64), a.octets),
+        .Ip6(a) => fold_bytes(mix(h, 41u64), a.octets),
+        .Tcp(port) => mix(mix(h, 6u64), port.to_u64()),
+        .Udp(port) => mix(mix(h, 273u64), port.to_u64()),
+        .Dccp(port) => mix(mix(h, 33u64), port.to_u64()),
+        .Sctp(port) => mix(mix(h, 132u64), port.to_u64()),
+        .Memory(port) => mix(mix(h, 777u64), port),
+        .Ipcidr(mask) => mix(mix(h, 43u64), mask.to_u64()),
+        .Dns(s) => fold_len_bytes(mix(h, 53u64), s),
+        .Dns4(s) => fold_len_bytes(mix(h, 54u64), s),
+        .Dns6(s) => fold_len_bytes(mix(h, 55u64), s),
+        .Dnsaddr(s) => fold_len_bytes(mix(h, 56u64), s),
+        .Unix(s) => fold_len_bytes(mix(h, 400u64), s),
+        .Ip6zone(s) => fold_len_bytes(mix(h, 42u64), s),
+        .Sni(s) => fold_len_bytes(mix(h, 449u64), s),
+        .HttpPath(s) => fold_len_bytes(mix(h, 481u64), s),
+        .Ws(s) => {
+            if s.len() == 1u64 && s[0u64] == 0x2Fu8 {
+                mix(h, 477u64)
+            } else {
+                fold_len_bytes(mix(h, 4770u64), s)
+            }
+        },
+        .Wss(s) => {
+            if s.len() == 1u64 && s[0u64] == 0x2Fu8 {
+                mix(h, 478u64)
+            } else {
+                fold_len_bytes(mix(h, 4780u64), s)
+            }
+        },
+        .P2p(raw) => fold_len_bytes(mix(h, 421u64), raw),
+        .Certhash(raw) => fold_len_bytes(mix(h, 466u64), raw),
+        .Onion { addr, port } => mix(fold_bytes(mix(h, 444u64), addr), port.to_u64()),
+        .Onion3 { hash, port } => mix(fold_bytes(mix(h, 445u64), hash), port.to_u64()),
+        .Garlic64(b) => fold_len_bytes(mix(h, 446u64), b),
+        .Garlic32(b) => fold_len_bytes(mix(h, 447u64), b),
+        .Http => mix(h, 480u64),
+        .Https => mix(h, 443u64),
+        .Tls => mix(h, 448u64),
+        .Noise => mix(h, 454u64),
+        .Quic => mix(h, 460u64),
+        .QuicV1 => mix(h, 461u64),
+        .WebTransport => mix(h, 465u64),
+        .Udt => mix(h, 301u64),
+        .Utp => mix(h, 302u64),
+        .WebRTCDirect => mix(h, 280u64),
+        .WebRTC => mix(h, 281u64),
+        .P2pCircuit => mix(h, 290u64),
+        .P2pWebRtcDirect => mix(h, 276u64),
+        .P2pWebRtcStar => mix(h, 275u64),
+        .P2pWebSocketStar => mix(h, 479u64),
+        .P2pStardust => mix(h, 277u64),
+    }
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 20u64 {
+        return REJECTED
+    }
+    // Magic "MA19"
+    if data[0u64] != 0x4Du8 || data[1u64] != 0x41u8 || data[2u64] != 0x31u8 || data[3u64] != 0x39u8 {
+        return REJECTED
+    }
+    let valid_count: u64 = read_u32_le(data, 4u64)
+    let bad_text_count: u64 = read_u32_le(data, 8u64)
+    let bad_bin_count: u64 = read_u32_le(data, 12u64)
+    if valid_count == 0u64 {
+        return REJECTED
+    }
+
+    let wire_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let suf_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let text_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+
+    let pos: u64 = 20u64
+    let h: u64 = FNV_OFFSET
+
+    // Section 1: Valid multiaddr records
+    let vi: u64 = 0u64
+    while vi < valid_count {
+        if pos + 2u64 > n { return REJECTED }
+        let t_len: u64 = read_u16_le(data, pos)
+        pos += 2u64
+        if pos + t_len + 2u64 > n { return REJECTED }
+        let t_bytes: [u8] = data[pos..pos + t_len]
+        pos += t_len
+
+        let s_len: u64 = read_u16_le(data, pos)
+        pos += 2u64
+        if pos + s_len + 2u64 > n { return REJECTED }
+        let s_bytes: [u8] = data[pos..pos + s_len]
+        pos += s_len
+
+        let push_port: u16 = read_u16_le(data, pos).to_u16()
+        pos += 2u64
+
+        // 1. Parse text -> canonical binary wire bytes
+        let t_str: str = std.text.from_utf8_slice(t_bytes) catch { _ => return REJECTED }
+        multiaddr.parse_str_into(t_str, mut wire_buf) catch { _ => return REJECTED }
+        let wire: [u8] = wire_buf.view_of()
+        h = mix(h, 0x11u64)
+        h = fold_len_bytes(h, wire)
+
+        // 2. Re-decode / strictly validate binary wire bytes
+        multiaddr.validate_bytes(wire) catch { _ => return REJECTED }
+
+        // 3. Iterate all protocols from wire bytes and fold exact multicodec IDs + payloads
+        let it: multiaddr.ProtocolIter = multiaddr.ProtocolIter.new(wire)
+        let proto_cnt: u64 = 0u64
+        while it.next() is .Some(p) {
+            proto_cnt += 1u64
+            h = fold_protocol_ref(h, p)
+        }
+        h = mix(h, proto_cnt)
+
+        // 4. Format back to canonical human-readable string
+        multiaddr.format_valid_bytes_into(wire, mut text_buf)
+        h = fold_len_bytes(h, text_buf.view_of())
+
+        // 5. Parse suffix & check ends_with
+        let s_str: str = std.text.from_utf8_slice(s_bytes) catch { _ => return REJECTED }
+        multiaddr.parse_str_into(s_str, mut suf_buf) catch { _ => return REJECTED }
+        let ew: bool = multiaddr.bytes_ends_with(wire, suf_buf.view_of())
+        h = mix(h, if ew { 1u64 } else { 0u64 })
+
+        // 6. Encapsulate `with(Tcp(push_port))` then decapsulate `pop()` twice
+        let m: multiaddr.Multiaddr = multiaddr.Multiaddr.from_bytes(wire) catch { _ => return REJECTED }
+        let orig_len: u64 = m.len()
+        m = m.with(.Tcp(push_port))
+        h = mix(h, m.len())
+        match m.pop() {
+            .Some(.Tcp(got_port)) => {
+                if got_port != push_port || m.len() != orig_len {
+                    return REJECTED
+                }
+                h = mix(h, got_port.to_u64())
+            },
+            _ => return REJECTED,
+        }
+        match m.pop_code() {
+            .Some(code) => {
+                h = mix(h, code.to_u64())
+                h = mix(h, m.len())
+            },
+            .None => return REJECTED,
+        }
+
+        vi += 1u64
+    }
+
+    // Section 2: Malformed text records (must ALL be rejected)
+    let ti: u64 = 0u64
+    while ti < bad_text_count {
+        if pos + 2u64 > n { return REJECTED }
+        let t_len: u64 = read_u16_le(data, pos)
+        pos += 2u64
+        if pos + t_len > n { return REJECTED }
+        let t_bytes: [u8] = data[pos..pos + t_len]
+        pos += t_len
+
+        let t_str: str = std.text.from_utf8_slice(t_bytes) catch { _ => return REJECTED }
+        match try multiaddr.parse_str_into(t_str, mut wire_buf) {
+            .Ok(_) => return REJECTED,
+            .Err(_) => {
+                h = mix(h, 0xE1u64)
+                h = mix(h, t_len)
+            },
+        }
+        ti += 1u64
+    }
+
+    // Section 3: Malformed binary wire records (must ALL be rejected)
+    let bi: u64 = 0u64
+    while bi < bad_bin_count {
+        if pos + 2u64 > n { return REJECTED }
+        let b_len: u64 = read_u16_le(data, pos)
+        pos += 2u64
+        if pos + b_len > n { return REJECTED }
+        let b_bytes: [u8] = data[pos..pos + b_len]
+        pos += b_len
+
+        match try multiaddr.validate_bytes(b_bytes) {
+            .Ok(_) => return REJECTED,
+            .Err(_) => {
+                h = mix(h, 0xE2u64)
+                h = mix(h, b_len)
+            },
+        }
+        bi += 1u64
+    }
+
+    if pos != n {
+        return REJECTED
+    }
+
+    h = mix(h, valid_count)
+    h = mix(h, bad_text_count)
+    h = mix(h, bad_bin_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+priv fn push_u16_slice(mut out: std.bytes.Bytes, b: [u8]) {
+    out.push_u16_le(b.len().to_u16())
+    out.push_bytes(b)
+}
+
+test "bench_kernel_smoke_multiaddr" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("MA19")
+    buf.push_u32_le(3u32) // valid_count
+    buf.push_u32_le(2u32) // bad_text_count
+    buf.push_u32_le(2u32) // bad_bin_count
+    buf.push_u32_le(0u32) // reserved
+
+    // Valid 0: IPv4 + UDP + QUIC-v1 + P2P
+    push_u16_slice(mut buf, b"/ip4/127.0.0.1/udp/4001/quic-v1/p2p/QmcgpsyWgH8Y8ajJz1Cu72KnS5uo2Aa2LpzU7kinSupNKC")
+    push_u16_slice(mut buf, b"/quic-v1/p2p/QmcgpsyWgH8Y8ajJz1Cu72KnS5uo2Aa2LpzU7kinSupNKC")
+    buf.push_u16_le(9000u16)
+
+    // Valid 1: IPv6 + WebTransport + Certhash
+    push_u16_slice(mut buf, b"/ip6/2001:db8::1/udp/443/quic-v1/webtransport/certhash/uEiDDq4_xNyDorZBH3TlGazyJdOWSwvo4PUo5YHFMrvDE8g")
+    push_u16_slice(mut buf, b"/tcp/80")
+    buf.push_u16_le(443u16)
+
+    // Valid 2: DNS4 + HTTP-Path + Onion3
+    push_u16_slice(mut buf, b"/dns4/api.ipfs.io/tcp/443/tls/http/http-path/api%2Fv0%2Fcat")
+    push_u16_slice(mut buf, b"/http/http-path/api%2Fv0%2Fcat")
+    buf.push_u16_le(8080u16)
+
+    // Bad text 0..1
+    push_u16_slice(mut buf, b"/ip4/256.0.0.1/tcp/80")
+    push_u16_slice(mut buf, b"/tcp/1234/http/http-path/a/b")
+
+    // Bad bin 0..1
+    push_u16_slice(mut buf, [0x84u8, 0x00u8, 127u8, 0u8, 0u8, 1u8])
+    push_u16_slice(mut buf, [4u8, 127u8, 0u8, 0u8])
+
+    let cs: u64 = one_call(buf.view_of())
+    assert cs != REJECTED
+    assert run_kernel(buf.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call(b"BAD1") == REJECTED
+}

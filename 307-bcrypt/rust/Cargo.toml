@@ -1,0 +1,28 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official OpenBSD Blowfish / Eksblowfish bcrypt crate (`Keats/rust-bcrypt`, `bcrypt 0.19.3`, MIT).
+# `default-features = false, features = ["alloc"]` disables `std` and `zeroize` while providing
+# `hash_with_salt`, `HashParts`, `Version`, and `verify`. Because `alloc` still enables `getrandom 0.4`
+# for `hash()` (never called on this deterministic-salt workload), `.cargo/config.toml` passes
+# `--cfg getrandom_backend="unsupported"` for `wasm32-unknown-unknown` so `lto = "fat"` strips
+# the dead RNG path and yields a freestanding WASM module with 0 host imports.
+bcrypt = { version = "=0.19.3", default-features = false, features = ["alloc"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

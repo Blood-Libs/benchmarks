@@ -1,0 +1,410 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+const REF_TS: i64 = 1_780_272_000i64 // 2026-06-01T00:00:00Z
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    data[at].to_u64()
+        | (data[at + 1u64].to_u64() << 8u64)
+        | (data[at + 2u64].to_u64() << 16u64)
+        | (data[at + 3u64].to_u64() << 24u64)
+}
+
+@inline
+@overflow(wrap)
+priv fn fold_rdns(h0: u64, rec: [u8], it0: x509_parser.RdnIter) -> u64 fails { x509_parser.X509Error } {
+    let h: u64 = h0
+    let it: x509_parser.RdnIter = it0
+    let count: u64 = 0u64
+    while it.next(rec)? is .Some(a) {
+        let ob: [u8] = a.oid.slice(rec)
+        if std.bytes.eq(ob, x509_parser.OID_BYTES_COMMON_NAME)
+            || std.bytes.eq(ob, x509_parser.OID_BYTES_ORGANIZATION_NAME)
+            || std.bytes.eq(ob, x509_parser.OID_BYTES_COUNTRY_NAME)
+        {
+            let vb: [u8] = a.value.slice(rec)
+            h = fold_bytes(h, ob)
+            h = mix(h, vb.len())
+            h = fold_bytes(h, vb)
+        }
+        count += 1u64
+    }
+    mix(h, count)
+}
+
+@inline
+@overflow(wrap)
+priv fn fold_san_span(h0: u64, rec: [u8], val: x509_parser.Span) -> u64 fails { x509_parser.X509Error } {
+    let h: u64 = h0
+    let sit: x509_parser.SanIter = x509_parser.parse_san_iter(rec, val)?
+    let count: u64 = 0u64
+    while sit.next(rec)? is .Some(gn) {
+        if gn.valid && (gn.tag == 2u32 || gn.tag == 1u32 || gn.tag == 6u32 || gn.tag == 7u32) {
+            let b: [u8] = gn.value.slice(rec)
+            h = mix(h, gn.tag.to_u64())
+            h = mix(h, b.len())
+            h = fold_bytes(h, b)
+        } else {
+            h = mix(h, 99u64)
+        }
+        count += 1u64
+    }
+    mix(h, count)
+}
+
+@overflow(wrap)
+priv fn fold_cert(h0: u64, rec: [u8]) -> u64 fails { x509_parser.X509Error } {
+    let v: x509_parser.X509View = x509_parser.parse_x509_view(rec)?
+    if v.consumed != rec.len() {
+        fail .DerTrailingBytes
+    }
+    let h: u64 = mix(h0, v.version.value.to_u64())
+    let ser: [u8] = v.serial.slice(rec)
+    h = mix(h, ser.len())
+    h = fold_bytes(h, ser)
+
+    h = mix(h, v.validity.not_before.timestamp().to_u64())
+    h = mix(h, v.validity.not_after.timestamp().to_u64())
+    h = mix(h, if v.validity.is_valid_at_timestamp(REF_TS) { 1u64 } else { 0u64 })
+
+    h = fold_rdns(h, rec, v.issuer_rdns())?
+    h = fold_rdns(h, rec, v.subject_rdns())?
+
+    let spki_oid: [u8] = v.subject_pki.algorithm.oid.slice(rec)
+    let spki_key: [u8] = v.subject_pki.public_key.slice(rec)
+    h = fold_bytes(h, spki_oid)
+    h = mix(h, spki_key.len())
+    h = fold_bytes(h, spki_key)
+
+    let eit: x509_parser.ExtensionIter = v.extensions()
+    while eit.next(rec)? is .Some(ev) {
+        let ob: [u8] = ev.oid_bytes(rec)
+        h = fold_bytes(h, ob)
+        h = mix(h, if ev.critical { 1u64 } else { 0u64 })
+        if std.bytes.eq(ob, x509_parser.OID_BYTES_EXT_BASIC_CONSTRAINTS) {
+            if (try x509_parser.parse_basic_constraints_span(rec, ev.value)) is .Ok(bc) {
+                h = mix(h, 1u64)
+                h = mix(h, if bc.ca { 1u64 } else { 0u64 })
+                let pl: u64 = if bc.path_len_constraint is .Some(p) { p.to_u64() + 1u64 } else { 0u64 }
+                h = mix(h, pl)
+            } else {
+                h = mix(h, 9u64)
+                let vb: [u8] = ev.value_bytes(rec)
+                h = mix(h, vb.len())
+                h = fold_bytes(h, vb)
+            }
+        } else if std.bytes.eq(ob, x509_parser.OID_BYTES_EXT_KEY_USAGE) {
+            if (try x509_parser.parse_key_usage_span(rec, ev.value)) is .Ok(ku) {
+                h = mix(h, 2u64)
+                h = mix(h, ku.flags.to_u64())
+            } else {
+                h = mix(h, 9u64)
+                let vb: [u8] = ev.value_bytes(rec)
+                h = mix(h, vb.len())
+                h = fold_bytes(h, vb)
+            }
+        } else if std.bytes.eq(ob, x509_parser.OID_BYTES_EXT_EKU) {
+            if (try x509_parser.parse_eku_flags_span(rec, ev.value)) is .Ok(eku) {
+                let mask: u64 = (if eku.any { 1u64 } else { 0u64 })
+                    | (if eku.server_auth { 2u64 } else { 0u64 })
+                    | (if eku.client_auth { 4u64 } else { 0u64 })
+                    | (if eku.code_signing { 8u64 } else { 0u64 })
+                    | (if eku.email_protection { 16u64 } else { 0u64 })
+                    | (if eku.time_stamping { 32u64 } else { 0u64 })
+                    | (if eku.ocsp_signing { 64u64 } else { 0u64 })
+                h = mix(h, 3u64)
+                h = mix(h, mask)
+                h = mix(h, eku.other_count)
+            } else {
+                h = mix(h, 9u64)
+                let vb: [u8] = ev.value_bytes(rec)
+                h = mix(h, vb.len())
+                h = fold_bytes(h, vb)
+            }
+        } else if std.bytes.eq(ob, x509_parser.OID_BYTES_EXT_SAN) {
+            h = mix(h, 4u64)
+            h = fold_san_span(h, rec, ev.value)?
+        } else if std.bytes.eq(ob, x509_parser.OID_BYTES_EXT_SKI) {
+            let ski: x509_parser.Span = x509_parser.parse_ski_span(rec, ev.value)?
+            let sb: [u8] = ski.slice(rec)
+            h = mix(h, 5u64)
+            h = mix(h, sb.len())
+            h = fold_bytes(h, sb)
+        } else if std.bytes.eq(ob, x509_parser.OID_BYTES_EXT_AKI) {
+            let aki: x509_parser.AkiView = x509_parser.parse_aki_span(rec, ev.value)?
+            h = mix(h, 6u64)
+            if aki.has_key_identifier {
+                let kb: [u8] = aki.key_identifier.slice(rec)
+                h = mix(h, kb.len())
+                h = fold_bytes(h, kb)
+            } else {
+                h = mix(h, 0u64)
+            }
+        } else if std.bytes.eq(ob, x509_parser.OID_BYTES_EXT_AIA) {
+            let ait: x509_parser.AiaIter = x509_parser.parse_aia_iter(rec, ev.value)?
+            h = mix(h, 7u64)
+            let ac: u64 = 0u64
+            while ait.next(rec)? is .Some(ad) {
+                h = fold_bytes(h, ad.access_method.slice(rec))
+                if ad.access_location.valid && ad.access_location.tag == 6u32 {
+                    h = fold_bytes(h, ad.access_location.value.slice(rec))
+                }
+                ac += 1u64
+            }
+            h = mix(h, ac)
+        } else {
+            let vb: [u8] = ev.value_bytes(rec)
+            h = mix(h, 9u64)
+            h = mix(h, vb.len())
+            h = fold_bytes(h, vb)
+        }
+    }
+
+    h = fold_bytes(h, v.signature_algorithm.oid.slice(rec))
+    h = mix(h, v.signature_value.data.len())
+    h
+}
+
+@overflow(wrap)
+priv fn fold_crl(h0: u64, rec: [u8]) -> u64 fails { x509_parser.X509Error } {
+    let v: x509_parser.CrlView = x509_parser.parse_crl_view(rec)?
+    if v.consumed != rec.len() {
+        fail .DerTrailingBytes
+    }
+    let h: u64 = mix(h0, if v.has_version { v.version.value.to_u64() + 1u64 } else { 0u64 })
+    h = mix(h, v.this_update.timestamp().to_u64())
+    h = mix(h, if v.has_next_update { v.next_update.timestamp().to_u64() } else { 0u64 })
+    h = fold_rdns(h, rec, v.issuer_rdns())?
+
+    let rit: x509_parser.RevokedIter = v.revoked_iter()
+    let rcnt: u64 = 0u64
+    while rit.next(rec)? is .Some(rv) {
+        let sb: [u8] = rv.serial.slice(rec)
+        h = mix(h, sb.len())
+        h = fold_bytes(h, sb)
+        h = mix(h, rv.revocation_date.timestamp().to_u64())
+        if rv.has_extensions {
+            let eit: x509_parser.ExtensionIter = rv.extensions()
+            while eit.next(rec)? is .Some(ev) {
+                let ob: [u8] = ev.oid_bytes(rec)
+                if std.bytes.eq(ob, x509_parser.OID_BYTES_EXT_REASON_CODE) {
+                    if (try x509_parser.parse_reason_code_span(rec, ev.value)) is .Ok(rc) {
+                        h = mix(h, rc.code.to_u64() + 1u64)
+                    }
+                } else if std.bytes.eq(ob, x509_parser.OID_BYTES_EXT_INVALIDITY_DATE) {
+                    if (try x509_parser.parse_invalidity_date_span(rec, ev.value)) is .Ok(dt) {
+                        h = mix(h, dt.timestamp().to_u64())
+                    }
+                }
+            }
+        }
+        rcnt += 1u64
+    }
+    h = mix(h, rcnt)
+
+    let ceit: x509_parser.ExtensionIter = v.extensions()
+    while ceit.next(rec)? is .Some(ev) {
+        let ob: [u8] = ev.oid_bytes(rec)
+        if std.bytes.eq(ob, x509_parser.OID_BYTES_EXT_CRL_NUMBER) {
+            if (try x509_parser.parse_crl_number_span(rec, ev.value)) is .Ok(cn) {
+                let nb: [u8] = cn.slice(rec)
+                let start: u64 = 0u64
+                while start + 1u64 < nb.len() && nb[start] == 0u8 {
+                    start += 1u64
+                }
+                let trimmed: [u8] = nb[start..nb.len()]
+                h = mix(h, trimmed.len())
+                h = fold_bytes(h, trimmed)
+            }
+        } else if std.bytes.eq(ob, x509_parser.OID_BYTES_EXT_AKI) {
+            if (try x509_parser.parse_aki_span(rec, ev.value)) is .Ok(aki) {
+                if aki.has_key_identifier {
+                    let kb: [u8] = aki.key_identifier.slice(rec)
+                    h = mix(h, kb.len())
+                    h = fold_bytes(h, kb)
+                }
+            }
+        }
+    }
+
+    h = fold_bytes(h, v.signature_algorithm.oid.slice(rec))
+    h = mix(h, v.signature_value.data.len())
+    h
+}
+
+@overflow(wrap)
+priv fn fold_csr(h0: u64, rec: [u8]) -> u64 fails { x509_parser.X509Error } {
+    let v: x509_parser.CsrView = x509_parser.parse_csr_view(rec)?
+    if v.consumed != rec.len() {
+        fail .DerTrailingBytes
+    }
+    let h: u64 = mix(h0, v.version.value.to_u64())
+    h = fold_rdns(h, rec, v.subject_rdns())?
+
+    let spki_oid: [u8] = v.subject_pki.algorithm.oid.slice(rec)
+    let spki_key: [u8] = v.subject_pki.public_key.slice(rec)
+    h = fold_bytes(h, spki_oid)
+    h = mix(h, spki_key.len())
+    h = fold_bytes(h, spki_key)
+
+    let ait: x509_parser.CsrAttrIter = v.attributes()
+    let acnt: u64 = 0u64
+    while ait.next(rec)? is .Some(av) {
+        let aob: [u8] = av.oid.slice(rec)
+        h = fold_bytes(h, aob)
+        if std.bytes.eq(aob, x509_parser.OID_BYTES_PKCS9_CHALLENGE_PASSWORD) {
+            let (ptlv, pnext): (x509_parser.DerTlv, u64) =
+                x509_parser.read_tlv(rec, av.set_body.start, av.set_body.end)?
+            if pnext == av.set_body.end {
+                let pwb: [u8] = ptlv.body.slice(rec)
+                h = mix(h, pwb.len())
+                h = fold_bytes(h, pwb)
+            }
+        } else if std.bytes.eq(aob, x509_parser.OID_BYTES_PKCS9_EXTENSION_REQUEST) {
+            let (eseq, enext): (x509_parser.DerTlv, u64) =
+                x509_parser.read_sequence(rec, av.set_body.start, av.set_body.end)?
+            if enext == av.set_body.end {
+                let eit: x509_parser.ExtensionIter = x509_parser.ExtensionIter.new(eseq.body)
+                while eit.next(rec)? is .Some(ev) {
+                    if std.bytes.eq(ev.oid_bytes(rec), x509_parser.OID_BYTES_EXT_SAN) {
+                        h = fold_san_span(h, rec, ev.value)?
+                    }
+                }
+            }
+        }
+        acnt += 1u64
+    }
+    h = mix(h, acnt)
+
+    h = fold_bytes(h, v.signature_algorithm.oid.slice(rec))
+    h = mix(h, v.signature_value.data.len())
+    h
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 8u64 {
+        return REJECTED
+    }
+    if data[0u64] != 0x58u8 || data[1u64] != 0x35u8 || data[2u64] != 0x30u8 || data[3u64] != 0x39u8 {
+        return REJECTED
+    }
+    let count: u64 = read_u32_le(data, 4u64)
+    if count == 0u64 {
+        return REJECTED
+    }
+
+    let pos: u64 = 8u64
+    let h: u64 = FNV_OFFSET
+    let ok_certs: u64 = 0u64
+    let ok_crls: u64 = 0u64
+    let ok_csrs: u64 = 0u64
+    let err_count: u64 = 0u64
+
+    let idx: u64 = 0u64
+    while idx < count {
+        if pos + 5u64 > n {
+            return REJECTED
+        }
+        let kind: u8 = data[pos]
+        let rlen: u64 = read_u32_le(data, pos + 1u64)
+        pos += 5u64
+        if rlen > n - pos {
+            return REJECTED
+        }
+        let rec: [u8] = data[pos..(pos + rlen)]
+        pos += rlen
+
+        if kind == 0u8 {
+            if (try fold_cert(h, rec)) is .Ok(nh) {
+                h = nh
+                ok_certs += 1u64
+            } else {
+                err_count += 1u64
+                h = mix(h, 0xE000u64 | idx)
+            }
+        } else if kind == 1u8 {
+            if (try fold_crl(h, rec)) is .Ok(nh) {
+                h = nh
+                ok_crls += 1u64
+            } else {
+                err_count += 1u64
+                h = mix(h, 0xE100u64 | idx)
+            }
+        } else if kind == 2u8 {
+            if (try fold_csr(h, rec)) is .Ok(nh) {
+                h = nh
+                ok_csrs += 1u64
+            } else {
+                err_count += 1u64
+                h = mix(h, 0xE200u64 | idx)
+            }
+        } else {
+            return REJECTED
+        }
+        idx += 1u64
+    }
+
+    if pos != n || ok_certs == 0u64 || ok_crls == 0u64 || ok_csrs == 0u64 || err_count == 0u64 {
+        return REJECTED
+    }
+
+    h = mix(h, ok_certs)
+    h = mix(h, ok_crls)
+    h = mix(h, ok_csrs)
+    h = mix(h, err_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_x509" {
+    // Reject empty & invalid header
+    assert zero_alloc_one_call([]) == REJECTED
+    assert zero_alloc_one_call("BAD!") == REJECTED
+    let empty_bundle: [u8; 8] = [0x58u8, 0x35u8, 0x30u8, 0x39u8, 0u8, 0u8, 0u8, 0u8]
+    assert zero_alloc_one_call(empty_bundle) == REJECTED
+}

@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Upstream `fast-float2 0.2.4` (`Alexhuszagh/fast-float-rust`, MIT OR Apache-2.0,
+# 44.6M+ crates.io downloads, VCS SHA-1 dece2b139e3321995256c667c4fc429f6f66d50b).
+# `default-features = false` compiles `#![no_std]` with 0 dependencies and 0 host
+# imports on freestanding `wasm32-unknown-unknown`.
+fast-float2 = { version = "=0.2.4", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

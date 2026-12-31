@@ -1,0 +1,265 @@
+namespace bench_kernel
+
+priv const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+priv const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+priv const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+priv const HEADER_LEN: u64 = 16u64
+priv const JOB_STRIDE: u64 = 12u64
+priv const QUANT_SCALE: f64 = 128.0f64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+@inline(always)
+priv fn read_f64_le(data: [u8], at: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(data, at))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn quant_u64(v: f64) -> u64 {
+    (v * QUANT_SCALE).round().to_i64().to_u64()
+}
+
+@inline
+@overflow(wrap)
+priv fn fold_complex_slice(h0: u64, buf: [rustfft.Complex64], len: u64) -> u64 {
+    let h: u64 = h0
+    let k: u64 = 0u64
+    while k < len {
+        let c: rustfft.Complex64 = buf[k]
+        h = mix(h, quant_u64(c.re))
+        h = mix(h, quant_u64(c.im))
+        k += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < HEADER_LEN + JOB_STRIDE + 4u64 + 16u64 {
+        return REJECTED
+    }
+    // Header magic "FFT1"
+    if data[0u64] != 0x46u8 || data[1u64] != 0x46u8 || data[2u64] != 0x54u8 || data[3u64] != 0x31u8 {
+        return REJECTED
+    }
+    let version: u64 = read_u32_le(data, 4u64)
+    let job_count: u64 = read_u32_le(data, 8u64)
+    let pool_count: u64 = read_u32_le(data, 12u64)
+    if version != 1u64 || job_count == 0u64 || pool_count == 0u64 {
+        return REJECTED
+    }
+
+    let jobs_start: u64 = HEADER_LEN
+    let frames_start: u64 = jobs_start + job_count * JOB_STRIDE
+    if frames_start > n {
+        return REJECTED
+    }
+
+    // Validate job descriptors and compute total frames + max FFT length
+    let total_frames: u64 = 0u64
+    let max_fft_len: u64 = 0u64
+    let j_scan: u64 = 0u64
+    while j_scan < job_count {
+        let off: u64 = jobs_start + j_scan * JOB_STRIDE
+        let fft_len: u64 = read_u32_le(data, off)
+        let frame_count: u64 = read_u32_le(data, off + 4u64)
+        let frame_base: u64 = read_u32_le(data, off + 8u64)
+        if fft_len == 0u64 || fft_len > pool_count || frame_count == 0u64 || frame_base != total_frames {
+            return REJECTED
+        }
+        if fft_len > max_fft_len {
+            max_fft_len = fft_len
+        }
+        total_frames += frame_count
+        j_scan += 1u64
+    }
+
+    let pool_start: u64 = frames_start + total_frames * 4u64
+    if pool_start > n || n - pool_start != pool_count * 16u64 {
+        return REJECTED
+    }
+
+    // Decode complex f64 signal pool once
+    let pool: Vec<rustfft.Complex64> = Vec.with_capacity<rustfft.Complex64>(pool_count)
+    let pi: u64 = 0u64
+    while pi < pool_count {
+        let p_off: u64 = pool_start + pi * 16u64
+        pool.push(rustfft.Complex64.new(read_f64_le(data, p_off), read_f64_le(data, p_off + 8u64)))
+        pi += 1u64
+    }
+
+    // Pre-plan Forward & Inverse FFTs for all jobs via a single caching FftPlanner
+    let planner: rustfft.FftPlanner = rustfft.FftPlanner.new()
+    let fwd_plans: Vec<rustfft.FftPlan> = Vec.with_capacity<rustfft.FftPlan>(job_count)
+    let inv_plans: Vec<rustfft.FftPlan> = Vec.with_capacity<rustfft.FftPlan>(job_count)
+    let max_scratch: u64 = 0u64
+    let jp: u64 = 0u64
+    while jp < job_count {
+        let fft_len: u64 = read_u32_le(data, jobs_start + jp * JOB_STRIDE)
+        let fwd: rustfft.FftPlan = planner.plan_fft_forward(fft_len)
+        let inv: rustfft.FftPlan = planner.plan_fft_inverse(fft_len)
+        let s_fwd: u64 = fwd.get_inplace_scratch_len()
+        let s_inv: u64 = inv.get_inplace_scratch_len()
+        if s_fwd > max_scratch {
+            max_scratch = s_fwd
+        }
+        if s_inv > max_scratch {
+            max_scratch = s_inv
+        }
+        fwd_plans.push(move fwd)
+        inv_plans.push(move inv)
+        jp += 1u64
+    }
+
+    // Allocate ONE reusable working buffer and ONE reusable scratch buffer (zero hot-loop allocs)
+    let work: Vec<rustfft.Complex64> = Vec.filled<rustfft.Complex64>(max_fft_len, rustfft.Complex64.zero())
+    let scratch: Vec<rustfft.Complex64> = Vec.filled<rustfft.Complex64>(max_scratch, rustfft.Complex64.zero())
+    let scr_v: [rustfft.Complex64] = scratch.slice_mut(0u64, max_scratch)
+
+    let h: u64 = FNV_OFFSET
+    let j: u64 = 0u64
+    while j < job_count {
+        let j_off: u64 = jobs_start + j * JOB_STRIDE
+        let fft_len: u64 = read_u32_le(data, j_off)
+        let frame_count: u64 = read_u32_le(data, j_off + 4u64)
+        let frame_base: u64 = read_u32_le(data, j_off + 8u64)
+        let nf: f64 = fft_len.to_f64()
+
+        let f: u64 = 0u64
+        while f < frame_count {
+            let pool_off: u64 = read_u32_le(data, frames_start + (frame_base + f) * 4u64)
+            if pool_off > pool_count - fft_len {
+                return REJECTED
+            }
+            let buf_v: [rustfft.Complex64] = work.slice_mut(0u64, fft_len)
+            let orig0: rustfft.Complex64 = pool[pool_off]
+            let k: u64 = 0u64
+            while k < fft_len {
+                buf_v[k] = pool[pool_off + k]
+                k += 1u64
+            }
+
+            // Forward FFT + fold all quantized output bins
+            fwd_plans[j].process_with_scratch(mut buf_v, mut scr_v)
+            h = fold_complex_slice(h, buf_v, fft_len)
+
+            // Inverse FFT + verify round-trip scaling + fold all quantized bins
+            inv_plans[j].process_with_scratch(mut buf_v, mut scr_v)
+            if (buf_v[0u64].re - orig0.re * nf).abs() > 1.0e-4f64
+                || (buf_v[0u64].im - orig0.im * nf).abs() > 1.0e-4f64
+            {
+                return REJECTED
+            }
+            h = fold_complex_slice(h, buf_v, fft_len)
+            f += 1u64
+        }
+        h = mix(h, fft_len)
+        h = mix(h, frame_count)
+        j += 1u64
+    }
+
+    h = mix(h, job_count)
+    h = mix(h, pool_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let limit: u64 = iters.to_u64()
+    let s64: u64 = seed.to_u64()
+    while i < limit {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s64 ^ i)
+        i += 1u64
+    }
+    h
+}
+
+// ---------------------------------------------------------------------------
+// Smoke test matching `gen_fixture.mjs` independent JS FFT/Bluestein oracle
+// across Butterfly, Radix-4, RadixN, Rader, and Bluestein sizes!
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn sm_next(st: u64) -> (u64, u64) {
+    let s: u64 = st + 0x9e37_79b9_7f4a_7c15u64
+    let z: u64 = s
+    z = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    (s, z ^ (z >> 31u64))
+}
+
+test "bench_kernel_smoke" {
+    let lens: [u64; 9] = [16u64, 64u64, 256u64, 36u64, 100u64, 192u64, 17u64, 67u64, 97u64]
+    let offs: [u64; 9] = [0u64, 72u64, 14u64, 132u64, 20u64, 37u64, 150u64, 79u64, 8u64]
+    let job_count: u64 = 9u64
+    let pool_count: u64 = 512u64
+    let total_bytes: u64 = 16u64 + job_count * 12u64 + job_count * 4u64 + pool_count * 16u64
+
+    let sample: Vec<u8> = Vec.filled<u8>(total_bytes, 0u8)
+    let sv: [u8] = sample.slice_mut(0u64, total_bytes)
+    sv[0u64] = 0x46u8
+    sv[1u64] = 0x46u8
+    sv[2u64] = 0x54u8
+    sv[3u64] = 0x31u8
+    std.bytes.store_u32_le_slice(mut sv, 4u64, 1u32)
+    std.bytes.store_u32_le_slice(mut sv, 8u64, job_count.to_u32())
+    std.bytes.store_u32_le_slice(mut sv, 12u64, pool_count.to_u32())
+
+    let pos: u64 = 16u64
+    let j: u64 = 0u64
+    while j < job_count {
+        std.bytes.store_u32_le_slice(mut sv, pos, lens[j].to_u32())
+        std.bytes.store_u32_le_slice(mut sv, pos + 4u64, 1u32)
+        std.bytes.store_u32_le_slice(mut sv, pos + 8u64, j.to_u32())
+        pos += 12u64
+        j += 1u64
+    }
+    let f: u64 = 0u64
+    while f < job_count {
+        std.bytes.store_u32_le_slice(mut sv, pos, offs[f].to_u32())
+        pos += 4u64
+        f += 1u64
+    }
+
+    let st: u64 = 0x534e_4950_4552_0329u64
+    let pi: u64 = 0u64
+    while pi < pool_count {
+        let (ns, w): (u64, u64) = sm_next(st)
+        st = ns
+        let m_re: i64 = (w % 127u64).to_i64() - 63i64
+        let m_im: i64 = ((w >> 16u64) % 127u64).to_i64() - 63i64
+        let re_f: f64 = m_re.to_f64() * 0.0625f64
+        let im_f: f64 = m_im.to_f64() * 0.0625f64
+        std.bytes.store_u64_le_slice(mut sv, pos, re_f.to_bits())
+        std.bytes.store_u64_le_slice(mut sv, pos + 8u64, im_f.to_bits())
+        pos += 16u64
+        pi += 1u64
+    }
+
+    let cs1: u64 = one_call(sample)
+    assert cs1 != REJECTED
+    // Independent JS Bluestein/Radix-2 FFT oracle checksum for this exact 9-job smoke fixture
+    assert cs1 == 0xe102_626f_e6b7_699cu64
+    assert run_kernel(sample, 0u32, 1u32) == cs1
+    let cs2: u64 = run_kernel(sample, 7u32, 2u32)
+    assert cs2 != REJECTED
+    assert cs2 != cs1
+}

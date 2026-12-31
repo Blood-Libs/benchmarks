@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Upstream `statrs 0.19.1` (`statrs-dev/statrs`, MIT, 56.2M+ downloads,
+# crates.io VCS SHA-1 4775e876d0d6d1c46ef4dada162fc001a7ebea0e).
+# `default-features = false, features = ["std"]` omits `rand` (getrandom) and
+# `nalgebra`, compiling freestanding on `wasm32-unknown-unknown` with 0 host imports.
+statrs = { version = "=0.19.1", default-features = false, features = ["std"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

@@ -1,0 +1,25 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Upstream `rustfft 6.4.1` (`ejmahler/RustFFT`, MIT OR Apache-2.0, 46.9M+ downloads).
+# Default features (`avx`, `sse`, `neon`) stay enabled for full native SIMD acceleration,
+# plus `wasm_simd` for full WebAssembly SIMD128 acceleration (pure Rust, 0 host imports).
+rustfft = { version = "=6.4.1", features = ["wasm_simd"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

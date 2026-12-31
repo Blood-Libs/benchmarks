@@ -1,0 +1,365 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_len_bytes(h0: u64, b: [u8]) -> u64 {
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_bytes(h0: u64, opt: Option<[u8]>) -> u64 {
+    match opt {
+        .Some(b) => fold_len_bytes(mix(h0, 1u64), b),
+        .None => mix(h0, 0u64),
+    }
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+@inline(always)
+priv fn read_u16_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u16_le(data, at).to_u64()
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 16u64 {
+        return REJECTED
+    }
+    // Magic "PTH1"
+    if data[0u64] != 0x50u8 || data[1u64] != 0x54u8 || data[2u64] != 0x48u8 || data[3u64] != 0x31u8 {
+        return REJECTED
+    }
+    let rec_count: u64 = read_u32_le(data, 4u64)
+    let expected_ok: u64 = read_u32_le(data, 8u64)
+    let expected_err: u64 = read_u32_le(data, 12u64)
+    if rec_count == 0u64 {
+        return REJECTED
+    }
+
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let pos: u64 = 16u64
+    let h: u64 = FNV_OFFSET
+    let checked_ok: u64 = 0u64
+    let checked_err: u64 = 0u64
+
+    let idx: u64 = 0u64
+    while idx < rec_count {
+        if pos + 3u64 > n { return REJECTED }
+        let kind: u8 = data[pos]
+        pos += 1u64
+        if kind > 1u8 { return REJECTED }
+
+        let p_len: u64 = read_u16_le(data, pos)
+        pos += 2u64
+        if pos + p_len + 2u64 > n { return REJECTED }
+        let p_bytes: [u8] = data[pos..pos + p_len]
+        pos += p_len
+
+        let r_len: u64 = read_u16_le(data, pos)
+        pos += 2u64
+        if pos + r_len + 2u64 > n { return REJECTED }
+        let r_bytes: [u8] = data[pos..pos + r_len]
+        pos += r_len
+
+        let u_len: u64 = read_u16_le(data, pos)
+        pos += 2u64
+        if pos + u_len + 2u64 > n { return REJECTED }
+        let u_bytes: [u8] = data[pos..pos + u_len]
+        pos += u_len
+
+        let b_len: u64 = read_u16_le(data, pos)
+        pos += 2u64
+        if pos + b_len > n { return REJECTED }
+        let b_bytes: [u8] = data[pos..pos + b_len]
+        pos += b_len
+
+        h = mix(h, 0x7A7Bu64 + kind.to_u64())
+
+        if kind == 0u8 {
+            let p: typed_path.UnixPath = typed_path.UnixPath.new(p_bytes)
+            let base: typed_path.UnixPath = typed_path.UnixPath.new(b_bytes)
+
+            // 1. Components forward iteration
+            let comps: typed_path.UnixComponents = p.components()
+            let comp_cnt: u64 = 0u64
+            while comps.next() is .Some(comp) {
+                comp_cnt += 1u64
+                match comp {
+                    .RootDir => {
+                        h = mix(h, 1u64)
+                        h = fold_len_bytes(h, b"/")
+                    },
+                    .CurDir => {
+                        h = mix(h, 2u64)
+                        h = fold_len_bytes(h, b".")
+                    },
+                    .ParentDir => {
+                        h = mix(h, 3u64)
+                        h = fold_len_bytes(h, b"..")
+                    },
+                    .Normal(seg) => {
+                        h = mix(h, 4u64)
+                        h = fold_len_bytes(h, seg)
+                    },
+                }
+            }
+            h = mix(h, comp_cnt)
+
+            // 2. Flags bitmask
+            let flags: u64 = (if p.is_absolute() { 1u64 } else { 0u64 })
+                | (if p.has_root() { 2u64 } else { 0u64 })
+                | (if p.is_valid() { 4u64 } else { 0u64 })
+                | (if p.starts_with(base) { 8u64 } else { 0u64 })
+            h = mix(h, flags)
+
+            // 3. Metadata: parent, file_name, file_stem, extension
+            let par_opt: Option<[u8]> = match p.parent() {
+                .Some(par) => .Some(par.as_bytes()),
+                .None => .None,
+            }
+            h = fold_opt_bytes(h, par_opt)
+            h = fold_opt_bytes(h, p.file_name())
+            h = fold_opt_bytes(h, p.file_stem())
+            h = fold_opt_bytes(h, p.extension())
+
+            // 4. Lexical normalize (reusable zero-alloc buffer)
+            p.normalize_into(mut scratch)
+            h = fold_len_bytes(h, scratch.view_of())
+
+            // 5. Join
+            p.join_into(typed_path.UnixPath.new(r_bytes), mut scratch)
+            h = fold_len_bytes(h, scratch.view_of())
+
+            // 6. Join checked (traversal & validity guard)
+            match try p.join_checked_into(typed_path.UnixPath.new(u_bytes), mut scratch) {
+                .Ok(_) => {
+                    checked_ok += 1u64
+                    h = mix(h, 1u64)
+                    h = fold_len_bytes(h, scratch.view_of())
+                },
+                .Err(e) => {
+                    checked_err += 1u64
+                    h = mix(h, 2u64)
+                    h = mix(h, e.code())
+                },
+            }
+
+            // 7. Strip prefix
+            match try p.strip_prefix(base) {
+                .Ok(rem) => h = fold_len_bytes(mix(h, 1u64), rem.as_bytes()),
+                .Err(_) => h = mix(h, 0u64),
+            }
+
+            // 8. Cross-encoding conversion (Unix -> Windows)
+            p.with_windows_encoding_into(mut scratch)
+            h = fold_len_bytes(h, scratch.view_of())
+        } else {
+            let p: typed_path.WindowsPath = typed_path.WindowsPath.new(p_bytes)
+            let base: typed_path.WindowsPath = typed_path.WindowsPath.new(b_bytes)
+
+            // 1. Components forward iteration + full WindowsPrefix parsing
+            let comps: typed_path.WindowsComponents = p.components()
+            let comp_cnt: u64 = 0u64
+            while comps.next() is .Some(comp) {
+                comp_cnt += 1u64
+                match comp {
+                    .Prefix(pref) => {
+                        h = mix(h, 10u64)
+                        h = fold_len_bytes(h, pref.as_bytes())
+                        match pref.kind() {
+                            .Verbatim(v) => {
+                                h = mix(h, 11u64)
+                                h = fold_len_bytes(h, v)
+                            },
+                            .VerbatimUNC { server, share } => {
+                                h = mix(h, 12u64)
+                                h = fold_len_bytes(h, server)
+                                h = fold_len_bytes(h, share)
+                            },
+                            .VerbatimDisk(d) => {
+                                h = mix(h, 13u64)
+                                h = mix(h, d.to_u64())
+                            },
+                            .DeviceNS(dev) => {
+                                h = mix(h, 14u64)
+                                h = fold_len_bytes(h, dev)
+                            },
+                            .UNC { server, share } => {
+                                h = mix(h, 15u64)
+                                h = fold_len_bytes(h, server)
+                                h = fold_len_bytes(h, share)
+                            },
+                            .Disk(d) => {
+                                h = mix(h, 16u64)
+                                h = mix(h, d.to_u64())
+                            },
+                        }
+                    },
+                    .RootDir => {
+                        h = mix(h, 1u64)
+                        h = fold_len_bytes(h, b"\\")
+                    },
+                    .CurDir => {
+                        h = mix(h, 2u64)
+                        h = fold_len_bytes(h, b".")
+                    },
+                    .ParentDir => {
+                        h = mix(h, 3u64)
+                        h = fold_len_bytes(h, b"..")
+                    },
+                    .Normal(seg) => {
+                        h = mix(h, 4u64)
+                        h = fold_len_bytes(h, seg)
+                    },
+                }
+            }
+            h = mix(h, comp_cnt)
+
+            // 2. Flags bitmask
+            let flags: u64 = (if p.is_absolute() { 1u64 } else { 0u64 })
+                | (if p.has_root() { 2u64 } else { 0u64 })
+                | (if p.is_valid() { 4u64 } else { 0u64 })
+                | (if p.starts_with(base) { 8u64 } else { 0u64 })
+            h = mix(h, flags)
+
+            // 3. Metadata: parent, file_name, file_stem, extension
+            let par_opt: Option<[u8]> = match p.parent() {
+                .Some(par) => .Some(par.as_bytes()),
+                .None => .None,
+            }
+            h = fold_opt_bytes(h, par_opt)
+            h = fold_opt_bytes(h, p.file_name())
+            h = fold_opt_bytes(h, p.file_stem())
+            h = fold_opt_bytes(h, p.extension())
+
+            // 4. Lexical normalize (reusable zero-alloc buffer)
+            p.normalize_into(mut scratch)
+            h = fold_len_bytes(h, scratch.view_of())
+
+            // 5. Join
+            p.join_into(typed_path.WindowsPath.new(r_bytes), mut scratch)
+            h = fold_len_bytes(h, scratch.view_of())
+
+            // 6. Join checked (traversal & validity guard)
+            match try p.join_checked_into(typed_path.WindowsPath.new(u_bytes), mut scratch) {
+                .Ok(_) => {
+                    checked_ok += 1u64
+                    h = mix(h, 1u64)
+                    h = fold_len_bytes(h, scratch.view_of())
+                },
+                .Err(e) => {
+                    checked_err += 1u64
+                    h = mix(h, 2u64)
+                    h = mix(h, e.code())
+                },
+            }
+
+            // 7. Strip prefix
+            match try p.strip_prefix(base) {
+                .Ok(rem) => h = fold_len_bytes(mix(h, 1u64), rem.as_bytes()),
+                .Err(_) => h = mix(h, 0u64),
+            }
+
+            // 8. Cross-encoding conversion (Windows -> Unix)
+            p.with_unix_encoding_into(mut scratch)
+            h = fold_len_bytes(h, scratch.view_of())
+        }
+
+        idx += 1u64
+    }
+
+    if pos != n || checked_ok != expected_ok || checked_err != expected_err {
+        return REJECTED
+    }
+
+    h = mix(h, checked_ok)
+    h = mix(h, checked_err)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+priv fn push_u16_slice(mut out: std.bytes.Bytes, b: [u8]) {
+    out.push_u16_le(b.len().to_u16())
+    out.push_bytes(b)
+}
+
+priv fn push_record(mut out: std.bytes.Bytes, kind: u8, p: [u8], r: [u8], u: [u8], b: [u8]) {
+    out.push_byte(kind)
+    push_u16_slice(mut out, p)
+    push_u16_slice(mut out, r)
+    push_u16_slice(mut out, u)
+    push_u16_slice(mut out, b)
+}
+
+test "bench_kernel_smoke_typed_path" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("PTH1")
+    buf.push_u32_le(6u32) // 6 records: 3 Unix + 3 Windows
+    buf.push_u32_le(2u32) // expected_ok: 1 Unix + 1 Windows
+    buf.push_u32_le(4u32) // expected_err: 2 Unix + 2 Windows
+
+    // Unix 0: ok join_checked
+    push_record(mut buf, 0u8, b"/workspace/app//src/./../lib/file.tar.gz", b"sub/out.bin", b"a/../ok.txt", b"/workspace")
+    // Unix 1: traversal err
+    push_record(mut buf, 0u8, b"/etc/nginx/.conf", b"../other", b"../../etc/passwd", b"/etc")
+    // Unix 2: unexpected root err
+    push_record(mut buf, 0u8, b"./rel/dir/item.", b"/abs/new", b"/sneaky/root", b".")
+
+    // Windows 0: Disk + ok join_checked
+    push_record(mut buf, 1u8, b"C:\\Users\\alice\\docs\\..\\archive.tar.gz", b"..\\out.zip", b"sub\\..\\ok.txt", b"C:\\Users")
+    // Windows 1: VerbatimUNC + invalid filename err
+    push_record(mut buf, 1u8, b"\\\\?\\UNC\\srv\\shr\\.\\logs\\app.log", b"next\\f.txt", b"bad|pipe.txt", b"\\\\?\\UNC\\srv\\shr")
+    // Windows 2: Verbatim with literal slash + unexpected prefix err
+    push_record(mut buf, 1u8, b"\\\\?\\pictures\\a/b\\cat.png", b"\\root", b"D:evil\\x", b"\\\\?\\pictures")
+
+    let cs: u64 = one_call(buf.view_of())
+    assert cs != REJECTED
+    assert run_kernel(buf.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call(b"BAD1") == REJECTED
+}

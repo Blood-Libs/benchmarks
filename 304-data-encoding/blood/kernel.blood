@@ -1,0 +1,222 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn decode_kind_code(k: data_encoding.DecodeKind) -> u64 {
+    match k {
+        data_encoding.DecodeKind.Length => 1u64,
+        data_encoding.DecodeKind.Symbol => 2u64,
+        data_encoding.DecodeKind.Trailing => 3u64,
+        data_encoding.DecodeKind.Padding => 4u64,
+    }
+}
+
+@inline(always)
+priv fn codec_by_id(id: u8) -> data_encoding.Encoding {
+    match id {
+        0u8 => data_encoding.BASE64,
+        1u8 => data_encoding.BASE64URL_NOPAD,
+        2u8 => data_encoding.BASE32,
+        3u8 => data_encoding.BASE32HEX_NOPAD,
+        4u8 => data_encoding.HEXLOWER,
+        5u8 => data_encoding.HEXUPPER_PERMISSIVE,
+        _ => data_encoding.BASE64_MIME,
+    }
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 8u64 {
+        return REJECTED
+    }
+    if data[0u64] != 0x44u8 || data[1u64] != 0x45u8 || data[2u64] != 0x33u8 || data[3u64] != 0x34u8 {
+        return REJECTED
+    }
+    let valid_count: u64 = std.bytes.load_u16_le(data, 4u64).to_u64()
+    let invalid_count: u64 = std.bytes.load_u16_le(data, 6u64).to_u64()
+    let pos: u64 = 8u64
+
+    // Reusable stack scratch buffers — 0 heap allocations across the entire ~256 KiB workload!
+    let enc_buf: [u8; 32768] = [0u8; 32768]
+    let dec_buf: [u8; 17408] = [0u8; 17408]
+
+    let h: u64 = FNV_OFFSET
+    let total_enc: u64 = 0u64
+    let total_dec: u64 = 0u64
+
+    let vi: u64 = 0u64
+    while vi < valid_count {
+        if n - pos < 3u64 {
+            return REJECTED
+        }
+        let codec_id: u8 = data[pos]
+        let rlen: u64 = std.bytes.load_u16_le(data, pos + 1u64).to_u64()
+        pos += 3u64
+        if codec_id >= 7u8 || n - pos < rlen {
+            return REJECTED
+        }
+        let payload: [u8] = data[pos..pos + rlen]
+        pos += rlen
+
+        let enc: data_encoding.Encoding = codec_by_id(codec_id)
+        let elen: u64 = enc.encode_len(rlen)
+        if elen > 32768u64 {
+            return REJECTED
+        }
+        enc.encode_mut(payload, mut enc_buf[0u64..elen])
+        h = mix(h, codec_id.to_u64())
+        h = mix(h, elen)
+        h = fold_bytes(h, enc_buf[0u64..elen])
+        total_enc += elen
+
+        let dlen: u64 = match try enc.decode_len(elen) {
+            .Ok(v) => v,
+            .Err(_) => return REJECTED,
+        }
+        if dlen > 17408u64 {
+            return REJECTED
+        }
+        let written: u64 = match try enc.decode_mut(enc_buf[0u64..elen], mut dec_buf[0u64..dlen]) {
+            .Ok(w) => w,
+            .Err(_) => return REJECTED,
+        }
+        if written != rlen || !std.bytes.eq(dec_buf[0u64..written], payload) {
+            return REJECTED
+        }
+        h = mix(h, written)
+        h = fold_bytes(h, dec_buf[0u64..written])
+        total_dec += written
+        vi += 1u64
+    }
+
+    let ii: u64 = 0u64
+    while ii < invalid_count {
+        if n - pos < 3u64 {
+            return REJECTED
+        }
+        let codec_id: u8 = data[pos]
+        let rlen: u64 = std.bytes.load_u16_le(data, pos + 1u64).to_u64()
+        pos += 3u64
+        if codec_id >= 7u8 || n - pos < rlen {
+            return REJECTED
+        }
+        let bad: [u8] = data[pos..pos + rlen]
+        pos += rlen
+
+        let enc: data_encoding.Encoding = codec_by_id(codec_id)
+        let kind_code: u64 = 0u64
+        let err_pos: u64 = 0u64
+        let err_read: u64 = 0u64
+        let err_written: u64 = 0u64
+        match try enc.decode_len(rlen) {
+            .Err(e) => {
+                kind_code = decode_kind_code(e.kind)
+                err_pos = e.position
+            },
+            .Ok(dlen) => {
+                if dlen > 17408u64 {
+                    return REJECTED
+                }
+                match try enc.decode_mut(bad, mut dec_buf[0u64..dlen]) {
+                    .Ok(_) => return REJECTED,
+                    .Err(p) => {
+                        kind_code = decode_kind_code(p.error.kind)
+                        err_pos = p.error.position
+                        err_read = p.read
+                        err_written = p.written
+                    },
+                }
+            },
+        }
+        h = mix(h, codec_id.to_u64())
+        h = mix(h, kind_code)
+        h = mix(h, err_pos)
+        h = mix(h, err_read)
+        h = mix(h, err_written)
+        ii += 1u64
+    }
+
+    if pos != n {
+        return REJECTED
+    }
+    h = mix(h, valid_count)
+    h = mix(h, invalid_count)
+    h = mix(h, total_enc)
+    h = mix(h, total_dec)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_data_encoding" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Header: magic "DE34", valid=7, invalid=4
+    b.push_str("DE34")
+    b.push_u16_le(7u16)
+    b.push_u16_le(4u16)
+
+    // 7 valid records matching gen_fixture.mjs mini-smoke oracle
+    b.push_byte(0u8); b.push_u16_le(12u16); b.push_str("Hello world!")
+    b.push_byte(1u8); b.push_u16_le(5u16); b.push_bytes([0xfbu8, 0xefu8, 0xffu8, 0x00u8, 0x42u8])
+    b.push_byte(2u8); b.push_u16_le(6u16); b.push_str("foobar")
+    b.push_byte(3u8); b.push_u16_le(9u16); b.push_str("Base32Hex")
+    b.push_byte(4u8); b.push_u16_le(4u16); b.push_bytes([0xdeu8, 0xadu8, 0xbeu8, 0xefu8])
+    b.push_byte(5u8); b.push_u16_le(4u16); b.push_bytes([0xcau8, 0xfeu8, 0xbau8, 0xbeu8])
+    b.push_byte(6u8); b.push_u16_le(72u16); b.push_str("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+
+    // 4 invalid records (Trailing, Padding, Length, MIME Length)
+    b.push_byte(0u8); b.push_u16_le(4u16); b.push_str("AAB=")
+    b.push_byte(0u8); b.push_u16_le(4u16); b.push_str("====")
+    b.push_byte(4u8); b.push_u16_le(3u16); b.push_str("abc")
+    b.push_byte(6u8); b.push_u16_le(7u16); b.push_str("AAAA\r\n!")
+
+    let sample: [u8] = b.view_of()
+    let cs: u64 = zero_alloc_one_call(sample)
+    assert cs == 0xf93f_7002_fc0e_a5f9u64
+    assert run_kernel(sample, 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("BAD!") == REJECTED
+}

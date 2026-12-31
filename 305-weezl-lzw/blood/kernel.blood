@@ -1,0 +1,373 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+const COMP_BUF_LEN: u64 = 131_072u64
+const OUT_BUF_LEN: u64 = 65_600u64
+
+priv struct CodecSet {
+    priv enc_lsb8: weezl_lzw.Encoder,
+    priv dec_lsb8: weezl_lzw.Decoder,
+    priv enc_lsb4: weezl_lzw.Encoder,
+    priv dec_lsb4: weezl_lzw.Decoder,
+    priv enc_msb8: weezl_lzw.Encoder,
+    priv dec_msb8: weezl_lzw.Decoder,
+    priv enc_tiff8: weezl_lzw.Encoder,
+    priv dec_tiff8: weezl_lzw.Decoder,
+    priv comp_buf: Vec<u8>,
+    priv out_buf: Vec<u8>,
+}
+
+priv fn CodecSet.new() -> CodecSet {
+    CodecSet {
+        enc_lsb8: weezl_lzw.Encoder.new(.Lsb, 8u8),
+        dec_lsb8: weezl_lzw.Decoder.new(.Lsb, 8u8),
+        enc_lsb4: weezl_lzw.Encoder.new(.Lsb, 4u8),
+        dec_lsb4: weezl_lzw.Decoder.new(.Lsb, 4u8),
+        enc_msb8: weezl_lzw.Encoder.new(.Msb, 8u8),
+        dec_msb8: weezl_lzw.Decoder.new(.Msb, 8u8),
+        enc_tiff8: weezl_lzw.Encoder.with_tiff_size_switch(.Msb, 8u8),
+        dec_tiff8: weezl_lzw.Decoder.with_tiff_size_switch(.Msb, 8u8),
+        comp_buf: Vec.zeroed_u8(COMP_BUF_LEN),
+        out_buf: Vec.zeroed_u8(OUT_BUF_LEN),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8], len: u64) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    while i < len {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline
+priv fn bytes_equal(a: [u8], b: [u8], len: u64) -> bool {
+    let i: u64 = 0u64
+    if len >= 8u64 {
+        let end8: u64 = len - 8u64
+        while i <= end8 {
+            if std.bytes.load_u64_le(a, i) != std.bytes.load_u64_le(b, i) {
+                return false
+            }
+            i += 8u64
+        }
+    }
+    while i < len {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+priv fn encode_with(mut enc: weezl_lzw.Encoder, raw: [u8], mut dst: [u8]) -> Option<u64> {
+    enc.reset()
+    let r: Result<u64, weezl_lzw.LzwError> = try enc.encode_to_slice(raw, mut dst)
+    match r {
+        .Ok(n) => if n > 0u64 { .Some(n) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+@inline
+priv fn decode_with(mut dec: weezl_lzw.Decoder, comp: [u8], mut dst: [u8]) -> Option<u64> {
+    dec.reset()
+    let r: Result<u64, weezl_lzw.LzwError> = try dec.decode_to_slice(comp, mut dst)
+    match r {
+        .Ok(n) => .Some(n),
+        .Err(_) => .None,
+    }
+}
+
+priv fn roundtrip_item(
+    mut cs: CodecSet,
+    order: u8,
+    min_size: u8,
+    tiff: u8,
+    raw: [u8],
+) -> Option<u64> {
+    let comp_slice: [u8] = cs.comp_buf.slice_mut(0u64, COMP_BUF_LEN)
+    let out_slice: [u8] = cs.out_buf.slice_mut(0u64, OUT_BUF_LEN)
+    let clen_opt: Option<u64> = if order == 0u8 && min_size == 8u8 && tiff == 0u8 {
+        encode_with(mut cs.enc_lsb8, raw, mut comp_slice)
+    } else if order == 0u8 && min_size == 4u8 && tiff == 0u8 {
+        encode_with(mut cs.enc_lsb4, raw, mut comp_slice)
+    } else if order == 1u8 && min_size == 8u8 && tiff == 0u8 {
+        encode_with(mut cs.enc_msb8, raw, mut comp_slice)
+    } else if order == 1u8 && min_size == 8u8 && tiff == 1u8 {
+        encode_with(mut cs.enc_tiff8, raw, mut comp_slice)
+    } else {
+        .None
+    }
+    let .Some(clen) = clen_opt else { return .None }
+
+    let comp_view: [u8] = cs.comp_buf.view_range(0u64, clen)
+    let dlen_opt: Option<u64> = if order == 0u8 && min_size == 8u8 && tiff == 0u8 {
+        decode_with(mut cs.dec_lsb8, comp_view, mut out_slice)
+    } else if order == 0u8 && min_size == 4u8 && tiff == 0u8 {
+        decode_with(mut cs.dec_lsb4, comp_view, mut out_slice)
+    } else if order == 1u8 && min_size == 8u8 && tiff == 0u8 {
+        decode_with(mut cs.dec_msb8, comp_view, mut out_slice)
+    } else if order == 1u8 && min_size == 8u8 && tiff == 1u8 {
+        decode_with(mut cs.dec_tiff8, comp_view, mut out_slice)
+    } else {
+        .None
+    }
+    let .Some(dlen) = dlen_opt else { return .None }
+    if dlen != raw.len() {
+        return .None
+    }
+    if !bytes_equal(out_slice, raw, dlen) {
+        return .None
+    }
+    .Some(dlen)
+}
+
+priv fn decode_item(
+    mut cs: CodecSet,
+    order: u8,
+    min_size: u8,
+    tiff: u8,
+    comp: [u8],
+    expect_len: u64,
+) -> Option<u64> {
+    let out_slice: [u8] = cs.out_buf.slice_mut(0u64, OUT_BUF_LEN)
+    let dlen_opt: Option<u64> = if order == 0u8 && min_size == 8u8 && tiff == 0u8 {
+        decode_with(mut cs.dec_lsb8, comp, mut out_slice)
+    } else if order == 0u8 && min_size == 4u8 && tiff == 0u8 {
+        decode_with(mut cs.dec_lsb4, comp, mut out_slice)
+    } else if order == 1u8 && min_size == 8u8 && tiff == 0u8 {
+        decode_with(mut cs.dec_msb8, comp, mut out_slice)
+    } else if order == 1u8 && min_size == 8u8 && tiff == 1u8 {
+        decode_with(mut cs.dec_tiff8, comp, mut out_slice)
+    } else {
+        .None
+    }
+    let .Some(dlen) = dlen_opt else { return .None }
+    if dlen != expect_len {
+        return .None
+    }
+    .Some(dlen)
+}
+
+@overflow(wrap)
+priv fn one_call_with(data: [u8], mut cs: CodecSet) -> u64 {
+    let n: u64 = data.len()
+    if n < 12u64 {
+        return REJECTED
+    }
+    if data[0u64] != 0x57u8 || data[1u64] != 0x4Cu8 || data[2u64] != 0x5Au8 || data[3u64] != 0x57u8 {
+        return REJECTED
+    }
+    let rt_count: u64 = std.bytes.load_u32_le(data, 4u64).to_u64()
+    let dec_count: u64 = std.bytes.load_u32_le(data, 8u64).to_u64()
+    if rt_count == 0u64 || dec_count == 0u64 {
+        return REJECTED
+    }
+
+    let h: u64 = FNV_OFFSET
+    let pos: u64 = 12u64
+
+    // Part 1: Encode + Decode roundtrip verification
+    let ri: u64 = 0u64
+    while ri < rt_count {
+        if n - pos < 8u64 {
+            return REJECTED
+        }
+        let order: u8 = data[pos]
+        let min_size: u8 = data[pos + 1u64]
+        let tiff: u8 = data[pos + 2u64]
+        let raw_len: u64 = std.bytes.load_u32_le(data, pos + 4u64).to_u64()
+        pos += 8u64
+        if raw_len == 0u64 || raw_len > OUT_BUF_LEN - 64u64 || raw_len > n - pos {
+            return REJECTED
+        }
+        let raw: [u8] = data[pos..pos + raw_len]
+        pos += raw_len
+
+        let .Some(dlen) = roundtrip_item(mut cs, order, min_size, tiff, raw) else {
+            return REJECTED
+        }
+        h = mix(h, dlen)
+        h = fold_bytes(h, cs.out_buf.view_of(), dlen)
+        ri += 1u64
+    }
+
+    // Part 2: Canonical pre-encoded LZW stream decoding
+    let di: u64 = 0u64
+    while di < dec_count {
+        if n - pos < 12u64 {
+            return REJECTED
+        }
+        let order: u8 = data[pos]
+        let min_size: u8 = data[pos + 1u64]
+        let tiff: u8 = data[pos + 2u64]
+        let expect_len: u64 = std.bytes.load_u32_le(data, pos + 4u64).to_u64()
+        let comp_len: u64 = std.bytes.load_u32_le(data, pos + 8u64).to_u64()
+        pos += 12u64
+        if expect_len == 0u64 || expect_len > OUT_BUF_LEN - 64u64 || comp_len == 0u64 || comp_len > n - pos {
+            return REJECTED
+        }
+        let comp: [u8] = data[pos..pos + comp_len]
+        pos += comp_len
+
+        let .Some(dlen) = decode_item(mut cs, order, min_size, tiff, comp, expect_len) else {
+            return REJECTED
+        }
+        h = mix(h, dlen)
+        h = fold_bytes(h, cs.out_buf.view_of(), dlen)
+        di += 1u64
+    }
+
+    if pos != n {
+        return REJECTED
+    }
+    h = mix(h, rt_count)
+    h = mix(h, dec_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let cs: CodecSet = CodecSet.new()
+    one_call_with(data, mut cs)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let cs: CodecSet = CodecSet.new()
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call_with(data, mut cs)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_warm_one_call(data: [u8], mut cs: CodecSet) -> u64 {
+    one_call_with(data, mut cs)
+}
+
+test "bench_kernel_smoke_zero_alloc_all_four_modes" {
+    let raw_lsb8: [u8] = "GIF 8-bit sprite scanline! GIF 8-bit sprite scanline! 0123456789ABCDEF"
+    let raw_lsb4: [u8; 32] = [
+        0u8, 1u8, 2u8, 3u8, 0u8, 1u8, 2u8, 3u8, 4u8, 4u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8,
+        10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 0u8, 0u8, 1u8, 1u8, 2u8, 2u8, 3u8, 3u8, 15u8, 15u8,
+    ]
+    let raw_tiff8: [u8] = "TIFF early-change grayscale scanline! AAAAAAAAAABBBBBBBBBBCCCCCCCCCC"
+    let raw_msb8: [u8] = "MSB standard structured log line 2026-12-31T15:00:00Z status=200 ok\n"
+
+    let c_lsb8: Vec<u8> = weezl_lzw.encode(.Lsb, 8u8, raw_lsb8)?
+    let c_lsb4: Vec<u8> = weezl_lzw.encode(.Lsb, 4u8, raw_lsb4)?
+    let c_msb8: Vec<u8> = weezl_lzw.encode(.Msb, 8u8, raw_msb8)?
+    let c_tiff8: Vec<u8> = weezl_lzw.encode_tiff(.Msb, 8u8, raw_tiff8)?
+
+    let bundle: std.bytes.Bytes = std.bytes.Bytes.new()
+    bundle.push_bytes("WLZW")
+    bundle.push_u32_le(4u32)
+    bundle.push_u32_le(4u32)
+
+    // 4 roundtrip items
+    bundle.push_byte(0u8)
+    bundle.push_byte(8u8)
+    bundle.push_byte(0u8)
+    bundle.push_byte(0u8)
+    bundle.push_u32_le(raw_lsb8.len().to_u32())
+    bundle.push_bytes(raw_lsb8)
+
+    bundle.push_byte(0u8)
+    bundle.push_byte(4u8)
+    bundle.push_byte(0u8)
+    bundle.push_byte(0u8)
+    bundle.push_u32_le(32u32)
+    bundle.push_bytes(raw_lsb4)
+
+    bundle.push_byte(1u8)
+    bundle.push_byte(8u8)
+    bundle.push_byte(1u8)
+    bundle.push_byte(0u8)
+    bundle.push_u32_le(raw_tiff8.len().to_u32())
+    bundle.push_bytes(raw_tiff8)
+
+    bundle.push_byte(1u8)
+    bundle.push_byte(8u8)
+    bundle.push_byte(0u8)
+    bundle.push_byte(0u8)
+    bundle.push_u32_le(raw_msb8.len().to_u32())
+    bundle.push_bytes(raw_msb8)
+
+    // 4 pre-encoded decode items
+    bundle.push_byte(0u8)
+    bundle.push_byte(8u8)
+    bundle.push_byte(0u8)
+    bundle.push_byte(0u8)
+    bundle.push_u32_le(raw_lsb8.len().to_u32())
+    bundle.push_u32_le(c_lsb8.len().to_u32())
+    bundle.push_bytes(c_lsb8.view_of())
+
+    bundle.push_byte(0u8)
+    bundle.push_byte(4u8)
+    bundle.push_byte(0u8)
+    bundle.push_byte(0u8)
+    bundle.push_u32_le(32u32)
+    bundle.push_u32_le(c_lsb4.len().to_u32())
+    bundle.push_bytes(c_lsb4.view_of())
+
+    bundle.push_byte(1u8)
+    bundle.push_byte(8u8)
+    bundle.push_byte(0u8)
+    bundle.push_byte(0u8)
+    bundle.push_u32_le(raw_msb8.len().to_u32())
+    bundle.push_u32_le(c_msb8.len().to_u32())
+    bundle.push_bytes(c_msb8.view_of())
+
+    bundle.push_byte(1u8)
+    bundle.push_byte(8u8)
+    bundle.push_byte(1u8)
+    bundle.push_byte(0u8)
+    bundle.push_u32_le(raw_tiff8.len().to_u32())
+    bundle.push_u32_le(c_tiff8.len().to_u32())
+    bundle.push_bytes(c_tiff8.view_of())
+
+    let want: u64 = FNV_OFFSET
+    want = fold_bytes(mix(want, raw_lsb8.len()), raw_lsb8, raw_lsb8.len())
+    want = fold_bytes(mix(want, 32u64), raw_lsb4, 32u64)
+    want = fold_bytes(mix(want, raw_tiff8.len()), raw_tiff8, raw_tiff8.len())
+    want = fold_bytes(mix(want, raw_msb8.len()), raw_msb8, raw_msb8.len())
+    want = fold_bytes(mix(want, raw_lsb8.len()), raw_lsb8, raw_lsb8.len())
+    want = fold_bytes(mix(want, 32u64), raw_lsb4, 32u64)
+    want = fold_bytes(mix(want, raw_msb8.len()), raw_msb8, raw_msb8.len())
+    want = fold_bytes(mix(want, raw_tiff8.len()), raw_tiff8, raw_tiff8.len())
+    want = mix(want, 4u64)
+    want = mix(want, 4u64)
+
+    let cs: CodecSet = CodecSet.new()
+    let got: u64 = zero_alloc_warm_one_call(bundle.view_of(), mut cs)
+    assert got != REJECTED
+    assert got == want
+    assert one_call(bundle.view_of()) == want
+    assert run_kernel(bundle.view_of(), 0u32, 1u32) == want
+    assert one_call([]) == REJECTED
+}

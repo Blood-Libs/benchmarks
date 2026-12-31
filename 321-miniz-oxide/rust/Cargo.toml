@@ -1,0 +1,27 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Upstream `miniz_oxide 0.9.1` (`Frommi/miniz_oxide`, MIT OR Zlib OR Apache-2.0,
+# 1.38B+ downloads, crates.io VCS SHA-1 4e582392df3a739d2b0dfd2c537dc33e8942be38).
+# Pure `#![no_std]` + `extern crate alloc;` (`default-features = false`,
+# `features = ["with-alloc"]`), only dependency `adler2` (`no_std`) ->
+# compiles freestanding on `wasm32-unknown-unknown` with 0 host imports.
+miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

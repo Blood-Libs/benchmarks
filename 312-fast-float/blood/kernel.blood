@@ -1,0 +1,168 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+priv fn canonical_f64_bits(b: u64) -> u64 {
+    let mag: u64 = b & 0x7FFF_FFFF_FFFF_FFFFu64
+    if mag > 0x7FF0_0000_0000_0000u64 {
+        0x7FF8_0000_0000_0000u64
+    } else {
+        b
+    }
+}
+
+@inline(always)
+priv fn canonical_f32_bits(b: u32) -> u32 {
+    let mag: u32 = b & 0x7FFF_FFFFu32
+    if mag > 0x7F80_0000u32 {
+        0x7FC0_0000u32
+    } else {
+        b
+    }
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+@inline(always)
+priv fn read_u16_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u16_le(data, at).to_u64()
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 16u64 {
+        return REJECTED
+    }
+    // Header magic "FLT1"
+    if data[0u64] != 0x46u8 || data[1u64] != 0x4Cu8 || data[2u64] != 0x54u8 || data[3u64] != 0x31u8 {
+        return REJECTED
+    }
+    let count: u64 = read_u32_le(data, 4u64)
+    let expected_f64_ok: u64 = read_u32_le(data, 8u64)
+    let expected_partial_ok: u64 = read_u32_le(data, 12u64)
+    if count == 0u64 {
+        return REJECTED
+    }
+
+    let pos: u64 = 16u64
+    let h: u64 = FNV_OFFSET
+    let ok_f64: u64 = 0u64
+    let ok_partial: u64 = 0u64
+
+    let idx: u64 = 0u64
+    while idx < count {
+        if pos + 2u64 > n {
+            return REJECTED
+        }
+        let rlen: u64 = read_u16_le(data, pos)
+        pos += 2u64
+        if pos + rlen > n {
+            return REJECTED
+        }
+        let slice: [u8] = data[pos..pos + rlen]
+        pos += rlen
+
+        // 1. Full f64 parse
+        let r64: Result<f64, fast_float.Error> = try fast_float.parse_f64_bytes(slice)
+        if r64 is .Ok(v) {
+            ok_f64 += 1u64
+            let b: u64 = canonical_f64_bits(v.to_bits())
+            h = mix(mix(h, 1u64), b)
+        } else {
+            h = mix(h, 0u64)
+        }
+
+        // 2. Full f32 parse
+        let r32: Result<f32, fast_float.Error> = try fast_float.parse_f32_bytes(slice)
+        if r32 is .Ok(v) {
+            let b: u64 = canonical_f32_bits(v.to_bits()).to_u64()
+            h = mix(mix(h, 2u64), b)
+        } else {
+            h = mix(h, 0u64)
+        }
+
+        // 3. Partial f64 parse
+        let rp64: Result<(f64, u64), fast_float.Error> = try fast_float.parse_partial_f64(slice)
+        if rp64 is .Ok((v, consumed)) {
+            ok_partial += 1u64
+            let b: u64 = canonical_f64_bits(v.to_bits())
+            h = mix(mix(mix(h, 3u64), b), consumed)
+        } else {
+            h = mix(h, 0u64)
+        }
+
+        idx += 1u64
+    }
+
+    if pos != n || ok_f64 != expected_f64_ok || ok_partial != expected_partial_ok {
+        return REJECTED
+    }
+
+    h = mix(mix(h, ok_f64), ok_partial)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+priv fn push_rec(mut out: std.bytes.Bytes, s: str) {
+    out.push_u16_le(s.len().to_u16())
+    out.push_str(s)
+}
+
+test "bench_kernel_smoke_zero_alloc_fast_float" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("FLT1")
+    b.push_u32_le(10u32) // count
+    b.push_u32_le(7u32)  // expected_f64_ok
+    b.push_u32_le(9u32)  // expected_partial_ok
+
+    push_rec(mut b, "3.141592653589793")
+    push_rec(mut b, "-0.0")
+    push_rec(mut b, "7.038531e-26")
+    push_rec(mut b, "2.2250738585072014e-308")
+    push_rec(mut b, "1.7976931348623157e308")
+    push_rec(mut b, "-infinity")
+    push_rec(mut b, "-NaN")
+    push_rec(mut b, "1.23e-02foo")
+    push_rec(mut b, "2ea")
+    push_rec(mut b, "abc")
+
+    let cs: u64 = zero_alloc_one_call(b.view_of())
+    assert cs != REJECTED
+    assert run_kernel(b.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("BAD1") == REJECTED
+}

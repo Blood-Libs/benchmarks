@@ -1,0 +1,139 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 16u64 {
+        return REJECTED
+    }
+    // Header magic "RYU1"
+    if data[0u64] != 0x52u8 || data[1u64] != 0x59u8 || data[2u64] != 0x55u8 || data[3u64] != 0x31u8 {
+        return REJECTED
+    }
+    let n_f64: u64 = read_u32_le(data, 4u64)
+    let n_f32: u64 = read_u32_le(data, 8u64)
+    let version: u64 = read_u32_le(data, 12u64)
+    if version != 1u64 || n_f64 == 0u64 || n_f32 == 0u64 {
+        return REJECTED
+    }
+    if 16u64 + n_f64 * 8u64 + n_f32 * 4u64 != n {
+        return REJECTED
+    }
+
+    let h: u64 = FNV_OFFSET
+    let buf: ryu.Buffer = ryu.Buffer.new()
+    let pos: u64 = 16u64
+
+    let i: u64 = 0u64
+    while i < n_f64 {
+        let bits: u64 = std.bytes.load_u64_le(data, pos)
+        pos += 8u64
+        let f: f64 = std.f64.from_bits(bits)
+        let slen: u64 = buf.format_f64(f)
+        h = fold_bytes(mix(h, slen), buf.bytes[0u64..slen])
+        i += 1u64
+    }
+
+    let j: u64 = 0u64
+    while j < n_f32 {
+        let bits32: u32 = std.bytes.load_u32_le(data, pos)
+        pos += 4u64
+        let f32v: f32 = std.f32.from_bits(bits32)
+        let slen: u64 = buf.format_f32(f32v)
+        h = fold_bytes(mix(h, slen), buf.bytes[0u64..slen])
+        j += 1u64
+    }
+
+    h = mix(h, n_f64)
+    h = mix(h, n_f32)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let limit: u64 = iters.to_u64()
+    let s64: u64 = seed.to_u64()
+    while i < limit {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s64 ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_ryu" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("RYU1")
+    b.push_u32_le(10u32) // n_f64
+    b.push_u32_le(10u32) // n_f32
+    b.push_u32_le(1u32)  // version
+
+    // 10 curated f64 bit patterns matching gen_fixture.mjs smoke oracle
+    b.push_u64_le(0x0000_0000_0000_0000u64) // +0.0
+    b.push_u64_le(0x8000_0000_0000_0000u64) // -0.0
+    b.push_u64_le(0x0000_0000_0000_0001u64) // 5e-324
+    b.push_u64_le(0x8010_0000_0000_0000u64) // -2.2250738585072014e-308 (24 bytes)
+    b.push_u64_le(0x7FEF_FFFF_FFFF_FFFFu64) // 1.7976931348623157e308
+    b.push_u64_le(0x4009_21FB_5444_2D18u64) // pi
+    b.push_u64_le(0x4830_F0CF_064D_D592u64) // looks_like_pow5
+    b.push_u64_le(0x7FF0_0000_0000_0000u64) // inf
+    b.push_u64_le(0xFFF0_0000_0000_0000u64) // -inf
+    b.push_u64_le(0x7FF8_0000_0000_0000u64) // NaN
+
+    // 10 curated f32 bit patterns matching gen_fixture.mjs smoke oracle
+    b.push_u32_le(0x0000_0000u32) // +0.0
+    b.push_u32_le(0x8000_0000u32) // -0.0
+    b.push_u32_le(0x0000_0001u32) // 1e-45
+    b.push_u32_le(0x8080_0000u32) // -1.1754944e-38
+    b.push_u32_le(0x7F7F_FFFFu32) // 3.4028235e38
+    b.push_u32_le(0x4049_0FDBu32) // pi
+    b.push_u32_le(0x5D15_02F9u32) // looks_like_pow5
+    b.push_u32_le(0x7F80_0000u32) // inf
+    b.push_u32_le(0xFF80_0000u32) // -inf
+    b.push_u32_le(0x7FC0_0000u32) // NaN
+
+    let cs: u64 = zero_alloc_one_call(b.view_of())
+    assert cs != REJECTED
+    // Exact checksum verified by independent JS BigInt Ryū 1.0.23 oracle in gen_fixture.mjs
+    assert cs == 0x55fa_ea78_fa1f_00e3u64
+    assert run_kernel(b.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("BAD1") == REJECTED
+}

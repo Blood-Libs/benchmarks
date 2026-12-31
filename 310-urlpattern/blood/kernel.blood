@@ -1,0 +1,280 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+const MAX_RULES: u64 = 128u64
+const MAX_URLS: u64 = 1024u64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(init_h: u64, s: [u8]) -> u64 {
+    let h: u64 = init_h
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        h = (h ^ s[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn read_u16_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u16_le(data, at).to_u64()
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+@inline
+@overflow(wrap)
+priv fn fold_component_result(
+    init_h: u64,
+    comp: urlpattern.Component,
+    res: urlpattern.UrlPatternComponentResult,
+    mut total_groups: u64,
+) -> u64 {
+    let h: u64 = fold_bytes(init_h, res.input)
+    h = mix(h, 0xFEu64)
+    let names: [str] = comp.group_name_list.view_of()
+    let gi: u64 = 0u64
+    while gi < names.len() {
+        total_groups += 1u64
+        match res.groups.get_view(names[gi]) {
+            .Some(opt_val) => match opt_val {
+                .Some(val) => {
+                    h = mix(h, 1u64)
+                    h = fold_bytes(h, val)
+                    h = mix(h, 0xFDu64)
+                }
+                .None => {
+                    h = mix(h, 2u64)
+                }
+            }
+            .None => {
+                h = mix(h, 2u64)
+            }
+        }
+        gi += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 24u64 {
+        return REJECTED
+    }
+    // Header magic "UPT1"
+    if data[0u64] != 0x55u8 || data[1u64] != 0x50u8 || data[2u64] != 0x54u8 || data[3u64] != 0x31u8 {
+        return REJECTED
+    }
+
+    let num_rules: u64 = read_u32_le(data, 4u64)
+    let num_urls: u64 = read_u32_le(data, 8u64)
+    let expected_matches: u64 = read_u32_le(data, 12u64)
+    let expected_exec_groups: u64 = read_u32_le(data, 16u64)
+
+    if num_rules == 0u64 || num_rules > MAX_RULES || num_urls == 0u64 || num_urls > MAX_URLS {
+        return REJECTED
+    }
+
+    let pos: u64 = 24u64
+    let patterns: Vec<urlpattern.UrlPattern> = Vec.with_capacity(num_rules)
+    let h: u64 = FNV_OFFSET
+
+    // Phase 1: parse & compile all rules, folding canonical pattern strings & has_regexp_groups
+    let ri: u64 = 0u64
+    while ri < num_rules {
+        if n - pos < 5u64 {
+            return REJECTED
+        }
+        let flags: u8 = data[pos]
+        let pat_len: u64 = read_u16_le(data, pos + 1u64)
+        pos += 3u64
+        if pat_len > n - pos {
+            return REJECTED
+        }
+        let pat_r: Result<str, std.Malformed> = try std.text.from_utf8_slice(data[pos..pos + pat_len])
+        let .Ok(pat_str) = pat_r else { return REJECTED }
+        pos += pat_len
+
+        if n - pos < 2u64 {
+            return REJECTED
+        }
+        let base_len: u64 = read_u16_le(data, pos)
+        pos += 2u64
+        if base_len > n - pos {
+            return REJECTED
+        }
+        let base_opt: Option<str> = if base_len == 0u64 {
+            .None
+        } else {
+            let br: Result<str, std.Malformed> = try std.text.from_utf8_slice(data[pos..pos + base_len])
+            let .Ok(bs) = br else { return REJECTED }
+            .Some(bs)
+        }
+        pos += base_len
+
+        let opts: urlpattern.UrlPatternOptions = urlpattern.UrlPatternOptions {
+            ignore_case: (flags & 1u8) != 0u8,
+        }
+        let cp_r: Result<urlpattern.UrlPattern, urlpattern.Error> =
+            try urlpattern.UrlPattern.parse_with_options(pat_str, base_opt, opts)
+        let .Ok(pat) = cp_r else { return REJECTED }
+
+        h = mix(fold_bytes(h, pat.protocol()), 0xFFu64)
+        h = mix(fold_bytes(h, pat.username()), 0xFFu64)
+        h = mix(fold_bytes(h, pat.password()), 0xFFu64)
+        h = mix(fold_bytes(h, pat.hostname()), 0xFFu64)
+        h = mix(fold_bytes(h, pat.port()), 0xFFu64)
+        h = mix(fold_bytes(h, pat.pathname()), 0xFFu64)
+        h = mix(fold_bytes(h, pat.search()), 0xFFu64)
+        h = mix(fold_bytes(h, pat.hash()), 0xFFu64)
+        h = mix(h, if pat.has_regexp_groups() { 1u64 } else { 0u64 })
+
+        patterns.push(move pat)
+        ri += 1u64
+    }
+
+    // Parse all URLs once into `Vec<ParsedUrl>` (symmetric to `Vec<url::Url>` in Rust)
+    let urls: Vec<urlpattern.ParsedUrl> = Vec.with_capacity(num_urls)
+    let ui: u64 = 0u64
+    while ui < num_urls {
+        if n - pos < 2u64 {
+            return REJECTED
+        }
+        let ulen: u64 = read_u16_le(data, pos)
+        pos += 2u64
+        if ulen > n - pos {
+            return REJECTED
+        }
+        let ur: Result<str, std.Malformed> = try std.text.from_utf8_slice(data[pos..pos + ulen])
+        let .Ok(ustr) = ur else { return REJECTED }
+        pos += ulen
+
+        let pu_r: Result<urlpattern.ParsedUrl, urlpattern.Error> = try urlpattern.ParsedUrl.parse(ustr)
+        let .Ok(pu) = pu_r else { return REJECTED }
+        urls.push(move pu)
+        ui += 1u64
+    }
+
+    if pos != n {
+        return REJECTED
+    }
+
+    // Phase 2 & 3: full `num_rules x num_urls` `test_parsed()` matrix + `exec_parsed()` on hits
+    let total_matches: u64 = 0u64
+    let total_exec_groups: u64 = 0u64
+    let p_view: [urlpattern.UrlPattern] = patterns.view_of()
+    let u_view: [urlpattern.ParsedUrl] = urls.view_of()
+
+    ri = 0u64
+    while ri < num_rules {
+        let r_tag: u64 = 0x0000_0001_0000_0000u64 | (ri << 16u64)
+        ui = 0u64
+        while ui < num_urls {
+            if p_view[ri].test_parsed(u_view[ui]) {
+                total_matches += 1u64
+                h = mix(h, r_tag | ui)
+                let .Some(res) = p_view[ri].exec_parsed(u_view[ui]) else {
+                    return REJECTED
+                }
+                h = fold_component_result(h, p_view[ri].protocol_comp, res.protocol, mut total_exec_groups)
+                h = fold_component_result(h, p_view[ri].username_comp, res.username, mut total_exec_groups)
+                h = fold_component_result(h, p_view[ri].password_comp, res.password, mut total_exec_groups)
+                h = fold_component_result(h, p_view[ri].hostname_comp, res.hostname, mut total_exec_groups)
+                h = fold_component_result(h, p_view[ri].port_comp, res.port, mut total_exec_groups)
+                h = fold_component_result(h, p_view[ri].pathname_comp, res.pathname, mut total_exec_groups)
+                h = fold_component_result(h, p_view[ri].search_comp, res.search, mut total_exec_groups)
+                h = fold_component_result(h, p_view[ri].hash_comp, res.hash, mut total_exec_groups)
+            } else {
+                h = mix(h, 0u64)
+            }
+            ui += 1u64
+        }
+        ri += 1u64
+    }
+
+    if total_matches != expected_matches || total_exec_groups != expected_exec_groups {
+        return REJECTED
+    }
+
+    h = mix(mix(h, total_matches), total_exec_groups)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+priv fn push_rule(mut out: std.bytes.Bytes, flags: u8, pat: str, base: str) {
+    let pb: [u8] = pat
+    let bb: [u8] = base
+    out.push_byte(flags)
+    out.push_u16_le(pb.len().to_u16())
+    out.push_bytes(pb)
+    out.push_u16_le(bb.len().to_u16())
+    out.push_bytes(bb)
+}
+
+priv fn push_url(mut out: std.bytes.Bytes, u: str) {
+    let ub: [u8] = u
+    out.push_u16_le(ub.len().to_u16())
+    out.push_bytes(ub)
+}
+
+test "bench_kernel_smoke_urlpattern" {
+    // Rule 0: https://*.example.com/api/:v/orgs/:org/repos/:repo/:tab?
+    //   protocol(0), username(1), password(1), hostname(1), port(0), pathname(4), search(1), hash(1) = 9 groups * 2 hits = 18
+    // Rule 1: https://cdn.example.com/assets/*.:ext(js|css|png|svg)
+    //   protocol(0), username(1), password(1), hostname(0), port(0), pathname(2), search(1), hash(1) = 6 groups * 1 hit = 6
+    // Rule 2 (ignore_case=1): https://api.example.com/HealthCheck
+    //   protocol(0), username(1), password(1), hostname(0), port(0), pathname(0), search(1), hash(1) = 4 groups * 1 hit = 4
+    // Total exec groups = 18 + 6 + 4 = 28
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("UPT1")
+    b.push_u32_le(3u32)
+    b.push_u32_le(4u32)
+    b.push_u32_le(4u32)
+    b.push_u32_le(28u32)
+    b.push_u32_le(0u32)
+
+    push_rule(mut b, 0u8, "https://*.example.com/api/:v/orgs/:org/repos/:repo/:tab?", "")
+    push_rule(mut b, 0u8, "https://cdn.example.com/assets/*.:ext(js|css|png|svg)", "")
+    push_rule(mut b, 1u8, "https://api.example.com/HealthCheck", "")
+
+    push_url(mut b, "https://api.example.com/api/v2/orgs/blood/repos/urlpattern")
+    push_url(mut b, "https://api.example.com/api/v2/orgs/blood/repos/urlpattern/issues")
+    push_url(mut b, "https://cdn.example.com/assets/js/app.min.js")
+    push_url(mut b, "https://api.example.com/healthcheck")
+
+    let cs: u64 = one_call(b.view_of())
+    assert cs != REJECTED
+    assert run_kernel(b.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("BAD1") == REJECTED
+}

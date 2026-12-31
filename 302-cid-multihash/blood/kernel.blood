@@ -1,0 +1,212 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn read_u16_le(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64)
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { cid_multihash.CidError } {
+    let n: u64 = data.len()
+    if n < 16u64 {
+        return REJECTED
+    }
+    // Header magic "CID1"
+    if data[0u64] != 0x43u8 || data[1u64] != 0x49u8 || data[2u64] != 0x44u8 || data[3u64] != 0x31u8 {
+        return REJECTED
+    }
+    let count: u64 = read_u32_le(data, 4u64)
+    let expected_valid: u64 = read_u32_le(data, 8u64)
+    let expected_malformed: u64 = read_u32_le(data, 12u64)
+    if count == 0u64 || expected_valid + expected_malformed != count {
+        return REJECTED
+    }
+
+    let pos: u64 = 16u64
+    let h: u64 = FNV_OFFSET
+    let valid_seen: u64 = 0u64
+    let malformed_seen: u64 = 0u64
+
+    let wire_buf: [u8; 96] = [0u8; 96]
+    let txt_buf: [u8; 192] = [0u8; 192]
+
+    let idx: u64 = 0u64
+    while idx < count {
+        if pos + 3u64 > n {
+            return REJECTED
+        }
+        let kind: u8 = data[pos]
+        let rec_len: u64 = read_u16_le(data, pos + 1u64)
+        pos += 3u64
+        if pos + rec_len > n {
+            return REJECTED
+        }
+        let rec: [u8] = data[pos..pos + rec_len]
+        pos += rec_len
+
+        if kind <= 3u8 {
+            let cid: cid_multihash.Cid = if kind <= 2u8 {
+                cid_multihash.Cid.from_str_bytes(rec)?
+            } else {
+                cid_multihash.Cid.from_bytes(rec)?
+            }
+            valid_seen += 1u64
+
+            let mh: cid_multihash.Multihash = cid.hash()
+            let dsz: u64 = mh.size().to_u64()
+            h = mix(h, kind.to_u64())
+            h = mix(h, cid.version().to_u64())
+            h = mix(h, cid.codec())
+            h = mix(h, mh.code())
+            h = mix(h, dsz)
+            h = fold_bytes(h, mh.digest[0u64..dsz])
+
+            let wlen: u64 = cid.write_bytes_into(mut wire_buf)?
+            if wlen != cid.encoded_len() {
+                return REJECTED
+            }
+            h = mix(h, wlen)
+            h = fold_bytes(h, wire_buf[0u64..wlen])
+
+            let cid2: cid_multihash.Cid = cid_multihash.Cid.from_bytes(wire_buf[0u64..wlen])?
+            if cid2 != cid {
+                return REJECTED
+            }
+
+            if cid.version() == .V0 {
+                let s0_len: u64 = cid.to_string_of_base_into(.Base58Btc, mut txt_buf)?
+                h = mix(h, s0_len)
+                h = fold_bytes(h, txt_buf[0u64..s0_len])
+            }
+
+            let cid_v1: cid_multihash.Cid = cid.into_v1()?
+            let s32_len: u64 = cid_v1.to_string_of_base_into(.Base32Lower, mut txt_buf)?
+            h = mix(h, s32_len)
+            h = fold_bytes(h, txt_buf[0u64..s32_len])
+
+            let s58_len: u64 = cid_v1.to_string_of_base_into(.Base58Btc, mut txt_buf)?
+            h = mix(h, s58_len)
+            h = fold_bytes(h, txt_buf[0u64..s58_len])
+        } else if kind == 4u8 {
+            if (try cid_multihash.Cid.from_str_bytes(rec)).is_ok() {
+                return REJECTED
+            }
+            malformed_seen += 1u64
+            h = mix(h, 0x84u64)
+            h = mix(h, rec_len)
+        } else if kind == 5u8 {
+            if (try cid_multihash.Cid.from_bytes(rec)).is_ok() {
+                return REJECTED
+            }
+            malformed_seen += 1u64
+            h = mix(h, 0x85u64)
+            h = mix(h, rec_len)
+        } else {
+            return REJECTED
+        }
+        idx += 1u64
+    }
+
+    if pos != n || valid_seen != expected_valid || malformed_seen != expected_malformed {
+        return REJECTED
+    }
+
+    h = mix(h, valid_seen)
+    h = mix(h, malformed_seen)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        cid_multihash.CidError.UnknownCodec
+        | cid_multihash.CidError.InputTooShort
+        | cid_multihash.CidError.ParsingError
+        | cid_multihash.CidError.InvalidCidVersion
+        | cid_multihash.CidError.InvalidCidV0Codec
+        | cid_multihash.CidError.InvalidCidV0Multihash
+        | cid_multihash.CidError.InvalidCidV0Base
+        | cid_multihash.CidError.VarIntDecodeError
+        | cid_multihash.CidError.InvalidExplicitCidV0
+        | cid_multihash.CidError.UnexpectedEof
+        | cid_multihash.CidError.TrailingBytes
+        | cid_multihash.CidError.BufferTooSmall => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+priv fn push_record(mut out: std.bytes.Bytes, kind: u8, payload: [u8]) {
+    out.push_byte(kind)
+    out.push_u16_le(payload.len().to_u16())
+    out.push_bytes(payload)
+}
+
+test "bench_kernel_smoke_zero_alloc_cid" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("CID1")
+    b.push_u32_le(6u32) // count
+    b.push_u32_le(4u32) // valid
+    b.push_u32_le(2u32) // malformed
+
+    push_record(mut b, 0u8, "QmdfTbBqBPQ7VNxZEYEj14VmRuZBkqFbiwReogJgS1zR1n")
+    push_record(mut b, 1u8, "bafkreibme22gw2h7y2h7tg2fhqotaqjucnbc24deqo72b6mkl2egezxhvy")
+    push_record(mut b, 2u8, "mAVUSICwmtGto/8aP+ZtFPB0wQTQTQi1wZIO/oPmKXohiZueu")
+    let bin_v1: Vec<u8> = cid_multihash.Cid.new_v1(cid_multihash.CODEC_RAW, cid_multihash.Multihash.sha2_256("foo")).to_bytes()
+    push_record(mut b, 3u8, bin_v1.view_of())
+    push_record(mut b, 4u8, "QmdfTbBqBPQ7VNxZEYEj14VmRuZBkqFbiwReogJgS1zIII")
+    push_record(mut b, 5u8, [0x00u8, 0x70u8, 0x12u8, 0x20u8])
+
+    let cs: u64 = zero_alloc_one_call(b.view_of())
+    assert cs != REJECTED
+    assert run_kernel(b.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("BAD1") == REJECTED
+}

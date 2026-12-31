@@ -1,0 +1,298 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+const OUT_BUF_LEN: u64 = 65536u64
+const COMP_BUF_LEN: u64 = 131072u64
+
+priv struct BenchState {
+    pub iscratch: miniz_oxide.InflateScratch
+    pub dscratch: miniz_oxide.DeflateScratch
+    pub comp_buf: Vec<u8>
+    pub out_buf: Vec<u8>
+}
+
+priv fn BenchState.new() -> BenchState {
+    BenchState {
+        iscratch: miniz_oxide.InflateScratch.new(),
+        dscratch: miniz_oxide.DeflateScratch.new(),
+        comp_buf: Vec.filled<u8>(COMP_BUF_LEN, 0u8),
+        out_buf: Vec.filled<u8>(OUT_BUF_LEN, 0u8),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+@overflow(wrap)
+priv fn one_call_with(data: [u8], mut st: BenchState) -> u64 {
+    let n: u64 = data.len()
+    if n < 20u64 {
+        return REJECTED
+    }
+    // Header magic "MZ01"
+    if data[0u64] != 0x4Du8 || data[1u64] != 0x5Au8 || data[2u64] != 0x30u8 || data[3u64] != 0x31u8 {
+        return REJECTED
+    }
+    let n_inflate: u64 = read_u32_le(data, 4u64)
+    let n_roundtrip: u64 = read_u32_le(data, 8u64)
+    let n_invalid: u64 = read_u32_le(data, 12u64)
+    let version: u64 = read_u32_le(data, 16u64)
+    if version != 1u64 || n_inflate == 0u64 || n_roundtrip == 0u64 {
+        return REJECTED
+    }
+
+    let h: u64 = FNV_OFFSET
+    let pos: u64 = 20u64
+
+    // Phase 1: Pre-compressed Inflate streams (raw DEFLATE & zlib)
+    let i: u64 = 0u64
+    while i < n_inflate {
+        if n - pos < 12u64 {
+            return REJECTED
+        }
+        let is_zlib: u8 = data[pos]
+        let expect_len: u64 = read_u32_le(data, pos + 4u64)
+        let comp_len: u64 = read_u32_le(data, pos + 8u64)
+        pos += 12u64
+        if expect_len == 0u64 || expect_len > OUT_BUF_LEN || comp_len == 0u64 || comp_len > n - pos {
+            return REJECTED
+        }
+        let comp: [u8] = data[pos..pos + comp_len]
+        pos += comp_len
+
+        let out_slice: [u8] = st.out_buf.view_of_mut()
+        let res: Result<u64, miniz_oxide.InflateError> = if is_zlib != 0u8 {
+            try miniz_oxide.decompress_into_zlib(comp, mut out_slice, mut st.iscratch)
+        } else {
+            try miniz_oxide.decompress_into(comp, mut out_slice, mut st.iscratch)
+        }
+        let .Ok(dlen) = res else { return REJECTED }
+        if dlen != expect_len {
+            return REJECTED
+        }
+
+        h = mix(h, dlen)
+        h = fold_bytes(h, st.out_buf.view_of()[0u64..dlen])
+        i += 1u64
+    }
+
+    // Phase 2: Deflate + Lossless Round-Trip Inflate (levels 1 & 6, raw & zlib)
+    let j: u64 = 0u64
+    while j < n_roundtrip {
+        if n - pos < 8u64 {
+            return REJECTED
+        }
+        let is_zlib: u8 = data[pos]
+        let level: u8 = data[pos + 1u64]
+        let compressible: u8 = data[pos + 2u64]
+        let raw_len: u64 = read_u32_le(data, pos + 4u64)
+        pos += 8u64
+        if (is_zlib != 0u8 && is_zlib != 1u8) || (level != 1u8 && level != 6u8) {
+            return REJECTED
+        }
+        if raw_len == 0u64 || raw_len > OUT_BUF_LEN || raw_len > n - pos {
+            return REJECTED
+        }
+        let raw: [u8] = data[pos..pos + raw_len]
+        pos += raw_len
+
+        let comp_slice: [u8] = st.comp_buf.view_of_mut()
+        let cr: Result<u64, miniz_oxide.DeflateError> = if is_zlib != 0u8 {
+            try miniz_oxide.compress_into_zlib(raw, mut comp_slice, level, mut st.dscratch)
+        } else {
+            try miniz_oxide.compress_into(raw, mut comp_slice, level, mut st.dscratch)
+        }
+        let .Ok(clen) = cr else { return REJECTED }
+        if clen == 0u64 {
+            return REJECTED
+        }
+        if compressible != 0u8 {
+            if clen >= raw_len {
+                return REJECTED
+            }
+        } else if clen > raw_len + 64u64 {
+            return REJECTED
+        }
+
+        let out_slice: [u8] = st.out_buf.view_of_mut()
+        let comp_view: [u8] = st.comp_buf.view_of()[0u64..clen]
+        let dr: Result<u64, miniz_oxide.InflateError> = if is_zlib != 0u8 {
+            try miniz_oxide.decompress_into_zlib(comp_view, mut out_slice, mut st.iscratch)
+        } else {
+            try miniz_oxide.decompress_into(comp_view, mut out_slice, mut st.iscratch)
+        }
+        let .Ok(dlen) = dr else { return REJECTED }
+        if dlen != raw_len || !std.bytes.eq(st.out_buf.view_of()[0u64..dlen], raw) {
+            return REJECTED
+        }
+
+        h = mix(h, 1u64)
+        h = mix(h, dlen)
+        h = fold_bytes(h, st.out_buf.view_of()[0u64..dlen])
+        j += 1u64
+    }
+
+    // Phase 3: Malformed / corrupted stream rejection
+    let k: u64 = 0u64
+    while k < n_invalid {
+        if n - pos < 8u64 {
+            return REJECTED
+        }
+        let is_zlib: u8 = data[pos]
+        let bad_len: u64 = read_u32_le(data, pos + 4u64)
+        pos += 8u64
+        if bad_len > n - pos {
+            return REJECTED
+        }
+        let bad: [u8] = data[pos..pos + bad_len]
+        pos += bad_len
+
+        let out_slice: [u8] = st.out_buf.view_of_mut()
+        let res: Result<u64, miniz_oxide.InflateError> = if is_zlib != 0u8 {
+            try miniz_oxide.decompress_into_zlib(bad, mut out_slice, mut st.iscratch)
+        } else {
+            try miniz_oxide.decompress_into(bad, mut out_slice, mut st.iscratch)
+        }
+        let ok_flag: u64 = if res is .Ok(_) { 1u64 } else { 0u64 }
+        h = mix(h, ok_flag)
+        k += 1u64
+    }
+
+    if pos != n {
+        return REJECTED
+    }
+    h = mix(h, n_inflate)
+    h = mix(h, n_roundtrip)
+    h = mix(h, n_invalid)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let st: BenchState = BenchState.new()
+    one_call_with(data, mut st)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let st: BenchState = BenchState.new()
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let limit: u64 = iters.to_u64()
+    let s64: u64 = seed.to_u64()
+    while i < limit {
+        let payload: u64 = one_call_with(data, mut st)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s64 ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call_with(data: [u8], mut st: BenchState) -> u64 {
+    one_call_with(data, mut st)
+}
+
+test "bench_kernel_smoke_miniz_oxide" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("MZ01")
+    b.push_u32_le(2u32) // n_inflate
+    b.push_u32_le(2u32) // n_roundtrip
+    b.push_u32_le(2u32) // n_invalid
+    b.push_u32_le(1u32) // version
+
+    // Phase 1 item 1: zlib "Hello, zlib!" (12 bytes -> 20 compressed bytes)
+    b.push_byte(1u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_u32_le(12u32)
+    b.push_u32_le(20u32)
+    let z_hello: [u8; 20] = [
+        120u8, 156u8, 243u8, 72u8, 205u8, 201u8, 201u8, 215u8, 81u8, 168u8,
+        202u8, 201u8, 76u8, 82u8, 4u8, 0u8, 27u8, 101u8, 4u8, 19u8,
+    ]
+    b.push_bytes(z_hello)
+
+    // Phase 1 item 2: raw DEFLATE "Deflate late" (12 bytes -> 11 compressed bytes)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_u32_le(12u32)
+    b.push_u32_le(11u32)
+    let r_late: [u8; 11] = [
+        0x73u8, 0x49u8, 0x4Du8, 0xCBu8, 0x49u8, 0x2Cu8, 0x49u8, 0x55u8, 0x00u8, 0x11u8, 0x00u8,
+    ]
+    b.push_bytes(r_late)
+
+    // Phase 2 item 1: raw DEFLATE level 1 compressible
+    let rt1: str = "alpha beta gamma alpha beta gamma alpha beta gamma 0123456789"
+    b.push_byte(0u8)
+    b.push_byte(1u8)
+    b.push_byte(1u8)
+    b.push_byte(0u8)
+    b.push_u32_le(rt1.len().to_u32())
+    b.push_str(rt1)
+
+    // Phase 2 item 2: zlib level 6 compressible
+    let rt2: str = "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZzzzzzzzzzzzzzzzz"
+    b.push_byte(1u8)
+    b.push_byte(6u8)
+    b.push_byte(1u8)
+    b.push_byte(0u8)
+    b.push_u32_le(rt2.len().to_u32())
+    b.push_str(rt2)
+
+    // Phase 3 item 1: invalid raw BTYPE=3
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_u32_le(1u32)
+    b.push_byte(0x06u8)
+
+    // Phase 3 item 2: invalid zlib FCHECK
+    b.push_byte(1u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_u32_le(2u32)
+    b.push_byte(0x78u8)
+    b.push_byte(0x98u8)
+
+    let st: BenchState = BenchState.new()
+    let cs: u64 = zero_alloc_one_call_with(b.view_of(), mut st)
+    assert cs != REJECTED
+    // Exact checksum verified by independent JS BigInt oracle in gen_fixture.mjs
+    assert cs == 0x14f5_2332_add5_cfc7u64
+    assert run_kernel(b.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("BAD1") == REJECTED
+}

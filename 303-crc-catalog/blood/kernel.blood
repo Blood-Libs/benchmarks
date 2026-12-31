@@ -1,0 +1,252 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+priv const C32_IEEE: crc_catalog.Crc32 = crc_catalog.Crc32.new(crc_catalog.CRC_32_ISO_HDLC)
+priv const C32_ISCSI: crc_catalog.Crc32 = crc_catalog.Crc32.new(crc_catalog.CRC_32_ISCSI)
+priv const C64_XZ: crc_catalog.Crc64 = crc_catalog.Crc64.new(crc_catalog.CRC_64_XZ)
+priv const C64_NVME: crc_catalog.Crc64 = crc_catalog.Crc64.new(crc_catalog.CRC_64_NVME)
+priv const C16_MODBUS: crc_catalog.Crc16 = crc_catalog.Crc16.new(crc_catalog.CRC_16_MODBUS)
+priv const C16_XMODEM: crc_catalog.Crc16 = crc_catalog.Crc16.new(crc_catalog.CRC_16_XMODEM)
+priv const C8_SMBUS: crc_catalog.Crc8 = crc_catalog.Crc8.new(crc_catalog.CRC_8_SMBUS)
+priv const C8_AUTOSAR: crc_catalog.Crc8 = crc_catalog.Crc8.new(crc_catalog.CRC_8_AUTOSAR)
+
+priv const CHUNKS: [u64; 16] = [
+    1u64, 3u64, 7u64, 15u64, 16u64, 17u64, 31u64, 63u64,
+    64u64, 127u64, 257u64, 509u64, 1021u64, 2053u64, 4099u64, 8191u64,
+]
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+priv fn stream_u32(c: crc_catalog.Crc32, payload: [u8]) -> u32 {
+    let d: crc_catalog.Digest32 = c.digest()
+    let pos: u64 = 0u64
+    let idx: u64 = 0u64
+    let n: u64 = payload.len()
+    while pos < n {
+        let step: u64 = CHUNKS[idx & 15u64]
+        let end: u64 = if pos + step > n { n } else { pos + step }
+        d.update(payload[pos..end])
+        pos = end
+        idx += 1u64
+    }
+    d.finalize()
+}
+
+priv fn stream_u64(c: crc_catalog.Crc64, payload: [u8]) -> u64 {
+    let d: crc_catalog.Digest64 = c.digest()
+    let pos: u64 = 0u64
+    let idx: u64 = 0u64
+    let n: u64 = payload.len()
+    while pos < n {
+        let step: u64 = CHUNKS[idx & 15u64]
+        let end: u64 = if pos + step > n { n } else { pos + step }
+        d.update(payload[pos..end])
+        pos = end
+        idx += 1u64
+    }
+    d.finalize()
+}
+
+priv fn stream_u16(c: crc_catalog.Crc16, payload: [u8]) -> u16 {
+    let d: crc_catalog.Digest16 = c.digest()
+    let pos: u64 = 0u64
+    let idx: u64 = 0u64
+    let n: u64 = payload.len()
+    while pos < n {
+        let step: u64 = CHUNKS[idx & 15u64]
+        let end: u64 = if pos + step > n { n } else { pos + step }
+        d.update(payload[pos..end])
+        pos = end
+        idx += 1u64
+    }
+    d.finalize()
+}
+
+priv fn stream_u8(c: crc_catalog.Crc8, payload: [u8]) -> u8 {
+    let d: crc_catalog.Digest8 = c.digest()
+    let pos: u64 = 0u64
+    let idx: u64 = 0u64
+    let n: u64 = payload.len()
+    while pos < n {
+        let step: u64 = CHUNKS[idx & 15u64]
+        let end: u64 = if pos + step > n { n } else { pos + step }
+        d.update(payload[pos..end])
+        pos = end
+        idx += 1u64
+    }
+    d.finalize()
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 80u64 {
+        return REJECTED
+    }
+    // Header magic "CRC1"
+    if data[0u64] != 0x43u8 || data[1u64] != 0x52u8 || data[2u64] != 0x43u8 || data[3u64] != 0x31u8 {
+        return REJECTED
+    }
+    let payload_len: u64 = read_u32_le(data, 4u64)
+    let schedule_len: u64 = read_u32_le(data, 8u64)
+    let version: u64 = read_u32_le(data, 12u64)
+    if schedule_len != 16u64 || version != 1u64 || payload_len < 64u64 || 16u64 + payload_len != n {
+        return REJECTED
+    }
+
+    let payload: [u8] = data[16u64..n]
+    let h: u64 = FNV_OFFSET
+
+    // 1. CRC-32/ISO-HDLC (IEEE)
+    let c32_ieee_one: u32 = C32_IEEE.checksum(payload)
+    let c32_ieee_str: u32 = stream_u32(C32_IEEE, payload)
+    if c32_ieee_str != c32_ieee_one { return REJECTED }
+    h = mix(h, c32_ieee_one.to_u64())
+    h = mix(h, c32_ieee_str.to_u64())
+
+    // 2. CRC-32/ISCSI (Castagnoli)
+    let c32_iscsi_one: u32 = C32_ISCSI.checksum(payload)
+    let c32_iscsi_str: u32 = stream_u32(C32_ISCSI, payload)
+    if c32_iscsi_str != c32_iscsi_one { return REJECTED }
+    h = mix(h, c32_iscsi_one.to_u64())
+    h = mix(h, c32_iscsi_str.to_u64())
+
+    // 3. CRC-64/XZ
+    let c64_xz_one: u64 = C64_XZ.checksum(payload)
+    let c64_xz_str: u64 = stream_u64(C64_XZ, payload)
+    if c64_xz_str != c64_xz_one { return REJECTED }
+    h = mix(h, c64_xz_one)
+    h = mix(h, c64_xz_str)
+
+    // 4. CRC-64/NVME
+    let c64_nvme_one: u64 = C64_NVME.checksum(payload)
+    let c64_nvme_str: u64 = stream_u64(C64_NVME, payload)
+    if c64_nvme_str != c64_nvme_one { return REJECTED }
+    h = mix(h, c64_nvme_one)
+    h = mix(h, c64_nvme_str)
+
+    // 5. CRC-16/MODBUS
+    let c16_modbus_one: u16 = C16_MODBUS.checksum(payload)
+    let c16_modbus_str: u16 = stream_u16(C16_MODBUS, payload)
+    if c16_modbus_str != c16_modbus_one { return REJECTED }
+    h = mix(h, c16_modbus_one.to_u64())
+    h = mix(h, c16_modbus_str.to_u64())
+
+    // 6. CRC-16/XMODEM
+    let c16_xmodem_one: u16 = C16_XMODEM.checksum(payload)
+    let c16_xmodem_str: u16 = stream_u16(C16_XMODEM, payload)
+    if c16_xmodem_str != c16_xmodem_one { return REJECTED }
+    h = mix(h, c16_xmodem_one.to_u64())
+    h = mix(h, c16_xmodem_str.to_u64())
+
+    // 7. CRC-8/SMBUS
+    let c8_smbus_one: u8 = C8_SMBUS.checksum(payload)
+    let c8_smbus_str: u8 = stream_u8(C8_SMBUS, payload)
+    if c8_smbus_str != c8_smbus_one { return REJECTED }
+    h = mix(h, c8_smbus_one.to_u64())
+    h = mix(h, c8_smbus_str.to_u64())
+
+    // 8. CRC-8/AUTOSAR
+    let c8_autosar_one: u8 = C8_AUTOSAR.checksum(payload)
+    let c8_autosar_str: u8 = stream_u8(C8_AUTOSAR, payload)
+    if c8_autosar_str != c8_autosar_one { return REJECTED }
+    h = mix(h, c8_autosar_one.to_u64())
+    h = mix(h, c8_autosar_str.to_u64())
+
+    // Custom initial values across all 4 widths on subslice [37..min(4133, payload_len)]
+    let sub_end: u64 = if payload_len < 4133u64 { payload_len } else { 4133u64 }
+    let sub: [u8] = payload[37u64..sub_end]
+
+    let di32: crc_catalog.Digest32 = C32_IEEE.digest_with_initial(0x1234_5678u32)
+    di32.update(sub)
+    h = mix(h, di32.finalize().to_u64())
+
+    let di64: crc_catalog.Digest64 = C64_XZ.digest_with_initial(0x0123_4567_89ab_cdefu64)
+    di64.update(sub)
+    h = mix(h, di64.finalize())
+
+    let di16: crc_catalog.Digest16 = C16_XMODEM.digest_with_initial(0xbeefu16)
+    di16.update(sub)
+    h = mix(h, di16.finalize().to_u64())
+
+    let di8: crc_catalog.Digest8 = C8_SMBUS.digest_with_initial(0x5au8)
+    di8.update(sub)
+    h = mix(h, di8.finalize().to_u64())
+
+    h = mix(h, payload_len)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let limit: u64 = iters.to_u64()
+    let s64: u64 = seed.to_u64()
+    while i < limit {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s64 ^ i)
+        i += 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    // 16-byte header + 1152-byte deterministic sample (exercises 4-way 1024B + slicing-by-16 + chunks)
+    let sample: Vec<u8> = Vec.with_capacity<u8>(1168u64)
+    sample.push(0x43u8)
+    sample.push(0x52u8)
+    sample.push(0x43u8)
+    sample.push(0x31u8)
+    // payload_len = 1152 = 0x00000480
+    sample.push(0x80u8)
+    sample.push(0x04u8)
+    sample.push(0x00u8)
+    sample.push(0x00u8)
+    // schedule_len = 16
+    sample.push(16u8)
+    sample.push(0u8)
+    sample.push(0u8)
+    sample.push(0u8)
+    // version = 1
+    sample.push(1u8)
+    sample.push(0u8)
+    sample.push(0u8)
+    sample.push(0u8)
+    let st: u64 = 0x534e_4950_4552_0303u64
+    let k: u64 = 0u64
+    while k < 1152u64 {
+        st = st.wrapping_add(0x9e37_79b9_7f4a_7c15u64)
+        let z: u64 = st
+        z = (z ^ (z >> 30u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
+        z = (z ^ (z >> 27u64)).wrapping_mul(0x94d0_49bb_1331_11ebu64)
+        let w: u64 = z ^ (z >> 31u64)
+        for b in 0u64..8u64 {
+            sample.push(((w >> (b * 8u64)) & 0xFFu64).to_u8())
+        }
+        k += 8u64
+    }
+    let cs1: u64 = one_call(sample)
+    assert cs1 != REJECTED
+    // Independent JS BigInt bitwise oracle checksum for this exact 1152B sample
+    assert cs1 == 0x6b4b_db9d_8cb2_64adu64
+    assert run_kernel(sample, 0u32, 1u32) == cs1
+    let cs2: u64 = run_kernel(sample, 7u32, 2u32)
+    assert cs2 != REJECTED
+    assert cs2 != cs1
+}

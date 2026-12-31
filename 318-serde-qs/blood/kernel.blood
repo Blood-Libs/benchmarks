@@ -1,0 +1,698 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_len_bytes(h0: u64, b: [u8]) -> u64 {
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+@inline(always)
+priv fn read_u16_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u16_le(data, at).to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// Structured Workload Models & Exact Parity Helpers
+// ---------------------------------------------------------------------------
+
+priv struct SortSpec {
+    priv field: str,
+    priv dir: str,
+}
+
+priv struct MapPair {
+    priv key: str,
+    priv val: str,
+}
+
+priv fn doc_expect_map(doc: serde_qs.QsDoc, id: u32) fails { serde_qs.QsError } {
+    if !(doc.kind(id) is .Map) {
+        fail .TypeMismatch { expected: "map", found: "non-map" }
+    }
+}
+
+priv fn doc_require_key(doc: serde_qs.QsDoc, map_id: u32, key: str) -> u32 fails { serde_qs.QsError } {
+    match doc.get(map_id, key) {
+        .Some(id) => id,
+        .None => fail .TypeMismatch { expected: key.clone(), found: "missing" },
+    }
+}
+
+priv fn doc_read_string_map(doc: serde_qs.QsDoc, id: u32, mut out: Vec<MapPair>) fails { serde_qs.QsError } {
+    out.clear()
+    let k: serde_qs.QsNodeKind = doc.kind(id)
+    if k is .Null || k is .NoValue {
+        return
+    }
+    if !(k is .Map) {
+        fail .TypeMismatch { expected: "map", found: "non-map" }
+    }
+    let bad_utf8: bool = false
+    let bad_val: bool = false
+    doc.for_each_map_entry(id) { is_int, iv, kb, is_utf8, child =>
+        if bad_utf8 || bad_val {
+            // Short-circuit once an error is seen
+        } else if !is_int && !is_utf8 {
+            bad_utf8 = true
+        } else {
+            let ks: str = if is_int {
+                let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(10u64)
+                b.push_u64(iv.to_u64())
+                b.into_str_lossy()
+            } else {
+                std.text.from_utf8_lossy(kb)
+            }
+            match try doc.as_str(child) {
+                .Ok(vs) => out.push(MapPair { key: move ks, val: move vs }),
+                .Err(_) => bad_val = true,
+            }
+        }
+    }
+    if bad_utf8 {
+        fail .InvalidUtf8 { pos: 0u64 }
+    }
+    if bad_val {
+        fail .TypeMismatch { expected: "string", found: "invalid" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kind 0: SearchQuery (parse -> extract -> fold -> re-serialize -> fold)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn run_kind0(
+    rec: [u8],
+    cfg: serde_qs.Config,
+    mut doc: serde_qs.QsDoc,
+    mut ser: serde_qs.QsSerializer,
+    mut seq_ids: Vec<u32>,
+    mut tags: Vec<str>,
+    mut sorts: Vec<SortSpec>,
+    mut meta: Vec<MapPair>,
+    h0: u64,
+) -> u64 fails { serde_qs.QsError } {
+    doc.parse_bytes_with_config(rec, cfg)?
+    let root: u32 = doc.root()
+    doc_expect_map(doc, root)?
+
+    // q: String (required)
+    let q_id: u32 = doc_require_key(doc, root, "q")?
+    let q_str: str = doc.as_str(q_id)?
+
+    // filter: Filter (#[serde(default)])
+    let f_cat: str = ""
+    let f_in_stock: bool = false
+    let p_gte: Option<i64> = .None
+    let p_lte: Option<i64> = .None
+    let p_cur: str = ""
+    tags.clear()
+
+    if doc.get(root, "filter") is .Some(fid) {
+        let fk: serde_qs.QsNodeKind = doc.kind(fid)
+        if fk is .Map {
+            if doc.get(fid, "category") is .Some(cid) {
+                f_cat = doc.as_str(cid)?
+            }
+            if doc.get(fid, "in_stock") is .Some(sid) {
+                f_in_stock = doc.as_bool(sid)?
+            }
+            if doc.get(fid, "price") is .Some(pid) {
+                let pk: serde_qs.QsNodeKind = doc.kind(pid)
+                if pk is .Map {
+                    if doc.get(pid, "gte") is .Some(gid) {
+                        if doc.as_option(gid) is .Some(inner_g) {
+                            p_gte = .Some(doc.as_i64(inner_g)?)
+                        }
+                    }
+                    if doc.get(pid, "lte") is .Some(lid) {
+                        if doc.as_option(lid) is .Some(inner_l) {
+                            p_lte = .Some(doc.as_i64(inner_l)?)
+                        }
+                    }
+                    if doc.get(pid, "currency") is .Some(cuid) {
+                        p_cur = doc.as_str(cuid)?
+                    }
+                } else if !(pk is .Null || pk is .NoValue) {
+                    fail .TypeMismatch { expected: "map", found: "non-map" }
+                }
+            }
+            if doc.get(fid, "tags") is .Some(tid) {
+                doc.collect_seq_into(tid, mut seq_ids)?
+                let ti: u64 = 0u64
+                while ti < seq_ids.len() {
+                    tags.push(doc.as_str(seq_ids[ti])?)
+                    ti += 1u64
+                }
+            }
+        } else if !(fk is .Null || fk is .NoValue) {
+            fail .TypeMismatch { expected: "map", found: "non-map" }
+        }
+    }
+
+    // sort: Vec<SortSpec> (#[serde(default)])
+    sorts.clear()
+    if doc.get(root, "sort") is .Some(sort_id) {
+        doc.collect_seq_into(sort_id, mut seq_ids)?
+        let si: u64 = 0u64
+        while si < seq_ids.len() {
+            let item_id: u32 = seq_ids[si]
+            doc_expect_map(doc, item_id)?
+            let sf_id: u32 = doc_require_key(doc, item_id, "field")?
+            let sd_id: u32 = doc_require_key(doc, item_id, "dir")?
+            let sf: str = doc.as_str(sf_id)?
+            let sd: str = doc.as_str(sd_id)?
+            sorts.push(SortSpec { field: move sf, dir: move sd })
+            si += 1u64
+        }
+    }
+
+    // page: PageSpec (required)
+    let page_id: u32 = doc_require_key(doc, root, "page")?
+    doc_expect_map(doc, page_id)?
+    let p_limit: u32 = doc.as_u32(doc_require_key(doc, page_id, "limit")?)?
+    let p_offset: u32 = doc.as_u32(doc_require_key(doc, page_id, "offset")?)?
+    let p_cursor: Option<str> = .None
+    if doc.get(page_id, "cursor") is .Some(cur_id) {
+        if doc.as_option(cur_id) is .Some(inner_c) {
+            p_cursor = .Some(doc.as_str(inner_c)?)
+        }
+    }
+
+    // meta: BTreeMap<String, String> (#[serde(default)])
+    meta.clear()
+    if doc.get(root, "meta") is .Some(mid) {
+        doc_read_string_map(doc, mid, mut meta)?
+    }
+
+    // Fold parsed fields (identical order to Rust kernel.rs)
+    let h: u64 = mix(h0, 1u64)
+    h = fold_len_bytes(h, q_str)
+    h = fold_len_bytes(h, f_cat)
+    h = mix(h, if f_in_stock { 1u64 } else { 0u64 })
+    match p_gte {
+        .Some(x) => {
+            h = mix(h, 1u64)
+            h = mix(h, x.to_u64())
+        },
+        .None => h = mix(h, 0u64),
+    }
+    match p_lte {
+        .Some(x) => {
+            h = mix(h, 1u64)
+            h = mix(h, x.to_u64())
+        },
+        .None => h = mix(h, 0u64),
+    }
+    h = fold_len_bytes(h, p_cur)
+    h = mix(h, tags.len())
+    let ti: u64 = 0u64
+    while ti < tags.len() {
+        h = fold_len_bytes(h, tags[ti])
+        ti += 1u64
+    }
+    h = mix(h, sorts.len())
+    let si: u64 = 0u64
+    while si < sorts.len() {
+        h = fold_len_bytes(h, sorts[si].field)
+        h = fold_len_bytes(h, sorts[si].dir)
+        si += 1u64
+    }
+    h = mix(h, p_limit.to_u64())
+    h = mix(h, p_offset.to_u64())
+    match p_cursor {
+        .Some(c) => {
+            h = mix(h, 1u64)
+            h = fold_len_bytes(h, c)
+        },
+        .None => h = mix(h, 0u64),
+    }
+    h = mix(h, meta.len())
+    let mi: u64 = 0u64
+    while mi < meta.len() {
+        h = fold_len_bytes(h, meta[mi].key)
+        h = fold_len_bytes(h, meta[mi].val)
+        mi += 1u64
+    }
+
+    // Re-serialize in exact Rust SearchQuery field order
+    ser.reset(cfg)
+    ser.write_field_str("q", q_str)?
+    ser.push_key("filter")?
+    ser.write_field_str("category", f_cat)?
+    ser.write_field_bool("in_stock", f_in_stock)?
+    ser.push_key("price")?
+    ser.write_field_opt_i64("gte", p_gte)?
+    ser.write_field_opt_i64("lte", p_lte)?
+    ser.write_field_str("currency", p_cur)?
+    ser.pop_key()?
+    ser.write_field_seq_str("tags", tags.view_of())?
+    ser.pop_key()?
+
+    ser.push_key("sort")?
+    if sorts.is_empty() {
+        ser.write_unit()
+    } else {
+        let j: u64 = 0u64
+        while j < sorts.len() {
+            ser.push_seq_key(j)?
+            ser.write_field_str("field", sorts[j].field)?
+            ser.write_field_str("dir", sorts[j].dir)?
+            ser.pop_seq_key()?
+            j += 1u64
+        }
+    }
+    ser.pop_key()?
+
+    ser.push_key("page")?
+    ser.write_field_u64("limit", p_limit.to_u64())?
+    ser.write_field_u64("offset", p_offset.to_u64())?
+    ser.write_field_opt_str("cursor", p_cursor)?
+    ser.pop_key()?
+
+    ser.push_key("meta")?
+    if meta.is_empty() {
+        ser.write_unit()
+    } else {
+        let j: u64 = 0u64
+        while j < meta.len() {
+            ser.write_field_str(meta[j].key, meta[j].val)?
+            j += 1u64
+        }
+    }
+    ser.pop_key()?
+
+    fold_len_bytes(h, ser.as_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// Kind 1: FormPayload (use_form_encoding = true, EmptyIndexed serialize)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn run_kind1(
+    rec: [u8],
+    cfg_de: serde_qs.Config,
+    cfg_ser: serde_qs.Config,
+    mut doc: serde_qs.QsDoc,
+    mut ser: serde_qs.QsSerializer,
+    mut seq_ids: Vec<u32>,
+    mut roles: Vec<str>,
+    mut prefs: Vec<MapPair>,
+    h0: u64,
+) -> u64 fails { serde_qs.QsError } {
+    doc.parse_bytes_with_config(rec, cfg_de)?
+    let root: u32 = doc.root()
+    doc_expect_map(doc, root)?
+
+    let uid: u32 = doc_require_key(doc, root, "user")?
+    doc_expect_map(doc, uid)?
+    let u_name: str = doc.as_str(doc_require_key(doc, uid, "name")?)?
+    let u_email: str = doc.as_str(doc_require_key(doc, uid, "email")?)?
+    let u_age: u32 = doc.as_u32(doc_require_key(doc, uid, "age")?)?
+    let u_active: bool = doc.as_bool(doc_require_key(doc, uid, "active")?)?
+
+    roles.clear()
+    if doc.get(root, "roles") is .Some(rid) {
+        doc.collect_seq_into(rid, mut seq_ids)?
+        let ri: u64 = 0u64
+        while ri < seq_ids.len() {
+            roles.push(doc.as_str(seq_ids[ri])?)
+            ri += 1u64
+        }
+    }
+
+    prefs.clear()
+    if doc.get(root, "prefs") is .Some(pid) {
+        doc_read_string_map(doc, pid, mut prefs)?
+    }
+
+    let h: u64 = mix(h0, 2u64)
+    h = fold_len_bytes(h, u_name)
+    h = fold_len_bytes(h, u_email)
+    h = mix(h, u_age.to_u64())
+    h = mix(h, if u_active { 1u64 } else { 0u64 })
+    h = mix(h, roles.len())
+    let ri: u64 = 0u64
+    while ri < roles.len() {
+        h = fold_len_bytes(h, roles[ri])
+        ri += 1u64
+    }
+    h = mix(h, prefs.len())
+    let pi: u64 = 0u64
+    while pi < prefs.len() {
+        h = fold_len_bytes(h, prefs[pi].key)
+        h = fold_len_bytes(h, prefs[pi].val)
+        pi += 1u64
+    }
+
+    ser.reset(cfg_ser)
+    ser.push_key("user")?
+    ser.write_field_str("name", u_name)?
+    ser.write_field_str("email", u_email)?
+    ser.write_field_u64("age", u_age.to_u64())?
+    ser.write_field_bool("active", u_active)?
+    ser.pop_key()?
+    ser.write_field_seq_str("roles", roles.view_of())?
+    ser.push_key("prefs")?
+    if prefs.is_empty() {
+        ser.write_unit()
+    } else {
+        let j: u64 = 0u64
+        while j < prefs.len() {
+            ser.write_field_str(prefs[j].key, prefs[j].val)?
+            j += 1u64
+        }
+    }
+    ser.pop_key()?
+
+    fold_len_bytes(h, ser.as_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// Kind 2: Nested 3-Level Map (`max_depth = 1` parse capping + depth-limit check)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn run_kind2(
+    rec: [u8],
+    cfg_de: serde_qs.Config,
+    cfg_ser_ok: serde_qs.Config,
+    cfg_ser_err: serde_qs.Config,
+    mut doc: serde_qs.QsDoc,
+    mut ser: serde_qs.QsSerializer,
+    h0: u64,
+) -> (u64, bool) fails { serde_qs.QsError } {
+    doc.parse_bytes_with_config(rec, cfg_de)?
+    let root: u32 = doc.root()
+    doc_expect_map(doc, root)?
+
+    let h: u64 = mix(h0, 3u64)
+    h = mix(h, doc.len(root))
+
+    let err_flag: bool = false
+    doc.for_each_map_entry(root) { _i1, _iv1, kb1, u1, m1_id =>
+        if !err_flag {
+            if !u1 || !(doc.kind(m1_id) is .Map) {
+                err_flag = true
+            } else {
+                h = fold_len_bytes(h, kb1)
+                h = mix(h, doc.len(m1_id))
+                doc.for_each_map_entry(m1_id) { _i2, _iv2, kb2, u2, m2_id =>
+                    if !err_flag {
+                        if !u2 || !(doc.kind(m2_id) is .Map) {
+                            err_flag = true
+                        } else {
+                            h = fold_len_bytes(h, kb2)
+                            h = mix(h, doc.len(m2_id))
+                            doc.for_each_map_entry(m2_id) { _i3, _iv3, kb3, u3, v_id =>
+                                if !err_flag {
+                                    if !u3 {
+                                        err_flag = true
+                                    } else {
+                                        match try doc.as_utf8_bytes_view(v_id) {
+                                            .Ok(vb) => {
+                                                h = fold_len_bytes(h, kb3)
+                                                h = fold_len_bytes(h, vb)
+                                            },
+                                            .Err(_) => err_flag = true,
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if err_flag {
+        fail .TypeMismatch { expected: "nested map", found: "invalid" }
+    }
+
+    ser.reset(cfg_ser_ok)
+    ser.write_doc(doc)?
+    h = fold_len_bytes(h, ser.as_bytes())
+
+    // Verify max_depth = 1 rejects serializing the depth-3 map
+    ser.reset(cfg_ser_err)
+    let rejected_depth: bool = match try ser.write_doc(doc) {
+        .Ok(_) => false,
+        .Err(.MaxDepthExceeded { .. }) => true,
+        .Err(_) => false,
+    }
+    h = mix(h, 0x22u64)
+    (h, rejected_depth)
+}
+
+// ---------------------------------------------------------------------------
+// Kind 3: StrictQuery (`DuplicateKeyBehavior.Error`, `ArrayFormat.Unindexed`)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn run_kind3(
+    rec: [u8],
+    cfg_de: serde_qs.Config,
+    cfg_ser: serde_qs.Config,
+    mut doc: serde_qs.QsDoc,
+    mut ser: serde_qs.QsSerializer,
+    mut seq_ids: Vec<u32>,
+    mut flags: Vec<str>,
+    h0: u64,
+) -> u64 fails { serde_qs.QsError } {
+    doc.parse_bytes_with_config(rec, cfg_de)?
+    let root: u32 = doc.root()
+    doc_expect_map(doc, root)?
+
+    let id_val: u64 = doc.as_u64(doc_require_key(doc, root, "id")?)?
+    let tok_val: str = doc.as_str(doc_require_key(doc, root, "token")?)?
+
+    flags.clear()
+    if doc.get(root, "flags") is .Some(fid) {
+        doc.collect_seq_into(fid, mut seq_ids)?
+        let fi: u64 = 0u64
+        while fi < seq_ids.len() {
+            flags.push(doc.as_str(seq_ids[fi])?)
+            fi += 1u64
+        }
+    }
+
+    let h: u64 = mix(h0, 4u64)
+    h = mix(h, id_val)
+    h = fold_len_bytes(h, tok_val)
+    h = mix(h, flags.len())
+    let fi: u64 = 0u64
+    while fi < flags.len() {
+        h = fold_len_bytes(h, flags[fi])
+        fi += 1u64
+    }
+
+    ser.reset(cfg_ser)
+    ser.write_field_u64("id", id_val)?
+    ser.write_field_str("token", tok_val)?
+    ser.write_field_seq_str("flags", flags.view_of())?
+
+    fold_len_bytes(h, ser.as_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// Public Harness Entry Points
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 16u64 {
+        return REJECTED
+    }
+    if data[0u64] != 0x53u8 || data[1u64] != 0x51u8 || data[2u64] != 0x53u8 || data[3u64] != 0x31u8 {
+        return REJECTED
+    }
+    let count: u64 = read_u32_le(data, 4u64)
+    let expected_valid: u64 = read_u32_le(data, 8u64)
+    let expected_errors: u64 = read_u32_le(data, 12u64)
+    if count == 0u64 {
+        return REJECTED
+    }
+
+    let cfg_k0: serde_qs.Config = serde_qs.Config.new()
+    let cfg_k1_de: serde_qs.Config = serde_qs.Config.new().use_form_encoding(true)
+    let cfg_k1_ser: serde_qs.Config = serde_qs.Config.new()
+        .use_form_encoding(true)
+        .array_format(.EmptyIndexed)
+    let cfg_k2_de: serde_qs.Config = serde_qs.Config.new().max_depth(1u64)
+    let cfg_k2_ser_ok: serde_qs.Config = serde_qs.Config.new().max_depth(2u64)
+    let cfg_k2_ser_err: serde_qs.Config = serde_qs.Config.new().max_depth(1u64)
+    let cfg_k3_de: serde_qs.Config = serde_qs.Config.new().duplicate_key_behavior(.Error)
+    let cfg_k3_ser: serde_qs.Config = serde_qs.Config.new().array_format(.Unindexed)
+
+    // Reusable buffers across all records
+    let doc: serde_qs.QsDoc = serde_qs.QsDoc.with_capacity(64u64, 64u64, 512u64)
+    let ser: serde_qs.QsSerializer = serde_qs.QsSerializer.with_capacity(cfg_k0, 512u64)
+    let seq_ids: Vec<u32> = Vec.with_capacity(16u64)
+    let tags: Vec<str> = Vec.with_capacity(16u64)
+    let sorts: Vec<SortSpec> = Vec.with_capacity(8u64)
+    let pairs: Vec<MapPair> = Vec.with_capacity(16u64)
+
+    let pos: u64 = 16u64
+    let h: u64 = FNV_OFFSET
+    let valid_count: u64 = 0u64
+    let err_count: u64 = 0u64
+
+    let idx: u64 = 0u64
+    while idx < count {
+        if pos + 3u64 > n {
+            return REJECTED
+        }
+        let kind: u8 = data[pos]
+        let rlen: u64 = read_u16_le(data, pos + 1u64)
+        pos += 3u64
+        if pos + rlen > n {
+            return REJECTED
+        }
+        let rec: [u8] = data[pos..pos + rlen]
+        pos += rlen
+
+        if kind == 0u8 {
+            match try run_kind0(rec, cfg_k0, mut doc, mut ser, mut seq_ids, mut tags, mut sorts, mut pairs, h) {
+                .Ok(nh) => {
+                    valid_count += 1u64
+                    h = nh
+                },
+                .Err(_) => {
+                    err_count += 1u64
+                    h = mix(h, 0x10u64)
+                },
+            }
+        } else if kind == 1u8 {
+            match try run_kind1(rec, cfg_k1_de, cfg_k1_ser, mut doc, mut ser, mut seq_ids, mut tags, mut pairs, h) {
+                .Ok(nh) => {
+                    valid_count += 1u64
+                    h = nh
+                },
+                .Err(_) => {
+                    err_count += 1u64
+                    h = mix(h, 0x11u64)
+                },
+            }
+        } else if kind == 2u8 {
+            match try run_kind2(rec, cfg_k2_de, cfg_k2_ser_ok, cfg_k2_ser_err, mut doc, mut ser, h) {
+                .Ok((nh, rejected_depth)) => {
+                    if !rejected_depth {
+                        return REJECTED
+                    }
+                    valid_count += 1u64
+                    h = nh
+                },
+                .Err(_) => {
+                    err_count += 1u64
+                    h = mix(h, 0x12u64)
+                },
+            }
+        } else if kind == 3u8 {
+            match try run_kind3(rec, cfg_k3_de, cfg_k3_ser, mut doc, mut ser, mut seq_ids, mut tags, h) {
+                .Ok(nh) => {
+                    valid_count += 1u64
+                    h = nh
+                },
+                .Err(_) => {
+                    err_count += 1u64
+                    h = mix(h, 0x13u64)
+                },
+            }
+        } else {
+            return REJECTED
+        }
+
+        idx += 1u64
+    }
+
+    if pos != n || valid_count != expected_valid || err_count != expected_errors {
+        return REJECTED
+    }
+
+    h = mix(h, valid_count)
+    h = mix(h, err_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+priv fn push_rec(mut out: std.bytes.Bytes, kind: u8, s: str) {
+    out.push_byte(kind)
+    out.push_u16_le(s.len().to_u16())
+    out.push_str(s)
+}
+
+test "bench_kernel_smoke_serde_qs" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("SQS1")
+    b.push_u32_le(8u32) // count
+    b.push_u32_le(4u32) // expected_valid
+    b.push_u32_le(4u32) // expected_errors
+
+    // Kind 0 valid + error
+    push_rec(mut b, 0u8, "q=caf%C3%A9+%26+tea&filter[category]=audio&filter[in_stock]&filter[price][gte]=100&filter[price][currency]=USD&filter[tags][]=sale&filter[tags][]=vip&sort[1][field]=price&sort[1][dir]=asc&sort[0][field]=created_at&sort[0][dir]=desc&page[limit]=50&page[offset]=0&page[cursor]=&meta[region]=br-sp&meta[utm]=ads")
+    push_rec(mut b, 0u8, "q=bad&sort[][field]=price&sort[][dir]=asc&page[limit]=10&page[offset]=0")
+
+    // Kind 1 valid + error
+    push_rec(mut b, 1u8, "user%5Bname%5D=Ana%20Silva&user%5Bemail%5D=ana%40example.com&user%5Bage%5D=30&user%5Bactive%5D=true&roles%5B%5D=admin&roles%5B%5D=editor&prefs%5Btheme%5D=dark%20mode")
+    push_rec(mut b, 1u8, "user%5Bname=unclosed&user%5Bemail%5D=a@b&user%5Bage%5D=20&user%5Bactive%5D=true")
+
+    // Kind 2 valid + error
+    push_rec(mut b, 2u8, "ns[prod][host]=api.local&ns[prod][deep][sub]=100%25+ok")
+    push_rec(mut b, 2u8, "ns=scalar&ns[prod][k]=1")
+
+    // Kind 3 valid + duplicate error
+    push_rec(mut b, 3u8, "id=42&token=tok_live_1&flags=a&flags=b")
+    push_rec(mut b, 3u8, "id=1&id=2&token=tok_live_1&flags=a")
+
+    let cs: u64 = one_call(b.view_of())
+    assert cs != REJECTED
+    assert run_kernel(b.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("BAD1") == REJECTED
+}

@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Upstream `ryu 1.0.23` (`dtolnay/ryu`, Apache-2.0 OR BSL-1.0, 1.56B+ downloads,
+# crates.io VCS SHA-1 f0b52bb194befe6fd242154f2182fafd43a819b8).
+# Pure `#![no_std]`, zero dependencies -> compiles freestanding on
+# `wasm32-unknown-unknown` with 0 host imports.
+ryu = { version = "=1.0.23", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

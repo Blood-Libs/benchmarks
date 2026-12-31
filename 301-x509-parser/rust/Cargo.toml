@@ -1,0 +1,27 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Upstream `x509-parser 0.18.1` (`rusticata/x509-parser`, MIT OR Apache-2.0,
+# VCS SHA-1 33b15d2db5a19b15c17bb15fa57b08691316ee95).
+# With `default-features = false`, omits `ring` / `aws-lc-rs`, compiling cleanly
+# on both Linux x86_64 and freestanding `wasm32-unknown-unknown` with 0 host imports
+# (no wall-clock / OS calls are invoked in `kernel.rs`).
+x509-parser = { version = "=0.18.1", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

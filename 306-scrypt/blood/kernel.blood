@@ -1,0 +1,147 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn read_u16_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64() | (data[off + 1u64].to_u64() << 8u64)
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64()
+        | (data[off + 1u64].to_u64() << 8u64)
+        | (data[off + 2u64].to_u64() << 16u64)
+        | (data[off + 3u64].to_u64() << 24u64)
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 8u64 {
+        return REJECTED
+    }
+    if data[0u64] != 0x53u8 || data[1u64] != 0x43u8 || data[2u64] != 0x52u8 || data[3u64] != 0x31u8 {
+        return REJECTED
+    }
+
+    let job_count: u64 = read_u32_le(data, 4u64)
+    if job_count == 0u64 {
+        return REJECTED
+    }
+
+    let pos: u64 = 8u64
+    let h: u64 = FNV_OFFSET
+    let out_buf: [u8; 64] = [0u8; 64]
+
+    let idx: u64 = 0u64
+    while idx < job_count {
+        if pos + 8u64 > n {
+            return REJECTED
+        }
+        let log_n: u8 = data[pos]
+        let r: u8 = data[pos + 1u64]
+        let p: u8 = data[pos + 2u64]
+        let out_len: u64 = data[pos + 3u64].to_u64()
+        let pw_len: u64 = read_u16_le(data, pos + 4u64)
+        let salt_len: u64 = read_u16_le(data, pos + 6u64)
+        pos += 8u64
+
+        if out_len == 0u64 || out_len > 64u64 || pos + pw_len + salt_len > n {
+            return REJECTED
+        }
+        let pw: [u8] = data[pos..pos + pw_len]
+        pos += pw_len
+        let salt: [u8] = data[pos..pos + salt_len]
+        pos += salt_len
+
+        let .Ok(params) = try scrypt.Params.new(log_n, r.to_u32(), p.to_u32()) else {
+            return REJECTED
+        }
+        if (try scrypt.scrypt(pw, salt, params, mut out_buf[0u64..out_len])).is_err() {
+            return REJECTED
+        }
+
+        h = mix(h, log_n.to_u64())
+        h = mix(h, r.to_u64())
+        h = mix(h, p.to_u64())
+        h = mix(h, out_len)
+        h = fold_bytes(h, out_buf[0u64..out_len])
+        idx += 1u64
+    }
+
+    if pos != n {
+        return REJECTED
+    }
+    h = mix(h, job_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+test "bench_kernel_smoke_matches_openssl_oracle" {
+    // 2-job "SCR1" smoke bundle identical to SMOKE_JOBS in gen_fixture.mjs:
+    //   Job 0: RFC 7914 TV1 (log_n=4, r=1, p=1, out_len=64, pw="", salt="")
+    //   Job 1: multi-lane (log_n=5, r=2, p=2, out_len=32, pw="password", salt="NaCl")
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("SCR1")
+    b.push_u32_le(2u32)
+
+    // Job 0
+    b.push_byte(4u8)
+    b.push_byte(1u8)
+    b.push_byte(1u8)
+    b.push_byte(64u8)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+
+    // Job 1
+    b.push_byte(5u8)
+    b.push_byte(2u8)
+    b.push_byte(2u8)
+    b.push_byte(32u8)
+    b.push_u16_le(8u16)
+    b.push_u16_le(4u16)
+    b.push_str("password")
+    b.push_str("NaCl")
+
+    let cs: u64 = one_call(b.view_of())
+    assert cs != REJECTED
+    // Independent Node.js OpenSSL crypto.scryptSync oracle checksum:
+    assert cs == 0x5fb7_8c42_3994_5f68u64
+    assert run_kernel(b.view_of(), 0u32, 1u32) == cs
+}

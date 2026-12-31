@@ -1,0 +1,451 @@
+namespace bench_kernel
+
+priv const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+priv const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+priv const REJECTED: u64 = 0xdead_beef_dead_beefu64
+priv const QSCALE: f64 = 100000.0
+priv const HEADER_LEN: u64 = 32u64
+priv const SPEC_STRIDE: u64 = 32u64
+priv const CONT_STRIDE: u64 = 48u64
+priv const DISC_STRIDE: u64 = 56u64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn quantize(v: f64) -> u64 {
+    (v * QSCALE).round().to_i64().to_u64()
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+@inline(always)
+priv fn read_u64_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u64_le(data, at)
+}
+
+@inline(always)
+priv fn read_f64_le(data: [u8], at: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(data, at))
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    if data.len() < HEADER_LEN {
+        return REJECTED
+    }
+    if data[0u64] != 0x53u8 || data[1u64] != 0x54u8 || data[2u64] != 0x52u8 || data[3u64] != 0x53u8 {
+        return REJECTED
+    }
+    if read_u32_le(data, 4u64) != 1u64 {
+        return REJECTED
+    }
+
+    let n_spec: u64 = read_u32_le(data, 8u64)
+    let n_cont: u64 = read_u32_le(data, 12u64)
+    let n_disc: u64 = read_u32_le(data, 16u64)
+    let n_series: u64 = read_u32_le(data, 20u64)
+    let series_len: u64 = read_u32_le(data, 24u64)
+    let n_quantiles: u64 = read_u32_le(data, 28u64)
+
+    if series_len < 2u64 || series_len > 65536u64 || n_quantiles > 64u64 {
+        return REJECTED
+    }
+
+    let spec_off: u64 = HEADER_LEN
+    let cont_off: u64 = spec_off + n_spec * SPEC_STRIDE
+    let disc_off: u64 = cont_off + n_cont * CONT_STRIDE
+    let quant_off: u64 = disc_off + n_disc * DISC_STRIDE
+    let series_off: u64 = quant_off + n_quantiles * 8u64
+    let expected_len: u64 = series_off + n_series * 2u64 * series_len * 8u64
+    if data.len() != expected_len {
+        return REJECTED
+    }
+
+    let h: u64 = FNV_OFFSET
+
+    // 1. Special functions
+    let si: u64 = 0u64
+    while si < n_spec {
+        let base: u64 = spec_off + si * SPEC_STRIDE
+        let kind: u64 = read_u32_le(data, base)
+        let a: f64 = read_f64_le(data, base + 8u64)
+        let b: f64 = read_f64_le(data, base + 16u64)
+        let x: f64 = read_f64_le(data, base + 24u64)
+
+        if kind == 0u64 {
+            h = mix(h, quantize(statrs.erf(x)))
+            h = mix(h, quantize(statrs.erfc(x)))
+        } else if kind == 1u64 {
+            h = mix(h, quantize(statrs.erf_inv(a)))
+            h = mix(h, quantize(statrs.erfc_inv(b)))
+        } else if kind == 2u64 {
+            h = mix(h, quantize(statrs.ln_gamma(a)))
+            h = mix(h, quantize(statrs.digamma(a)))
+        } else if kind == 3u64 {
+            h = mix(h, quantize(statrs.gamma_lr(a, x)))
+            h = mix(h, quantize(statrs.gamma_ur(a, x)))
+        } else if kind == 4u64 {
+            h = mix(h, quantize(statrs.ln_beta(a, b)))
+            h = mix(h, quantize(statrs.beta_reg(a, b, x)))
+            h = mix(h, quantize(statrs.inv_beta_reg(a, b, x)))
+        } else if kind == 5u64 {
+            let n: u64 = a.to_u64()
+            let k: u64 = b.to_u64()
+            h = mix(h, quantize(statrs.ln_factorial(n)))
+            h = mix(h, quantize(statrs.ln_binomial(n, k)))
+        } else {
+            return REJECTED
+        }
+        si += 1u64
+    }
+
+    // 2. Continuous distributions
+    let ci: u64 = 0u64
+    while ci < n_cont {
+        let base: u64 = cont_off + ci * CONT_STRIDE
+        let kind: u64 = read_u32_le(data, base)
+        let p1: f64 = read_f64_le(data, base + 8u64)
+        let p2: f64 = read_f64_le(data, base + 16u64)
+        let p3: f64 = read_f64_le(data, base + 24u64)
+        let x: f64 = read_f64_le(data, base + 32u64)
+        let prob: f64 = read_f64_le(data, base + 40u64)
+
+        if kind == 0u64 {
+            let d: statrs.Normal = statrs.Normal.new(p1, p2) ?? return REJECTED
+            h = mix(h, quantize(d.pdf(x)))
+            h = mix(h, quantize(d.ln_pdf(x)))
+            h = mix(h, quantize(d.cdf(x)))
+            h = mix(h, quantize(d.sf(x)))
+            h = mix(h, quantize(d.inverse_cdf(prob)))
+        } else if kind == 1u64 {
+            let d: statrs.StudentsT = statrs.StudentsT.new(p1, p2, p3) ?? return REJECTED
+            h = mix(h, quantize(d.pdf(x)))
+            h = mix(h, quantize(d.ln_pdf(x)))
+            h = mix(h, quantize(d.cdf(x)))
+            h = mix(h, quantize(d.sf(x)))
+            h = mix(h, quantize(d.inverse_cdf(prob)))
+        } else if kind == 2u64 {
+            let d: statrs.ChiSquared = statrs.ChiSquared.new(p1) ?? return REJECTED
+            h = mix(h, quantize(d.pdf(x)))
+            h = mix(h, quantize(d.ln_pdf(x)))
+            h = mix(h, quantize(d.cdf(x)))
+            h = mix(h, quantize(d.sf(x)))
+            h = mix(h, quantize(d.inverse_cdf(prob)))
+        } else if kind == 3u64 {
+            let d: statrs.Gamma = statrs.Gamma.new(p1, p2) ?? return REJECTED
+            h = mix(h, quantize(d.pdf(x)))
+            h = mix(h, quantize(d.ln_pdf(x)))
+            h = mix(h, quantize(d.cdf(x)))
+            h = mix(h, quantize(d.sf(x)))
+            h = mix(h, quantize(d.inverse_cdf(prob)))
+        } else if kind == 4u64 {
+            let d: statrs.Beta = statrs.Beta.new(p1, p2) ?? return REJECTED
+            h = mix(h, quantize(d.pdf(x)))
+            h = mix(h, quantize(d.ln_pdf(x)))
+            h = mix(h, quantize(d.cdf(x)))
+            h = mix(h, quantize(d.sf(x)))
+            h = mix(h, quantize(d.inverse_cdf(prob)))
+        } else if kind == 5u64 {
+            let d: statrs.Exp = statrs.Exp.new(p1) ?? return REJECTED
+            h = mix(h, quantize(d.pdf(x)))
+            h = mix(h, quantize(d.ln_pdf(x)))
+            h = mix(h, quantize(d.cdf(x)))
+            h = mix(h, quantize(d.sf(x)))
+            h = mix(h, quantize(d.inverse_cdf(prob)))
+        } else if kind == 6u64 {
+            let d: statrs.Weibull = statrs.Weibull.new(p1, p2) ?? return REJECTED
+            h = mix(h, quantize(d.pdf(x)))
+            h = mix(h, quantize(d.ln_pdf(x)))
+            h = mix(h, quantize(d.cdf(x)))
+            h = mix(h, quantize(d.sf(x)))
+            h = mix(h, quantize(d.inverse_cdf(prob)))
+        } else if kind == 7u64 {
+            let d: statrs.LogNormal = statrs.LogNormal.new(p1, p2) ?? return REJECTED
+            h = mix(h, quantize(d.pdf(x)))
+            h = mix(h, quantize(d.ln_pdf(x)))
+            h = mix(h, quantize(d.cdf(x)))
+            h = mix(h, quantize(d.sf(x)))
+            h = mix(h, quantize(d.inverse_cdf(prob)))
+        } else if kind == 8u64 {
+            let d: statrs.Cauchy = statrs.Cauchy.new(p1, p2) ?? return REJECTED
+            h = mix(h, quantize(d.pdf(x)))
+            h = mix(h, quantize(d.ln_pdf(x)))
+            h = mix(h, quantize(d.cdf(x)))
+            h = mix(h, quantize(d.sf(x)))
+            h = mix(h, quantize(d.inverse_cdf(prob)))
+        } else if kind == 9u64 {
+            let d: statrs.Laplace = statrs.Laplace.new(p1, p2) ?? return REJECTED
+            h = mix(h, quantize(d.pdf(x)))
+            h = mix(h, quantize(d.ln_pdf(x)))
+            h = mix(h, quantize(d.cdf(x)))
+            h = mix(h, quantize(d.sf(x)))
+            h = mix(h, quantize(d.inverse_cdf(prob)))
+        } else if kind == 10u64 {
+            let d: statrs.FisherSnedecor = statrs.FisherSnedecor.new(p1, p2) ?? return REJECTED
+            h = mix(h, quantize(d.pdf(x)))
+            h = mix(h, quantize(d.ln_pdf(x)))
+            h = mix(h, quantize(d.cdf(x)))
+            h = mix(h, quantize(d.sf(x)))
+            h = mix(h, quantize(d.inverse_cdf(prob)))
+        } else {
+            return REJECTED
+        }
+        ci += 1u64
+    }
+
+    // 3. Discrete distributions
+    let di: u64 = 0u64
+    while di < n_disc {
+        let base: u64 = disc_off + di * DISC_STRIDE
+        let kind: u64 = read_u32_le(data, base)
+        let k: u64 = read_u64_le(data, base + 8u64)
+        let u1: u64 = read_u64_le(data, base + 16u64)
+        let u2: u64 = read_u64_le(data, base + 24u64)
+        let f1: f64 = read_f64_le(data, base + 32u64)
+        let f2: f64 = read_f64_le(data, base + 40u64)
+        let prob: f64 = read_f64_le(data, base + 48u64)
+
+        if kind == 0u64 {
+            let d: statrs.Poisson = statrs.Poisson.new(f1) ?? return REJECTED
+            h = mix(h, quantize(d.pmf(k)))
+            h = mix(h, quantize(d.ln_pmf(k)))
+            h = mix(h, quantize(d.cdf(k)))
+            h = mix(h, quantize(d.sf(k)))
+            h = mix(h, d.inverse_cdf(prob))
+        } else if kind == 1u64 {
+            let d: statrs.Binomial = statrs.Binomial.new(f1, u1) ?? return REJECTED
+            h = mix(h, quantize(d.pmf(k)))
+            h = mix(h, quantize(d.ln_pmf(k)))
+            h = mix(h, quantize(d.cdf(k)))
+            h = mix(h, quantize(d.sf(k)))
+            h = mix(h, d.inverse_cdf(prob))
+        } else if kind == 2u64 {
+            let d: statrs.Geometric = statrs.Geometric.new(f1) ?? return REJECTED
+            h = mix(h, quantize(d.pmf(k)))
+            h = mix(h, quantize(d.ln_pmf(k)))
+            h = mix(h, quantize(d.cdf(k)))
+            h = mix(h, quantize(d.sf(k)))
+            h = mix(h, d.inverse_cdf(prob))
+        } else if kind == 3u64 {
+            let d: statrs.NegativeBinomial = statrs.NegativeBinomial.new(f1, f2) ?? return REJECTED
+            h = mix(h, quantize(d.pmf(k)))
+            h = mix(h, quantize(d.ln_pmf(k)))
+            h = mix(h, quantize(d.cdf(k)))
+            h = mix(h, quantize(d.sf(k)))
+            h = mix(h, d.inverse_cdf(prob))
+        } else if kind == 4u64 {
+            let draws: u64 = f1.round().to_u64()
+            let d: statrs.Hypergeometric = statrs.Hypergeometric.new(u1, u2, draws) ?? return REJECTED
+            h = mix(h, quantize(d.pmf(k)))
+            h = mix(h, quantize(d.ln_pmf(k)))
+            h = mix(h, quantize(d.cdf(k)))
+            h = mix(h, quantize(d.sf(k)))
+            h = mix(h, d.inverse_cdf(prob))
+        } else {
+            return REJECTED
+        }
+        di += 1u64
+    }
+
+    // 4. Descriptive & order statistics across paired financial/telemetry series
+    let quantiles: [f64; 64] = [0.0; 64]
+    let qi: u64 = 0u64
+    while qi < n_quantiles {
+        quantiles[qi] = read_f64_le(data, quant_off + qi * 8u64)
+        qi += 1u64
+    }
+
+    let xs_vec: Vec<f64> = Vec.filled<f64>(series_len, 0.0)
+    let ys_vec: Vec<f64> = Vec.filled<f64>(series_len, 0.0)
+    let scratch_vec: Vec<f64> = Vec.filled<f64>(series_len, 0.0)
+    let rlen: u64 = if series_len < 64u64 { series_len } else { 64u64 }
+
+    let pair_stride: u64 = 2u64 * series_len * 8u64
+    let pi: u64 = 0u64
+    while pi < n_series {
+        let base_x: u64 = series_off + pi * pair_stride
+        let base_y: u64 = base_x + series_len * 8u64
+        let xs_mut: [f64] = xs_vec.slice_mut(0u64, series_len)
+        let ys_mut: [f64] = ys_vec.slice_mut(0u64, series_len)
+        let k: u64 = 0u64
+        while k < series_len {
+            xs_mut[k] = read_f64_le(data, base_x + k * 8u64)
+            ys_mut[k] = read_f64_le(data, base_y + k * 8u64)
+            k += 1u64
+        }
+
+        let xv: [f64] = xs_vec.view_of()
+        let yv: [f64] = ys_vec.view_of()
+        let sc: [f64] = scratch_vec.slice_mut(0u64, series_len)
+
+        h = mix(h, quantize(statrs.min(xv)))
+        h = mix(h, quantize(statrs.max(xv)))
+        h = mix(h, quantize(statrs.mean(xv)))
+        h = mix(h, quantize(statrs.variance(xv)))
+        h = mix(h, quantize(statrs.std_dev(xv)))
+        h = mix(h, quantize(statrs.population_variance(xv)))
+        h = mix(h, quantize(statrs.quadratic_mean(xv)))
+
+        let om: statrs.OnlineMoments = statrs.OnlineMoments.new()
+        let j: u64 = 0u64
+        while j < series_len {
+            om.push_mut(xv[j])
+            j += 1u64
+        }
+        let sk: f64 = om.skewness() ?? return REJECTED
+        h = mix(h, quantize(sk))
+
+        h = mix(h, quantize(statrs.covariance(xv, yv)))
+        h = mix(h, quantize(statrs.population_covariance(xv, yv)))
+
+        // Order statistics via reusable scratch (0 allocs per series)
+        let m_i: u64 = 0u64
+        while m_i < series_len {
+            sc[m_i] = xv[m_i]
+            m_i += 1u64
+        }
+        h = mix(h, quantize(statrs.median_in_place(mut sc)))
+        h = mix(h, quantize(statrs.interquartile_range_in_place(mut sc)))
+        let qk: u64 = 0u64
+        while qk < n_quantiles {
+            h = mix(h, quantize(statrs.quantile_in_place(mut sc, quantiles[qk])))
+            qk += 1u64
+        }
+
+        // Ranks on first rlen elements (RankTieBreaker.Average)
+        let rv: Vec<f64> = statrs.ranks(xv[0u64..rlen], .Average)
+        let rs: [f64] = rv.view_of()
+        let ri: u64 = 0u64
+        while ri < rlen {
+            h = mix(h, quantize(rs[ri]))
+            ri += 1u64
+        }
+
+        pi += 1u64
+    }
+
+    h = mix(h, n_spec)
+    h = mix(h, n_cont)
+    h = mix(h, n_disc)
+    h = mix(h, n_series)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let limit: u64 = iters.to_u64()
+    let s64: u64 = seed.to_u64()
+    while i < limit {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s64 ^ i)
+        i += 1u64
+    }
+    h
+}
+
+// ---------------------------------------------------------------------------
+// Smoke test exercising all 4 workload families on a valid compact "STRS" bundle
+// ---------------------------------------------------------------------------
+
+priv fn put_u32(mut dst: [u8], at: u64, v: u32) {
+    std.bytes.store_u32_le_slice(mut dst, at, v)
+}
+
+priv fn put_u64(mut dst: [u8], at: u64, v: u64) {
+    std.bytes.store_u64_le_slice(mut dst, at, v)
+}
+
+priv fn put_f64(mut dst: [u8], at: u64, v: f64) {
+    std.bytes.store_u64_le_slice(mut dst, at, v.to_bits())
+}
+
+test "bench_kernel_smoke" {
+    // Minimal 1-of-each-kind bundle: 6 spec + 11 cont + 5 disc + 1 series (len 8) + 2 quantiles
+    let n_spec: u64 = 6u64
+    let n_cont: u64 = 11u64
+    let n_disc: u64 = 5u64
+    let n_series: u64 = 1u64
+    let series_len: u64 = 8u64
+    let n_q: u64 = 2u64
+    let total: u64 = HEADER_LEN + n_spec * SPEC_STRIDE + n_cont * CONT_STRIDE + n_disc * DISC_STRIDE + n_q * 8u64 + n_series * 2u64 * series_len * 8u64
+
+    let buf_v: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let buf: [u8] = buf_v.slice_mut(0u64, total)
+    buf[0u64] = 0x53u8
+    buf[1u64] = 0x54u8
+    buf[2u64] = 0x52u8
+    buf[3u64] = 0x53u8
+    put_u32(mut buf, 4u64, 1u32)
+    put_u32(mut buf, 8u64, n_spec.to_u32())
+    put_u32(mut buf, 12u64, n_cont.to_u32())
+    put_u32(mut buf, 16u64, n_disc.to_u32())
+    put_u32(mut buf, 20u64, n_series.to_u32())
+    put_u32(mut buf, 24u64, series_len.to_u32())
+    put_u32(mut buf, 28u64, n_q.to_u32())
+
+    let off: u64 = HEADER_LEN
+    // 6 special function records (kinds 0..5)
+    put_u32(mut buf, off, 0u32); put_f64(mut buf, off + 24u64, 0.75); off += SPEC_STRIDE
+    put_u32(mut buf, off, 1u32); put_f64(mut buf, off + 8u64, 0.5); put_f64(mut buf, off + 16u64, 0.3); off += SPEC_STRIDE
+    put_u32(mut buf, off, 2u32); put_f64(mut buf, off + 8u64, 4.5); off += SPEC_STRIDE
+    put_u32(mut buf, off, 3u32); put_f64(mut buf, off + 8u64, 3.0); put_f64(mut buf, off + 24u64, 2.5); off += SPEC_STRIDE
+    put_u32(mut buf, off, 4u32); put_f64(mut buf, off + 8u64, 2.5); put_f64(mut buf, off + 16u64, 3.5); put_f64(mut buf, off + 24u64, 0.4); off += SPEC_STRIDE
+    put_u32(mut buf, off, 5u32); put_f64(mut buf, off + 8u64, 25.0); put_f64(mut buf, off + 16u64, 7.0); off += SPEC_STRIDE
+
+    // 11 continuous records (kinds 0..10)
+    put_u32(mut buf, off, 0u32); put_f64(mut buf, off + 8u64, 1.0); put_f64(mut buf, off + 16u64, 2.0); put_f64(mut buf, off + 32u64, 1.5); put_f64(mut buf, off + 40u64, 0.7); off += CONT_STRIDE
+    put_u32(mut buf, off, 1u32); put_f64(mut buf, off + 8u64, 0.0); put_f64(mut buf, off + 16u64, 1.5); put_f64(mut buf, off + 24u64, 5.0); put_f64(mut buf, off + 32u64, 1.1); put_f64(mut buf, off + 40u64, 0.8); off += CONT_STRIDE
+    put_u32(mut buf, off, 2u32); put_f64(mut buf, off + 8u64, 6.0); put_f64(mut buf, off + 32u64, 4.5); put_f64(mut buf, off + 40u64, 0.65); off += CONT_STRIDE
+    put_u32(mut buf, off, 3u32); put_f64(mut buf, off + 8u64, 3.0); put_f64(mut buf, off + 16u64, 1.5); put_f64(mut buf, off + 32u64, 2.0); put_f64(mut buf, off + 40u64, 0.6); off += CONT_STRIDE
+    put_u32(mut buf, off, 4u32); put_f64(mut buf, off + 8u64, 2.0); put_f64(mut buf, off + 16u64, 3.0); put_f64(mut buf, off + 32u64, 0.35); put_f64(mut buf, off + 40u64, 0.55); off += CONT_STRIDE
+    put_u32(mut buf, off, 5u32); put_f64(mut buf, off + 8u64, 1.2); put_f64(mut buf, off + 32u64, 0.8); put_f64(mut buf, off + 40u64, 0.6); off += CONT_STRIDE
+    put_u32(mut buf, off, 6u32); put_f64(mut buf, off + 8u64, 2.2); put_f64(mut buf, off + 16u64, 3.5); put_f64(mut buf, off + 32u64, 2.5); put_f64(mut buf, off + 40u64, 0.5); off += CONT_STRIDE
+    put_u32(mut buf, off, 7u32); put_f64(mut buf, off + 8u64, 0.2); put_f64(mut buf, off + 16u64, 0.8); put_f64(mut buf, off + 32u64, 1.5); put_f64(mut buf, off + 40u64, 0.6); off += CONT_STRIDE
+    put_u32(mut buf, off, 8u32); put_f64(mut buf, off + 8u64, 1.0); put_f64(mut buf, off + 16u64, 1.5); put_f64(mut buf, off + 32u64, 2.0); put_f64(mut buf, off + 40u64, 0.7); off += CONT_STRIDE
+    put_u32(mut buf, off, 9u32); put_f64(mut buf, off + 8u64, -1.0); put_f64(mut buf, off + 16u64, 2.0); put_f64(mut buf, off + 32u64, 0.5); put_f64(mut buf, off + 40u64, 0.35); off += CONT_STRIDE
+    put_u32(mut buf, off, 10u32); put_f64(mut buf, off + 8u64, 5.0); put_f64(mut buf, off + 16u64, 10.0); put_f64(mut buf, off + 32u64, 1.4); put_f64(mut buf, off + 40u64, 0.75); off += CONT_STRIDE
+
+    // 5 discrete records (kinds 0..4)
+    put_u32(mut buf, off, 0u32); put_u64(mut buf, off + 8u64, 4u64); put_f64(mut buf, off + 32u64, 5.0); put_f64(mut buf, off + 48u64, 0.6); off += DISC_STRIDE
+    put_u32(mut buf, off, 1u32); put_u64(mut buf, off + 8u64, 6u64); put_u64(mut buf, off + 16u64, 20u64); put_f64(mut buf, off + 32u64, 0.35); put_f64(mut buf, off + 48u64, 0.6); off += DISC_STRIDE
+    put_u32(mut buf, off, 2u32); put_u64(mut buf, off + 8u64, 3u64); put_f64(mut buf, off + 32u64, 0.3); put_f64(mut buf, off + 48u64, 0.6); off += DISC_STRIDE
+    put_u32(mut buf, off, 3u32); put_u64(mut buf, off + 8u64, 5u64); put_f64(mut buf, off + 32u64, 4.0); put_f64(mut buf, off + 40u64, 0.45); put_f64(mut buf, off + 48u64, 0.55); off += DISC_STRIDE
+    put_u32(mut buf, off, 4u32); put_u64(mut buf, off + 8u64, 3u64); put_u64(mut buf, off + 16u64, 40u64); put_u64(mut buf, off + 24u64, 15u64); put_f64(mut buf, off + 32u64, 10.0); put_f64(mut buf, off + 48u64, 0.55); off += DISC_STRIDE
+
+    // 2 quantiles
+    put_f64(mut buf, off, 0.25); off += 8u64
+    put_f64(mut buf, off, 0.75); off += 8u64
+
+    // 1 paired series of length 8
+    let xs_s: [f64; 8] = [10.5, 12.2, 11.8, 12.2, 14.1, 9.7, 13.3, 15.0]
+    let ys_s: [f64; 8] = [20.1, 22.4, 21.0, 23.5, 25.8, 18.9, 24.2, 27.1]
+    for i in 0u64..8u64 {
+        put_f64(mut buf, off, xs_s[i])
+        off += 8u64
+    }
+    for i in 0u64..8u64 {
+        put_f64(mut buf, off, ys_s[i])
+        off += 8u64
+    }
+
+    let sample: [u8] = buf_v.view_of()
+    let cs1: u64 = one_call(sample)
+    assert cs1 != REJECTED
+    assert run_kernel(sample, 0u32, 1u32) == cs1
+    let cs2: u64 = run_kernel(sample, 7u32, 2u32)
+    assert cs2 != REJECTED
+    assert cs2 != cs1
+}

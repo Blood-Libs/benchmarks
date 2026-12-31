@@ -1,0 +1,180 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_len_bytes(h0: u64, b: [u8]) -> u64 {
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 16u64 {
+        return REJECTED
+    }
+    // Magic "ENV1"
+    if data[0u64] != 0x45u8 || data[1u64] != 0x4Eu8 || data[2u64] != 0x56u8 || data[3u64] != 0x31u8 {
+        return REJECTED
+    }
+    let doc_count: u64 = read_u32_le(data, 4u64)
+    let expected_ok: u64 = read_u32_le(data, 8u64)
+    let expected_err: u64 = read_u32_le(data, 12u64)
+    if doc_count == 0u64 {
+        return REJECTED
+    }
+
+    // Match `dotenvy::from_read_iter` (`Options.raw()`: no BOM strip, exact 0.15.7 rules)
+    let raw_opts: dotenvy.Options = dotenvy.Options.raw()
+    let stream: dotenvy.EnvStream = dotenvy.EnvStream.with_capacity(raw_opts, 1024u64, 64u64, 4096u64)
+
+    let pos: u64 = 16u64
+    let h: u64 = FNV_OFFSET
+    let ok_entries: u64 = 0u64
+    let err_entries: u64 = 0u64
+
+    let idx: u64 = 0u64
+    while idx < doc_count {
+        if pos + 5u64 > n {
+            return REJECTED
+        }
+        let flags: u8 = data[pos]
+        if flags > 1u8 {
+            return REJECTED
+        }
+        let dlen: u64 = read_u32_le(data, pos + 1u64)
+        pos += 5u64
+        if pos + dlen > n {
+            return REJECTED
+        }
+        let doc: [u8] = data[pos..pos + dlen]
+        pos += dlen
+
+        h = mix(h, 0xD07Eu64)
+        h = mix(h, dlen)
+
+        stream.reset(raw_opts)
+        while true {
+            match try stream.next_span(doc) {
+                .Ok(.Some(sp)) => {
+                    let kb: [u8] = dotenvy.span_key_bytes(doc, sp)
+                    let vb: [u8] = stream.span_value_bytes(doc, sp)
+                    ok_entries += 1u64
+                    h = mix(h, 1u64)
+                    h = fold_len_bytes(h, kb)
+                    h = fold_len_bytes(h, vb)
+                },
+                .Ok(.None) => break,
+                .Err(.LineParse { line, pos: err_pos }) => {
+                    err_entries += 1u64
+                    h = mix(h, 2u64)
+                    let lb: [u8] = line
+                    h = fold_len_bytes(h, lb)
+                    h = mix(h, err_pos)
+                },
+                .Err(.InvalidUtf8 { .. }) => {
+                    err_entries += 1u64
+                    h = mix(h, 3u64)
+                },
+                .Err(_) => return REJECTED,
+            }
+        }
+
+        idx += 1u64
+    }
+
+    if pos != n || ok_entries != expected_ok || err_entries != expected_err {
+        return REJECTED
+    }
+
+    h = mix(h, ok_entries)
+    h = mix(h, err_entries)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+priv fn push_doc(mut out: std.bytes.Bytes, flags: u8, payload: [u8]) {
+    out.push_byte(flags)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload)
+}
+
+test "bench_kernel_smoke_dotenvy" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("ENV1")
+    b.push_u32_le(4u32) // doc_count
+    b.push_u32_le(10u32) // expected_ok: 4 + 2 + 2 + 2
+    b.push_u32_le(5u32) // expected_err: 0 + 0 + 3 + 2
+
+    // Doc 0: standard + export + inline comment + substitution (4 ok, 0 err)
+    let d0: str = "# comment\nDOTENVY_BENCH_H=api.local # inline\nexport DOTENVY_BENCH_P=8080\nDOTENVY_BENCH_U=\"https://$${DOTENVY_BENCH_H}:$${DOTENVY_BENCH_P}\"\nDOTENVY_BENCH_E=\n"
+    push_doc(mut b, 0u8, d0)
+
+    // Doc 1: CRLF multiline PEM + single-quoted literal (2 ok, 0 err)
+    let d1: str = "DOTENVY_BENCH_PEM=\"-----BEGIN KEY-----\r\n# line\r\n-----END KEY-----\"\r\nDOTENVY_BENCH_RAW='raw $$NO \\n'\r\n"
+    push_doc(mut b, 0u8, d1)
+
+    // Doc 2: malformed lines + recovery (2 ok, 3 err)
+    let d2: str = "DOTENVY_BENCH_OK1=1\n.BAD=2\nK=café\\f\nK2=hello world\nDOTENVY_BENCH_OK2=\"$${DOTENVY_BENCH_OK1}_ok\"\n"
+    push_doc(mut b, 1u8, d2)
+
+    // Doc 3: invalid UTF-8 + BOM in raw mode (2 ok, 2 err)
+    let d3: std.bytes.Bytes = std.bytes.Bytes.new()
+    d3.push_byte(0xEFu8)
+    d3.push_byte(0xBBu8)
+    d3.push_byte(0xBFu8)
+    d3.push_str("BOM_KEY=1\nDOTENVY_BENCH_X=ok\nBAD=")
+    d3.push_byte(0xFFu8)
+    d3.push_byte(0x0Au8)
+    d3.push_str("DOTENVY_BENCH_Y=$${DOTENVY_BENCH_X}\n")
+    push_doc(mut b, 1u8, d3.view_of())
+
+    let cs: u64 = one_call(b.view_of())
+    assert cs != REJECTED
+    assert run_kernel(b.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("BAD1") == REJECTED
+}

@@ -1,0 +1,24 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Pure-Rust variable-width LZW encoder & decoder (image-rs/weezl, MIT OR Apache-2.0,
+# no_std + alloc, 0 runtime dependencies, 0 host imports on wasm32-unknown-unknown).
+weezl = { version = "=0.2.1", default-features = false, features = ["alloc"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

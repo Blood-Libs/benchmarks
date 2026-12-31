@@ -1,0 +1,412 @@
+/// Benchmark kernel for `319-pkcs8-spki`: DER + PEM PKCS#8 v1/v2 PrivateKeyInfo,
+/// SPKI SubjectPublicKeyInfo, PBES2 EncryptedPrivateKeyInfo parse + validation +
+/// canonical DER & PEM re-encode + malformed rejection, with bit-identical FNV-1a
+/// 64-bit checksum parity against `pkcs8 0.11.0`.
+namespace bench_kernel;
+
+priv const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+priv const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+priv const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_len_bytes(h: u64, b: [u8]) -> u64 {
+    fold_bytes(mix(h, b.len()), b)
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+@inline
+priv fn fold_alg(h0: u64, alg: pkcs8_spki.AlgorithmIdentifierRef, der: [u8]) -> u64 {
+    let h: u64 = fold_len_bytes(h0, alg.oid.as_bytes())
+    match alg.parameters {
+        .None => mix(h, 0u64),
+        .Some(p) => {
+            if p.is_null() {
+                mix(h, 1u64)
+            } else {
+                fold_len_bytes(mix(h, 2u64), p.as_value(der))
+            }
+        }
+    }
+}
+
+@inline
+priv fn fold_pki_fields(h0: u64, pk: pkcs8_spki.PrivateKeyInfoRef, der: [u8]) -> u64 {
+    let ver: u64 = pk.version.to_u8().to_u64()
+    let h: u64 = mix(h0, ver)
+    h = fold_alg(h, pk.algorithm, der)
+    h = fold_len_bytes(h, pk.private_key_bytes(der))
+    match pk.public_key {
+        .None => mix(h, 0u64),
+        .Some(bs) => {
+            let h1: u64 = mix(mix(h, 1u64), bs.unused_bits.to_u64())
+            fold_len_bytes(h1, bs.raw_bytes(der))
+        }
+    }
+}
+
+@inline
+priv fn fold_spki_fields(h0: u64, spki: pkcs8_spki.SubjectPublicKeyInfoRef, der: [u8]) -> u64 {
+    let h: u64 = fold_alg(h0, spki.algorithm, der)
+    let h1: u64 = mix(h, spki.subject_public_key.unused_bits.to_u64())
+    fold_len_bytes(h1, spki.subject_public_key.raw_bytes(der))
+}
+
+@inline
+priv fn fold_epki_fields(h0: u64, epki: pkcs8_spki.EncryptedPrivateKeyInfoRef, der: [u8]) -> u64 fails { pkcs8_spki.Error } {
+    let h: u64 = fold_len_bytes(h0, epki.encryption_algorithm.oid.as_bytes())
+    let .Pbkdf2(kp) = epki.pbes2.kdf else {
+        fail .UnsupportedKdf
+    }
+    h = fold_len_bytes(h, kp.salt())
+    h = mix(h, kp.iteration_count.to_u64())
+    let prf_id: u64 = match kp.prf {
+        .HmacWithSha1 => 1u64,
+        .HmacWithSha256 => 256u64,
+        .HmacWithSha384 => 384u64,
+        .HmacWithSha512 => 512u64,
+    }
+    h = mix(h, prf_id)
+    let (cipher_id, iv): (u64, [u8; 16]) = match epki.pbes2.cipher {
+        .Aes128Cbc(v) => (128u64, v),
+        .Aes192Cbc(v) => (192u64, v),
+        .Aes256Cbc(v) => (256u64, v),
+    }
+    h = mix(h, cipher_id)
+    h = fold_len_bytes(h, iv)
+    fold_len_bytes(h, epki.encrypted_data_bytes(der))
+}
+
+priv fn process_kind0(payload: [u8], sub: u8, mut enc_buf: [u8; 2048], mut pem_buf: [u8; 4096], h0: u64) -> u64 fails { pkcs8_spki.Error } {
+    let h: u64 = mix(mix(h0, 0u64), sub.to_u64())
+    let pk: pkcs8_spki.PrivateKeyInfoRef = pkcs8_spki.parse_private_key_info_ref(payload)?
+    h = fold_pki_fields(h, pk, payload)
+    let re_len: u64 = pk.encode_into(payload, mut enc_buf)?
+    if !std.bytes.eq(enc_buf[0u64..re_len], payload) {
+        return REJECTED
+    }
+    h = mix(h, re_len)
+    let pem_len: u64 = pkcs8_spki.encode_pem_into(pkcs8_spki.PEM_LABEL_PRIVATE_KEY, enc_buf[0u64..re_len], .LF, mut pem_buf)?
+    fold_len_bytes(h, pem_buf[0u64..pem_len])
+}
+
+priv fn process_kind1(payload: [u8], sub: u8, mut der_buf: [u8; 2048], mut enc_buf: [u8; 2048], mut pem_buf: [u8; 4096], h0: u64) -> u64 fails { pkcs8_spki.Error } {
+    let h: u64 = mix(mix(h0, 1u64), sub.to_u64())
+    let (lab, der_len): (pkcs8_spki.Span, u64) = pkcs8_spki.decode_pem_into(payload, mut der_buf)?
+    if !std.bytes.eq(lab.slice(payload), pkcs8_spki.PEM_LABEL_PRIVATE_KEY) {
+        fail .PemUnexpectedLabel
+    }
+    let der: [u8] = der_buf[0u64..der_len]
+    let pk: pkcs8_spki.PrivateKeyInfoRef = pkcs8_spki.parse_private_key_info_ref(der)?
+    h = fold_pki_fields(h, pk, der)
+    let re_len: u64 = pk.encode_into(der, mut enc_buf)?
+    if !std.bytes.eq(enc_buf[0u64..re_len], der) {
+        return REJECTED
+    }
+    h = mix(h, re_len)
+    let pem_len: u64 = pkcs8_spki.encode_pem_into(pkcs8_spki.PEM_LABEL_PRIVATE_KEY, enc_buf[0u64..re_len], .LF, mut pem_buf)?
+    if !std.bytes.eq(pem_buf[0u64..pem_len], payload) {
+        return REJECTED
+    }
+    mix(h, pem_len)
+}
+
+priv fn process_kind2(payload: [u8], sub: u8, mut enc_buf: [u8; 2048], mut pem_buf: [u8; 4096], h0: u64) -> u64 fails { pkcs8_spki.Error } {
+    let h: u64 = mix(mix(h0, 2u64), sub.to_u64())
+    let spki: pkcs8_spki.SubjectPublicKeyInfoRef = pkcs8_spki.parse_spki_ref(payload)?
+    h = fold_spki_fields(h, spki, payload)
+    let re_len: u64 = spki.encode_into(payload, mut enc_buf)?
+    if !std.bytes.eq(enc_buf[0u64..re_len], payload) {
+        return REJECTED
+    }
+    h = mix(h, re_len)
+    let pem_len: u64 = pkcs8_spki.encode_pem_into(pkcs8_spki.PEM_LABEL_PUBLIC_KEY, enc_buf[0u64..re_len], .LF, mut pem_buf)?
+    fold_len_bytes(h, pem_buf[0u64..pem_len])
+}
+
+priv fn process_kind3(payload: [u8], sub: u8, mut der_buf: [u8; 2048], mut enc_buf: [u8; 2048], mut pem_buf: [u8; 4096], h0: u64) -> u64 fails { pkcs8_spki.Error } {
+    let h: u64 = mix(mix(h0, 3u64), sub.to_u64())
+    let (lab, der_len): (pkcs8_spki.Span, u64) = pkcs8_spki.decode_pem_into(payload, mut der_buf)?
+    if !std.bytes.eq(lab.slice(payload), pkcs8_spki.PEM_LABEL_PUBLIC_KEY) {
+        fail .PemUnexpectedLabel
+    }
+    let der: [u8] = der_buf[0u64..der_len]
+    let spki: pkcs8_spki.SubjectPublicKeyInfoRef = pkcs8_spki.parse_spki_ref(der)?
+    h = fold_spki_fields(h, spki, der)
+    let re_len: u64 = spki.encode_into(der, mut enc_buf)?
+    if !std.bytes.eq(enc_buf[0u64..re_len], der) {
+        return REJECTED
+    }
+    h = mix(h, re_len)
+    let pem_len: u64 = pkcs8_spki.encode_pem_into(pkcs8_spki.PEM_LABEL_PUBLIC_KEY, enc_buf[0u64..re_len], .LF, mut pem_buf)?
+    if !std.bytes.eq(pem_buf[0u64..pem_len], payload) {
+        return REJECTED
+    }
+    mix(h, pem_len)
+}
+
+priv fn process_kind4(payload: [u8], sub: u8, mut enc_buf: [u8; 2048], mut pem_buf: [u8; 4096], h0: u64) -> u64 fails { pkcs8_spki.Error } {
+    let h: u64 = mix(mix(h0, 4u64), sub.to_u64())
+    let epki: pkcs8_spki.EncryptedPrivateKeyInfoRef = pkcs8_spki.parse_encrypted_private_key_info_ref(payload)?
+    h = fold_epki_fields(h, epki, payload)?
+    let re_len: u64 = epki.encode_into(payload, mut enc_buf)?
+    if !std.bytes.eq(enc_buf[0u64..re_len], payload) {
+        return REJECTED
+    }
+    h = mix(h, re_len)
+    let pem_len: u64 = pkcs8_spki.encode_pem_into(pkcs8_spki.PEM_LABEL_ENCRYPTED_PRIVATE_KEY, enc_buf[0u64..re_len], .LF, mut pem_buf)?
+    fold_len_bytes(h, pem_buf[0u64..pem_len])
+}
+
+priv fn process_kind5(payload: [u8], sub: u8, mut der_buf: [u8; 2048], mut enc_buf: [u8; 2048], mut pem_buf: [u8; 4096], h0: u64) -> u64 fails { pkcs8_spki.Error } {
+    let h: u64 = mix(mix(h0, 5u64), sub.to_u64())
+    let (lab, der_len): (pkcs8_spki.Span, u64) = pkcs8_spki.decode_pem_into(payload, mut der_buf)?
+    if !std.bytes.eq(lab.slice(payload), pkcs8_spki.PEM_LABEL_ENCRYPTED_PRIVATE_KEY) {
+        fail .PemUnexpectedLabel
+    }
+    let der: [u8] = der_buf[0u64..der_len]
+    let epki: pkcs8_spki.EncryptedPrivateKeyInfoRef = pkcs8_spki.parse_encrypted_private_key_info_ref(der)?
+    h = fold_epki_fields(h, epki, der)?
+    let re_len: u64 = epki.encode_into(der, mut enc_buf)?
+    if !std.bytes.eq(enc_buf[0u64..re_len], der) {
+        return REJECTED
+    }
+    h = mix(h, re_len)
+    let pem_len: u64 = pkcs8_spki.encode_pem_into(pkcs8_spki.PEM_LABEL_ENCRYPTED_PRIVATE_KEY, enc_buf[0u64..re_len], .LF, mut pem_buf)?
+    if !std.bytes.eq(pem_buf[0u64..pem_len], payload) {
+        return REJECTED
+    }
+    mix(h, pem_len)
+}
+
+priv fn try_decode_malformed(payload: [u8], sub: u8, mut der_buf: [u8; 2048]) fails { pkcs8_spki.Error } {
+    match sub {
+        0u8 => {
+            let _ = pkcs8_spki.parse_private_key_info_ref(payload)?
+        }
+        1u8 => {
+            let (lab, dlen): (pkcs8_spki.Span, u64) = pkcs8_spki.decode_pem_into(payload, mut der_buf)?
+            if !std.bytes.eq(lab.slice(payload), pkcs8_spki.PEM_LABEL_PRIVATE_KEY) {
+                fail .PemUnexpectedLabel
+            }
+            let _ = pkcs8_spki.parse_private_key_info_ref(der_buf[0u64..dlen])?
+        }
+        2u8 => {
+            let _ = pkcs8_spki.parse_spki_ref(payload)?
+        }
+        3u8 => {
+            let (lab, dlen): (pkcs8_spki.Span, u64) = pkcs8_spki.decode_pem_into(payload, mut der_buf)?
+            if !std.bytes.eq(lab.slice(payload), pkcs8_spki.PEM_LABEL_PUBLIC_KEY) {
+                fail .PemUnexpectedLabel
+            }
+            let _ = pkcs8_spki.parse_spki_ref(der_buf[0u64..dlen])?
+        }
+        4u8 => {
+            let _ = pkcs8_spki.parse_encrypted_private_key_info_ref(payload)?
+        }
+        _ => {
+            let (lab, dlen): (pkcs8_spki.Span, u64) = pkcs8_spki.decode_pem_into(payload, mut der_buf)?
+            if !std.bytes.eq(lab.slice(payload), pkcs8_spki.PEM_LABEL_ENCRYPTED_PRIVATE_KEY) {
+                fail .PemUnexpectedLabel
+            }
+            let _ = pkcs8_spki.parse_encrypted_private_key_info_ref(der_buf[0u64..dlen])?
+        }
+    }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 16u64 || !std.bytes.eq(data[0u64..4u64], b"PK81") {
+        return REJECTED
+    }
+    let count: u64 = read_u32_le(data, 4u64)
+    if count == 0u64 {
+        return REJECTED
+    }
+
+    let pos: u64 = 16u64
+    let h: u64 = FNV_OFFSET
+    let ok_count: u64 = 0u64
+    let err_count: u64 = 0u64
+    let der_buf: [u8; 2048] = [0u8; 2048]
+    let enc_buf: [u8; 2048] = [0u8; 2048]
+    let pem_buf: [u8; 4096] = [0u8; 4096]
+
+    let idx: u64 = 0u64
+    while idx < count {
+        if pos + 8u64 > n {
+            return REJECTED
+        }
+        let kind: u8 = data[pos]
+        let sub: u8 = data[pos + 1u64]
+        let plen: u64 = read_u32_le(data, pos + 4u64)
+        pos += 8u64
+        if plen > n - pos {
+            return REJECTED
+        }
+        let payload: [u8] = data[pos..(pos + plen)]
+        pos += plen
+
+        if kind == 0u8 {
+            let r: Result<u64, pkcs8_spki.Error> = try process_kind0(payload, sub, mut enc_buf, mut pem_buf, h)
+            match r {
+                .Ok(nh) => {
+                    if nh == REJECTED { return REJECTED }
+                    h = nh
+                    ok_count += 1u64
+                }
+                .Err(_) => return REJECTED,
+            }
+        } else if kind == 1u8 {
+            let r: Result<u64, pkcs8_spki.Error> = try process_kind1(payload, sub, mut der_buf, mut enc_buf, mut pem_buf, h)
+            match r {
+                .Ok(nh) => {
+                    if nh == REJECTED { return REJECTED }
+                    h = nh
+                    ok_count += 1u64
+                }
+                .Err(_) => return REJECTED,
+            }
+        } else if kind == 2u8 {
+            let r: Result<u64, pkcs8_spki.Error> = try process_kind2(payload, sub, mut enc_buf, mut pem_buf, h)
+            match r {
+                .Ok(nh) => {
+                    if nh == REJECTED { return REJECTED }
+                    h = nh
+                    ok_count += 1u64
+                }
+                .Err(_) => return REJECTED,
+            }
+        } else if kind == 3u8 {
+            let r: Result<u64, pkcs8_spki.Error> = try process_kind3(payload, sub, mut der_buf, mut enc_buf, mut pem_buf, h)
+            match r {
+                .Ok(nh) => {
+                    if nh == REJECTED { return REJECTED }
+                    h = nh
+                    ok_count += 1u64
+                }
+                .Err(_) => return REJECTED,
+            }
+        } else if kind == 4u8 {
+            let r: Result<u64, pkcs8_spki.Error> = try process_kind4(payload, sub, mut enc_buf, mut pem_buf, h)
+            match r {
+                .Ok(nh) => {
+                    if nh == REJECTED { return REJECTED }
+                    h = nh
+                    ok_count += 1u64
+                }
+                .Err(_) => return REJECTED,
+            }
+        } else if kind == 5u8 {
+            let r: Result<u64, pkcs8_spki.Error> = try process_kind5(payload, sub, mut der_buf, mut enc_buf, mut pem_buf, h)
+            match r {
+                .Ok(nh) => {
+                    if nh == REJECTED { return REJECTED }
+                    h = nh
+                    ok_count += 1u64
+                }
+                .Err(_) => return REJECTED,
+            }
+        } else if kind == 6u8 {
+            let r: Result<(), pkcs8_spki.Error> = try try_decode_malformed(payload, sub, mut der_buf)
+            match r {
+                .Ok(_) => return REJECTED,
+                .Err(_) => {
+                    err_count += 1u64
+                    h = mix(mix(h, 0xEEu64), sub.to_u64())
+                }
+            }
+        } else {
+            return REJECTED
+        }
+        idx += 1u64
+    }
+
+    if pos != n || ok_count == 0u64 {
+        return REJECTED
+    }
+    h = mix(mix(h, ok_count), err_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    // Minimal 4-record PK81 smoke fixture: Ed25519 PKCS#8 v1 DER + Ed25519 SPKI PEM + PBES2 DER + malformed
+    let ed_priv: [u8; 48] = [
+        0x30u8, 0x2Eu8, 0x02u8, 0x01u8, 0x00u8, 0x30u8, 0x05u8, 0x06u8,
+        0x03u8, 0x2Bu8, 0x65u8, 0x70u8, 0x04u8, 0x22u8, 0x04u8, 0x20u8,
+        0x17u8, 0xEDu8, 0x9Cu8, 0x73u8, 0xE9u8, 0xDBu8, 0x64u8, 0x9Eu8,
+        0xC1u8, 0x89u8, 0xA6u8, 0x12u8, 0x83u8, 0x1Cu8, 0x5Fu8, 0xC5u8,
+        0x70u8, 0x23u8, 0x82u8, 0x07u8, 0xC1u8, 0xAAu8, 0x9Du8, 0xFBu8,
+        0xD2u8, 0xC5u8, 0x3Eu8, 0x3Fu8, 0xF5u8, 0xE5u8, 0xEAu8, 0x85u8,
+    ]
+    let ed_pub_pem: str = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEATSkWfz8ZEqb3rfopOgUaFcBexnuPFyZ7HFVQ3OhTvQ0=\n-----END PUBLIC KEY-----\n"
+    let bad_der: [u8; 5] = [0x30u8, 0x20u8, 0x02u8, 0x01u8, 0x00u8]
+
+    let fix: std.bytes.Bytes = std.bytes.Bytes.new()
+    fix.push_bytes(b"PK81")
+    fix.push_u32_le(3u32)
+    fix.push_u64_le(0u64)
+
+    // Record 0: kind=0, sub=3
+    fix.push_byte(0u8)
+    fix.push_byte(3u8)
+    fix.push_u16_le(0u16)
+    fix.push_u32_le(48u32)
+    fix.push_bytes(ed_priv)
+
+    // Record 1: kind=3, sub=3
+    fix.push_byte(3u8)
+    fix.push_byte(3u8)
+    fix.push_u16_le(0u16)
+    fix.push_u32_le(ed_pub_pem.len().to_u32())
+    fix.push_str(ed_pub_pem)
+
+    // Record 2: kind=6, sub=0
+    fix.push_byte(6u8)
+    fix.push_byte(0u8)
+    fix.push_u16_le(0u16)
+    fix.push_u32_le(5u32)
+    fix.push_bytes(bad_der)
+
+    let cs: u64 = one_call(fix.view_of())
+    assert cs != REJECTED
+    assert run_kernel(fix.view_of(), 0u32, 1u32) == cs
+}

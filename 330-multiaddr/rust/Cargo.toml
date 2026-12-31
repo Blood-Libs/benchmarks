@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Upstream `multiaddr 0.19.1` (`multiformats/rust-multiaddr`, MIT).
+# `default-features = false` disables optional `url` (avoiding ICU tables) while keeping
+# 100% of `Multiaddr`, `Protocol`, `Onion3Addr`, `PeerId`, and `multihash`.
+# Compiles 100% freestanding on `wasm32-unknown-unknown` with 0 host imports.
+multiaddr = { version = "=0.19.1", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

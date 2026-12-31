@@ -1,0 +1,225 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn read_u16_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64() | (data[off + 1u64].to_u64() << 8u64)
+}
+
+@inline(always)
+priv fn salt_eq(a: [u8; 16], b: [u8; 16]) -> bool {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 8u64 {
+        return REJECTED
+    }
+    if data[0u64] != 0x42u8
+        || data[1u64] != 0x43u8
+        || data[2u64] != 0x52u8
+        || data[3u64] != 0x31u8
+    {
+        return REJECTED
+    }
+
+    let job_count: u64 = read_u16_le(data, 4u64)
+    let bad_count: u64 = read_u16_le(data, 6u64)
+    let pos: u64 = 8u64
+    let h: u64 = FNV_OFFSET
+    let verified_ok: u64 = 0u64
+    let verified_bad: u64 = 0u64
+    let invalid_rejected: u64 = 0u64
+    let mcf_buf: [u8; 60] = [0u8; 60]
+
+    let j: u64 = 0u64
+    while j < job_count {
+        if pos + 20u64 > n {
+            return REJECTED
+        }
+        let cost: u32 = data[pos].to_u32()
+        let ver_kind: u8 = data[pos + 1u64]
+        let pw_len: u64 = data[pos + 2u64].to_u64()
+        let wrong_len: u64 = data[pos + 3u64].to_u64()
+        pos += 4u64
+
+        let version: bcrypt.Version = match ver_kind {
+            0u8 => .TwoA,
+            1u8 => .TwoB,
+            2u8 => .TwoX,
+            3u8 => .TwoY,
+            _ => return REJECTED,
+        }
+
+        let salt: [u8; 16] = [0u8; 16]
+        let si: u64 = 0u64
+        while si < 16u64 {
+            salt[si] = data[pos + si]
+            si += 1u64
+        }
+        pos += 16u64
+
+        if pos + pw_len + wrong_len > n {
+            return REJECTED
+        }
+        let pw: [u8] = data[pos..pos + pw_len]
+        pos += pw_len
+        let wrong_pw: [u8] = data[pos..pos + wrong_len]
+        pos += wrong_len
+
+        // 1. Hash password with fixed salt and format 60-byte MCF string on the stack
+        let .Ok(mcf_len) = try bcrypt.hash_with_salt_into(pw, cost, salt, version, mut mcf_buf) else {
+            return REJECTED
+        }
+        if mcf_len != 60u64 {
+            return REJECTED
+        }
+        h = mix(h, cost.to_u64())
+        h = mix(h, ver_kind.to_u64())
+        h = fold_bytes(h, mcf_buf)
+
+        // 2. Parse MCF back into HashParts and verify cost & raw salt roundtrip
+        let .Ok(parsed) = try bcrypt.HashParts.from_bytes(mcf_buf) else {
+            return REJECTED
+        }
+        if parsed.get_cost() != cost || !salt_eq(parsed.get_salt_raw(), salt) {
+            return REJECTED
+        }
+        h = mix(h, parsed.get_cost().to_u64())
+        h = fold_bytes(h, parsed.get_salt_raw())
+
+        // 3. Verify matching password (constant-time digest check -> true)
+        match try bcrypt.verify_bytes(pw, mcf_buf) {
+            .Ok(true) => {
+                verified_ok += 1u64
+                h = mix(h, 1u64)
+            },
+            _ => return REJECTED,
+        }
+
+        // 4. Verify 1-byte-mismatched password (constant-time digest check -> false)
+        match try bcrypt.verify_bytes(wrong_pw, mcf_buf) {
+            .Ok(false) => {
+                verified_bad += 1u64
+                h = mix(h, 0u64)
+            },
+            _ => return REJECTED,
+        }
+
+        j += 1u64
+    }
+
+    // 5. Malformed MCF hash rejection checks
+    let b: u64 = 0u64
+    while b < bad_count {
+        if pos + 2u64 > n {
+            return REJECTED
+        }
+        let bad_len: u64 = read_u16_le(data, pos)
+        pos += 2u64
+        if pos + bad_len > n {
+            return REJECTED
+        }
+        let bad_bytes: [u8] = data[pos..pos + bad_len]
+        pos += bad_len
+
+        if (try bcrypt.verify_bytes("password", bad_bytes)).is_ok() {
+            return REJECTED
+        }
+        invalid_rejected += 1u64
+        h = mix(h, 0xbad1u64)
+        h = mix(h, bad_len)
+        b += 1u64
+    }
+
+    if pos != n {
+        return REJECTED
+    }
+    h = mix(h, job_count)
+    h = mix(h, verified_ok)
+    h = mix(h, verified_bad)
+    h = mix(h, invalid_rejected)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+test "bench_kernel_smoke_matches_independent_oracle" {
+    // Minimal 1-job + 2-bad-hash "BCR1" bundle identical to Job 0 + BAD_HASHES[0..2] in gen_fixture.mjs
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("BCR1")
+    b.push_u16_le(1u16)
+    b.push_u16_le(2u16)
+
+    let pw: str = "correctbatteryhorsestapler"
+    let wrong: str = "correctbatteryhorsestaples"
+    b.push_byte(4u8) // cost = 4
+    b.push_byte(1u8) // Version.TwoB
+    b.push_byte(pw.len().to_u8())
+    b.push_byte(wrong.len().to_u8())
+
+    let salt: [u8; 16] = [
+        0xd3u8, 0x0au8, 0x96u8, 0x41u8, 0x01u8, 0x0fu8, 0x2au8, 0xd7u8,
+        0x5bu8, 0xf5u8, 0x16u8, 0xfbu8, 0x89u8, 0xbcu8, 0xccu8, 0xc6u8,
+    ]
+    b.push_bytes(salt)
+    b.push_str(pw)
+    b.push_str(wrong)
+
+    let bad0: str = r"$2y$12$L6Bc/AlTQHyd9lGEZyOFLPHNgyxeEPfgYfBCVxJ7JIlwxyVU3u"
+    b.push_u16_le(bad0.len().to_u16())
+    b.push_str(bad0)
+    let bad1: str = r"!2y$12$L6Bc/AlTQHyd9liGgGEZyOFLPHNgyxeEPfgYfBCVxJ7JIlwxyVU3u"
+    b.push_u16_le(bad1.len().to_u16())
+    b.push_str(bad1)
+
+    let cs: u64 = one_call(b.view_of())
+    assert cs != REJECTED
+    // Independent pure-JS Eksblowfish oracle verified checksum for 1-job smoke bundle:
+    assert cs == 0x646a_2f9c_d5f5_5c79u64
+    assert run_kernel(b.view_of(), 0u32, 1u32) == cs
+}

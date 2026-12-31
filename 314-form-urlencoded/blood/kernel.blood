@@ -1,0 +1,171 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_len_bytes(h0: u64, b: [u8]) -> u64 {
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+@inline(always)
+priv fn read_u16_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u16_le(data, at).to_u64()
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { form_urlencoded.FormError } {
+    let n: u64 = data.len()
+    if n < 16u64 {
+        return REJECTED
+    }
+    // Header magic "FURL"
+    if data[0u64] != 0x46u8 || data[1u64] != 0x55u8 || data[2u64] != 0x52u8 || data[3u64] != 0x4Cu8 {
+        return REJECTED
+    }
+    let count: u64 = read_u32_le(data, 4u64)
+    let expected_pairs: u64 = read_u32_le(data, 8u64)
+    let expected_out_bytes: u64 = read_u32_le(data, 12u64)
+    if count == 0u64 {
+        return REJECTED
+    }
+
+    let pos: u64 = 16u64
+    let h: u64 = FNV_OFFSET
+    let total_pairs: u64 = 0u64
+    let total_out_bytes: u64 = 0u64
+
+    // Reusable stack scratch buffers — 0 heap allocations across all 1,500 records!
+    let kbuf: [u8; 512] = [0u8; 512]
+    let vbuf: [u8; 512] = [0u8; 512]
+    let ser_buf: [u8; 4096] = [0u8; 4096]
+
+    let idx: u64 = 0u64
+    while idx < count {
+        if pos + 2u64 > n {
+            return REJECTED
+        }
+        let rlen: u64 = read_u16_le(data, pos)
+        pos += 2u64
+        if pos + rlen > n {
+            return REJECTED
+        }
+        let rec_start: u64 = pos
+        let rec_end: u64 = pos + rlen
+        pos = rec_end
+
+        let cur: form_urlencoded.ParseBytes = form_urlencoded.parse_bytes_range(rec_start, rec_end)
+        let ser: form_urlencoded.SerializerInto = form_urlencoded.SerializerInto.new()
+        let pair_count: u64 = 0u64
+
+        while cur.next_into(data, mut kbuf, mut vbuf)? is .Some(lens) {
+            total_pairs += 1u64
+            pair_count += 1u64
+            let ksl: [u8] = kbuf[0u64..lens.key_len]
+            let vsl: [u8] = vbuf[0u64..lens.value_len]
+            h = fold_len_bytes(h, ksl)
+            h = fold_len_bytes(h, vsl)
+            ser.append_pair(mut ser_buf, ksl, vsl)?
+        }
+
+        let out_len: u64 = ser.len()
+        total_out_bytes += out_len
+        h = mix(h, pair_count)
+        h = fold_len_bytes(h, ser_buf[0u64..out_len])
+
+        idx += 1u64
+    }
+
+    if pos != n || total_pairs != expected_pairs || total_out_bytes != expected_out_bytes {
+        return REJECTED
+    }
+
+    h = mix(h, total_pairs)
+    h = mix(h, total_out_bytes)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        form_urlencoded.FormError.BufferTooSmall { .. } => REJECTED,
+        form_urlencoded.FormError.AlreadyFinished => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+priv fn push_rec(mut out: std.bytes.Bytes, raw: [u8]) {
+    out.push_u16_le(raw.len().to_u16())
+    out.push_bytes(raw)
+}
+
+test "bench_kernel_smoke_zero_alloc_form_urlencoded" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("FURL")
+    b.push_u32_le(4u32)  // count
+    b.push_u32_le(11u32) // expected_pairs (2 + 4 + 2 + 3)
+    // Re-serialized lengths:
+    // rec0: "foo=bar+%26+baz&saison=%C3%89t%C3%A9%2Bhiver" -> 44
+    // rec1: "a=1&b=2&flag=&=empty" -> 20
+    // rec2: "bad=%EF%BF%BD%EF%BF%BD&trunc=%EF%BF%BDA" -> 39
+    // rec3: "pct=%252&dbl=%25+&hex=%25GG" -> 27
+    // total = 44 + 20 + 39 + 27 = 130
+    b.push_u32_le(130u32)
+
+    push_rec(mut b, "foo=bar+%26+baz&saison=%C3%89t%C3%A9%2Bhiver")
+    push_rec(mut b, "&&a=1&&b=2&flag&=empty&")
+    push_rec(mut b, "bad=%FE%FF&trunc=%E0%A0A")
+    push_rec(mut b, "pct=%2&dbl=%%20&hex=%GG")
+
+    let cs: u64 = zero_alloc_one_call(b.view_of())
+    assert cs != REJECTED
+    assert run_kernel(b.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("BAD1") == REJECTED
+}
