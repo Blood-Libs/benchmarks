@@ -1,0 +1,259 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, bytes: [u8]) -> u64 {
+    let h: u64 = h0
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        h = (h ^ bytes[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], pos: u64) -> u64 {
+    let b0: u64 = data[pos].to_u64()
+    let b1: u64 = data[pos + 1u64].to_u64()
+    let b2: u64 = data[pos + 2u64].to_u64()
+    let b3: u64 = data[pos + 3u64].to_u64()
+    b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)
+}
+
+@inline(always)
+priv fn read_u16_le(data: [u8], pos: u64) -> u64 {
+    let b0: u64 = data[pos].to_u64()
+    let b1: u64 = data[pos + 1u64].to_u64()
+    b0 | (b1 << 8u64)
+}
+
+@overflow(wrap)
+priv fn query_all_hosts(
+    list: public_suffix.List,
+    data: [u8],
+    start_pos: u64,
+    query_count: u64,
+) -> u64 {
+    let n: u64 = data.len()
+    let pos: u64 = start_pos
+    let h: u64 = FNV_OFFSET
+    let valid_count: u64 = 0u64
+    let known_count: u64 = 0u64
+    let icann_count: u64 = 0u64
+    let private_count: u64 = 0u64
+    let domain_count: u64 = 0u64
+
+    let qi: u64 = 0u64
+    while qi < query_count {
+        if pos + 2u64 > n {
+            return REJECTED
+        }
+        let hlen: u64 = read_u16_le(data, pos)
+        pos += 2u64
+        if pos + hlen > n {
+            return REJECTED
+        }
+        let host: [u8] = data[pos..(pos + hlen)]
+        pos += hlen
+
+        if list.suffix(host) is .Some(s) {
+            valid_count += 1u64
+            let known_bit: u64 = if s.is_known() {
+                known_count += 1u64
+                1u64
+            } else {
+                0u64
+            }
+            let sec_code: u64 = match s.typ() {
+                .None => 0u64,
+                .Some(.Icann) => {
+                    icann_count += 1u64
+                    1u64
+                },
+                .Some(.Private) => {
+                    private_count += 1u64
+                    2u64
+                },
+            }
+            let fqdn_bit: u64 = if s.is_fqdn() { 1u64 } else { 0u64 }
+            let flags: u64 = (known_bit << 4u64) | (sec_code << 1u64) | fqdn_bit
+            let sb: [u8] = s.as_bytes()
+            h = mix(h, 1u64)
+            h = mix(h, flags)
+            h = mix(h, sb.len())
+            h = fold_bytes(h, sb)
+        } else {
+            h = mix(h, 0u64)
+        }
+
+        if list.domain(host) is .Some(d) {
+            domain_count += 1u64
+            let db: [u8] = d.as_bytes()
+            h = mix(h, 1u64)
+            h = mix(h, db.len())
+            h = fold_bytes(h, db)
+        } else {
+            h = mix(h, 0u64)
+        }
+
+        qi += 1u64
+    }
+
+    if pos != n {
+        return REJECTED
+    }
+
+    h = mix(h, query_count)
+    h = mix(h, valid_count)
+    h = mix(h, known_count)
+    h = mix(h, icann_count)
+    h = mix(h, private_count)
+    h = mix(h, domain_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { public_suffix.PslError } {
+    let n: u64 = data.len()
+    if n < 12u64 {
+        fail public_suffix.PslError.InvalidList
+    }
+    if data[0u64] != 0x50u8
+        || data[1u64] != 0x53u8
+        || data[2u64] != 0x4Cu8
+        || data[3u64] != 0x31u8
+    {
+        fail public_suffix.PslError.InvalidList
+    }
+
+    let pos: u64 = 4u64
+    let psl_len: u64 = read_u32_le(data, pos)
+    pos += 4u64
+    if psl_len == 0u64 || pos + psl_len + 4u64 > n {
+        fail public_suffix.PslError.InvalidList
+    }
+    let psl_bytes: [u8] = data[pos..(pos + psl_len)]
+    pos += psl_len
+
+    let query_count: u64 = read_u32_le(data, pos)
+    pos += 4u64
+    if query_count == 0u64 {
+        fail public_suffix.PslError.InvalidList
+    }
+
+    let list: public_suffix.List = public_suffix.List.parse(psl_bytes)?
+    query_all_hosts(list, data, pos, query_count)
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        public_suffix.PslError.EmptyLabel { .. }
+        | public_suffix.PslError.ExceptionAtFirstLabel { .. }
+        | public_suffix.PslError.InvalidList
+        | public_suffix.PslError.InvalidRule { .. }
+        | public_suffix.PslError.ListNotUtf8Encoded { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_query_phase(
+    list: public_suffix.List,
+    data: [u8],
+    start_pos: u64,
+    query_count: u64,
+) -> u64 {
+    query_all_hosts(list, data, start_pos, query_count)
+}
+
+priv fn push_u32_le(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((v & 0xFFu64).to_u8())
+    out.push_byte(((v >> 8u64) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 16u64) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 24u64) & 0xFFu64).to_u8())
+}
+
+priv fn push_u16_le(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((v & 0xFFu64).to_u8())
+    out.push_byte(((v >> 8u64) & 0xFFu64).to_u8())
+}
+
+test "bench_kernel_smoke_public_suffix" {
+    let psl: str = """
+// ===BEGIN ICANN DOMAINS===
+com
+co.uk
+jp
+*.kobe.jp
+!city.kobe.jp
+*.ck
+!www.ck
+// ===END ICANN DOMAINS===
+// ===BEGIN PRIVATE DOMAINS===
+github.io
+*.compute.amazonaws.com
+// ===END PRIVATE DOMAINS===
+"""
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("PSL1")
+    push_u32_le(mut b, psl.len())
+    b.push_str(psl)
+    let hosts: [str; 10] = [
+        "WWW.Example.CO.UK.",
+        "alice.github.io",
+        "ec2.us-east-1.compute.amazonaws.com",
+        "www.city.kobe.jp",
+        "b.c.kobe.jp",
+        "www.ck",
+        "a.b.test.ck",
+        "example.unlistedtld",
+        ".example.com",
+        "a..b",
+    ]
+    push_u32_le(mut b, 10u64)
+    let i: u64 = 0u64
+    while i < 10u64 {
+        push_u16_le(mut b, hosts[i].len())
+        b.push_str(hosts[i])
+        i += 1u64
+    }
+
+    let cs: u64 = one_call(b.view_of())
+    assert cs != REJECTED
+    assert run_kernel(b.view_of(), 0u32, 1u32) == cs
+
+    let list: public_suffix.List = public_suffix.List.parse_str(psl)?
+    let q_start: u64 = 12u64 + psl.len()
+    assert zero_alloc_query_phase(list, b.view_of(), q_start, 10u64) == cs
+
+    assert one_call([]) == REJECTED
+    assert one_call("BAD1xxxxxxxxxxxx") == REJECTED
+}

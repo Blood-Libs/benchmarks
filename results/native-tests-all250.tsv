@@ -245,3 +245,7 @@ repo	exit_code	elapsed_s	summary
 244-magic-infer	0	0.86	ok listed=0 picked=44 executed=44 passed=44 failed=0 skipped=0 refused=0
 245-resolv-conf	0	2.54	ok listed=0 picked=44 executed=44 passed=44 failed=0 skipped=0 refused=0
 246-cobs-framing	0	0.83	ok listed=0 picked=50 executed=50 passed=50 failed=0 skipped=0 refused=0
+247-public-suffix	0	0.88	ok listed=0 picked=51 executed=51 passed=51 failed=0 skipped=0 refused=0
+248-oci-spec	0	1.23	ok listed=0 picked=48 executed=48 passed=48 failed=0 skipped=0 refused=0
+249-git-mailmap	0	0.97	ok listed=0 picked=42 executed=42 passed=42 failed=0 skipped=0 refused=0
+250-proguard-map	0	1.14	ok listed=0 picked=47 executed=47 passed=47 failed=0 skipped=0 refused=0

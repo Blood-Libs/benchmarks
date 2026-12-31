@@ -1,0 +1,29 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official upstream Rust Git `.mailmap` crate (`GitoxideLabs/gitoxide`,
+# `gix-mailmap 0.36.2`, MIT OR Apache-2.0, 13.9M+ downloads on crates.io).
+# `gix-mailmap` + `gix-actor` declare `wasm32-unknown-unknown` in
+# `[package.metadata.qa.wasm]`, and in-memory `Snapshot::from_bytes` +
+# `Snapshot::try_resolve_ref` performs zero OS/FS/clock/RNG syscalls ->
+# compiles freestanding to `wasm32-unknown-unknown` with 0 host imports.
+gix-mailmap = { version = "0.36.2", default-features = false }
+gix-actor = "0.45.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

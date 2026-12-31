@@ -1,0 +1,87 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { oci_spec.OciError } {
+    oci_spec.fold_oci_bundle(data)?
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        oci_spec.OciError.EmptyInput
+        | oci_spec.OciError.InvalidUtf8 { .. }
+        | oci_spec.OciError.UnexpectedEof { .. }
+        | oci_spec.OciError.InvalidJson { .. }
+        | oci_spec.OciError.InvalidEscape { .. }
+        | oci_spec.OciError.InvalidNumber { .. }
+        | oci_spec.OciError.TrailingData { .. }
+        | oci_spec.OciError.DepthLimitExceeded { .. }
+        | oci_spec.OciError.StringLimitExceeded { .. }
+        | oci_spec.OciError.ArrayLimitExceeded { .. }
+        | oci_spec.OciError.MissingRequiredField { .. }
+        | oci_spec.OciError.InvalidDigest { .. }
+        | oci_spec.OciError.InvalidRepositoryName { .. }
+        | oci_spec.OciError.InvalidTagReference { .. }
+        | oci_spec.OciError.InvalidReference { .. }
+        | oci_spec.OciError.InvalidCapability { .. }
+        | oci_spec.OciError.InvalidNamespace { .. }
+        | oci_spec.OciError.InvalidRlimit { .. }
+        | oci_spec.OciError.InvalidErrorCode { .. }
+        | oci_spec.OciError.InvalidBundle { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+pub fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_oci_spec" {
+    let j1: str = r#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:e692418e4cbaf90ca69d05a66403747baa33ee08806650b51fab815ad7fc331f","size":7143,"platform":{"architecture":"amd64","os":"linux"}}]}"#
+    let j2: str = r#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:b5b2b2c507a0944348e0303114d8d93aaaa081732b86451d9bce1f432a537bc7","size":7023},"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar+zstd","digest":"sha256:9834876dcfb05cb167a5c24953eba58c4ac89b1adf57f28f2f9d09af107ee8f0","size":32654}]}"#
+    let j3: str = r#"{"created":"2026-04-16T12:00:00Z","architecture":"amd64","os":"linux","config":{"User":"1000:1000","ExposedPorts":{"8080/tcp":{}},"Env":["PATH=/usr/bin"],"Labels":{"org.opencontainers.image.version":"1.0"}},"rootfs":{"type":"layers","diff_ids":["sha256:c6f988f4874bb0add23a778f753c65efe992244e148a1d2ec2a8b664fb66bbd1"]}}"#
+    let j4: str = r#"{"ociVersion":"1.2.0","hostname":"svc-01","root":{"path":"rootfs","readonly":true},"process":{"terminal":false,"user":{"uid":1000,"gid":1000},"args":["/bin/app"],"cwd":"/app","capabilities":{"bounding":["CAP_NET_BIND_SERVICE"]},"rlimits":[{"type":"RLIMIT_NOFILE","hard":65536,"soft":16384}]},"mounts":[{"destination":"/proc","type":"proc","source":"proc"}],"linux":{"namespaces":[{"type":"pid"},{"type":"network"}],"resources":{"memory":{"limit":536870912},"cpu":{"shares":1024},"pids":{"limit":2048}}}}"#
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    let b1: [u8] = j1
+    buf.push_byte(1u8)
+    buf.push_u32_le(b1.len().to_u32())
+    buf.push_bytes(b1)
+    let b2: [u8] = j2
+    buf.push_byte(2u8)
+    buf.push_u32_le(b2.len().to_u32())
+    buf.push_bytes(b2)
+    let b3: [u8] = j3
+    buf.push_byte(3u8)
+    buf.push_u32_le(b3.len().to_u32())
+    buf.push_bytes(b3)
+    let b4: [u8] = j4
+    buf.push_byte(4u8)
+    buf.push_u32_le(b4.len().to_u32())
+    buf.push_bytes(b4)
+
+    let raw: [u8] = buf.view_of()
+    let cs: u64 = zero_alloc_one_call(raw)
+    assert cs != REJECTED
+    assert run_kernel(raw, 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

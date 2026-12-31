@@ -262,6 +262,10 @@ const ALL_SLUGS = [
   '244-magic-infer',
   '245-resolv-conf',
   '246-cobs-framing',
+  '247-public-suffix',
+  '248-oci-spec',
+  '249-git-mailmap',
+  '250-proguard-map',
 ];
 
 const P = 0x100000001b3n;

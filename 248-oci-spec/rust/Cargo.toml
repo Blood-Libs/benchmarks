@@ -1,0 +1,31 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Open Container Initiative Specifications in Rust (`youki-dev/oci-spec-rs`,
+# Apache-2.0, 28.7M+ downloads on crates.io).
+# Enabling only `image` and `runtime` (disabling `distribution` and `proptests`) keeps
+# dependencies purely in-memory (`serde`, `serde_json`, `derive_builder`, `getset`,
+# `strum`, `thiserror`, `const_format`, `regex`). Calling `serde_json::from_slice` on
+# `ImageIndex`, `ImageManifest`, `ImageConfiguration`, and `runtime::Spec` performs zero
+# OS/FS/clock/RNG calls; `lto = "fat"` eliminates unreachable `from_file`/`Spec::load`
+# helpers so freestanding `wasm32-unknown-unknown` compiles with 0 host imports.
+oci-spec = { version = "0.10.0", default-features = false, features = ["image", "runtime"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

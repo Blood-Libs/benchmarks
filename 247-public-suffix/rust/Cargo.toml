@@ -1,0 +1,29 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official upstream Rust Mozilla Public Suffix List crate (`rushmorem/publicsuffix`,
+# MIT OR Apache-2.0, 86.7M+ downloads on crates.io).
+# `default-features = false, features = ["std", "anycase"]` disables `idna`/`punycode`
+# while enabling `std::collections::HashMap` (O(1) per-label trie lookup) and `unicase 2.6.0`
+# (`no_std`, case-insensitive lookup without per-query lowercase allocation). Pure Rust with
+# zero OS/FS/clock/RNG syscalls -> compiles freestanding to `wasm32-unknown-unknown` with
+# 0 host imports.
+publicsuffix = { version = "2.3.0", default-features = false, features = ["std", "anycase"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
