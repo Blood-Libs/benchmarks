@@ -1,0 +1,27 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official Rust 3MF codec (`hannobraun/3mf-rs`, 0BSD license, 79K downloads).
+# Dependencies: `quick-xml 0.43` (serialize), `serde 1` (derive), `thiserror 2`,
+# and `zip 9` (`default-features = false`, `features = ["deflate"]` -> pure-Rust
+# `flate2/zlib-rs` with `rust-allocator` + `zopfli`, no `getrandom`, no `time`).
+# Compiles cleanly to native x86_64 and freestanding `wasm32-unknown-unknown` with 0 host imports.
+threemf = "0.8.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

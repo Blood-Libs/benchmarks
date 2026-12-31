@@ -1,0 +1,30 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Note on upstream `roman901/vpk-rs` (`vpk` 0.3.1): `vpk::from_path` / `VPK::read` only accepts
+# `AsRef<Path>` (hardcoded `std::fs::File::open`) and depends on `ahash::RandomState::new()`,
+# so it cannot parse `&[u8]` in memory or target freestanding `wasm32-unknown-unknown`.
+# We therefore benchmark against the pure-Rust sans-IO crate `vformats` 0.1.0
+# (`charles-mills/vformats`, MIT OR Apache-2.0, `#![forbid(unsafe_code)]`) with only its `vpk`
+# feature enabled, paired with `crc32fast` 1.5 for zero-copy streaming CRC-32 IEEE verification
+# across `preload` + embedded `InDirectory` bytes — 0 WASM32 host imports.
+vformats = { version = "0.1.0", default-features = false, features = ["vpk"] }
+crc32fast = "1.5"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

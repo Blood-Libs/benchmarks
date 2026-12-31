@@ -1,0 +1,201 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+const TAG_JOINT: u64 = 0x11u64
+const TAG_CHAN: u64 = 0x22u64
+const TAG_ENDSITE: u64 = 0x33u64
+const TAG_MOTION: u64 = 0x44u64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn q8(v: f64) -> u64 {
+    (v * 8.0).round().to_i64().to_u64()
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { bvh_mocap.BvhError } {
+    let stream: bvh_mocap.BvhStream = bvh_mocap.BvhStream.new(data)
+    let h: u64 = FNV_OFFSET
+    let joint_count: u64 = 0u64
+    let total_channels: u64 = 0u64
+
+    loop {
+        let .Some(js) = stream.next_joint(data)? else { break }
+        h = mix(h, TAG_JOINT)
+        h = mix(h, if js.is_root { 1u64 } else { 0u64 })
+        let parent_tag: u64 = match js.parent_index {
+            .Some(p) => p + 1u64,
+            .None => 0u64,
+        }
+        h = mix(h, parent_tag)
+
+        let nb: [u8] = js.name_bytes(data)
+        h = mix(h, nb.len())
+        h = fold_bytes(h, nb)
+
+        h = mix(mix(mix(h, q8(js.offset.x)), q8(js.offset.y)), q8(js.offset.z))
+
+        let nc: u64 = js.channel_count.to_u64()
+        h = mix(h, nc)
+        let ci: u64 = 0u64
+        while ci < nc {
+            h = mix(h, TAG_CHAN)
+            h = mix(h, js.channel_types[ci].to_u64())
+            h = mix(h, js.channel_base + ci)
+            total_channels += 1u64
+            ci += 1u64
+        }
+
+        if js.has_end_site {
+            h = mix(h, TAG_ENDSITE)
+            h = mix(mix(mix(h, q8(js.end_site.x)), q8(js.end_site.y)), q8(js.end_site.z))
+        } else {
+            h = mix(h, 0u64)
+        }
+
+        joint_count += 1u64
+    }
+
+    if joint_count == 0u64 {
+        fail bvh_mocap.BvhError.EmptyInput
+    }
+
+    let hdr: bvh_mocap.MotionHeader = stream.read_motion_header(data)?
+    if total_channels != hdr.num_channels {
+        fail bvh_mocap.BvhError.InvalidHierarchy { joint_index: joint_count }
+    }
+
+    h = mix(h, TAG_MOTION)
+    h = mix(h, hdr.num_frames)
+    h = mix(h, hdr.num_channels)
+    let ft_us: u64 = (hdr.frame_time * 1_000_000.0).round().to_u64()
+    h = mix(h, ft_us)
+
+    let cursor: bvh_mocap.FrameCursor = bvh_mocap.FrameCursor.from_header(hdr)
+    let value_count: u64 = 0u64
+    loop {
+        let .Some(val) = cursor.next_value(data)? else { break }
+        h = mix(h, q8(val))
+        value_count += 1u64
+    }
+
+    if value_count != hdr.num_frames * hdr.num_channels {
+        fail bvh_mocap.BvhError.MotionCountMismatch {
+            expected: hdr.num_frames * hdr.num_channels,
+            actual: value_count,
+            expected_frames: hdr.num_frames,
+            expected_channels: hdr.num_channels,
+        }
+    }
+
+    h = mix(mix(h, joint_count), value_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        bvh_mocap.BvhError.EmptyInput
+        | bvh_mocap.BvhError.MissingHierarchy { .. }
+        | bvh_mocap.BvhError.UnexpectedToken { .. }
+        | bvh_mocap.BvhError.MissingRoot { .. }
+        | bvh_mocap.BvhError.MissingJointName { .. }
+        | bvh_mocap.BvhError.ExpectedOpenBrace { .. }
+        | bvh_mocap.BvhError.ExpectedCloseBrace { .. }
+        | bvh_mocap.BvhError.UnbalancedBraces { .. }
+        | bvh_mocap.BvhError.MaxDepthExceeded { .. }
+        | bvh_mocap.BvhError.MaxJointsExceeded { .. }
+        | bvh_mocap.BvhError.MaxChannelsExceeded { .. }
+        | bvh_mocap.BvhError.MaxFramesExceeded { .. }
+        | bvh_mocap.BvhError.MissingOffset { .. }
+        | bvh_mocap.BvhError.InvalidOffset { .. }
+        | bvh_mocap.BvhError.InvalidChannelCount { .. }
+        | bvh_mocap.BvhError.InvalidChannelType { .. }
+        | bvh_mocap.BvhError.ChannelCountMismatch { .. }
+        | bvh_mocap.BvhError.InvalidEndSite { .. }
+        | bvh_mocap.BvhError.MissingMotionSection { .. }
+        | bvh_mocap.BvhError.MissingFramesHeader { .. }
+        | bvh_mocap.BvhError.InvalidFramesCount { .. }
+        | bvh_mocap.BvhError.MissingFrameTimeHeader { .. }
+        | bvh_mocap.BvhError.InvalidFrameTime { .. }
+        | bvh_mocap.BvhError.InvalidMotionValue { .. }
+        | bvh_mocap.BvhError.MotionCountMismatch { .. }
+        | bvh_mocap.BvhError.InvalidUtf8 { .. }
+        | bvh_mocap.BvhError.FrameOutOfBounds { .. }
+        | bvh_mocap.BvhError.ChannelOutOfBounds { .. }
+        | bvh_mocap.BvhError.IncorrectFrameLength { .. }
+        | bvh_mocap.BvhError.InvalidHierarchy { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+pub fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_bvh_mocap" {
+    let sample: str = """
+HIERARCHY
+ROOT Hips
+{
+  OFFSET 0.0 96.0 0.0
+  CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation
+  JOINT Spine
+  {
+    OFFSET 0.0 10.5 -0.25
+    CHANNELS 3 Zrotation Xrotation Yrotation
+    End Site
+    {
+      OFFSET 0.0 18.0 0.5
+    }
+  }
+}
+MOTION
+Frames: 2
+Frame Time: 0.0083333
+-12.5 96.25 4.125 1.5 -2.25 3.75 -4.0 5.125 -6.875
+-12.25 96.5 4.25 1.75 -2.0 3.5 -3.75 5.25 -6.5
+"""
+    let raw: [u8] = sample
+    let cs: u64 = zero_alloc_one_call(raw)
+    assert cs != REJECTED
+    assert run_kernel(raw, 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

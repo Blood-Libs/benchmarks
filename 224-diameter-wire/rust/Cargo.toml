@@ -1,0 +1,33 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official upstream Rust RFC 6733 Diameter crate (`lwlee2608/diameter-rs`, MIT, 25K+ downloads).
+# Note: `diameter 0.7.1` defines no Cargo features and unconditionally depends on
+# `tokio = { version = "1.0", features = ["full"] }`, `native-tls = "0.2"`, and
+# `tokio-native-tls = "0.3"`. Consequently:
+# - On Linux x86_64 native, `native-tls` `vendored` builds OpenSSL statically without requiring
+#   system `libssl-dev`.
+# - On freestanding `wasm32-unknown-unknown`, `diameter 0.7.1` cannot compile (`wasm_rust_unsupported: true`,
+#   documented in WORKLOAD.md); Blood `diameter_wire` benchmarks on both Native x86_64 and WASM32.
+diameter = "0.7.1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+native-tls = { version = "0.2", features = ["vendored"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

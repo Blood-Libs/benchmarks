@@ -236,6 +236,14 @@ const ALL_SLUGS = [
   '218-rtf-doc',
   '219-ssh-config',
   '220-lha-archive',
+  '221-mp3-audio',
+  '222-3mf-cad',
+  '223-bvh-mocap',
+  '224-diameter-wire',
+  '225-vpk-wad',
+  '226-java-properties',
+  '227-gettext-po-mo',
+  '228-cyclonedx-sbom',
 ];
 
 const P = 0x100000001b3n;

@@ -1,0 +1,31 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# OWASP CycloneDX SBOM library (CycloneDX/cyclonedx-rust-cargo, Apache-2.0, 4.00M+ downloads).
+cyclonedx-bom = "0.9.0"
+
+# `cyclonedx-bom 0.9.0` enables `uuid = { version = "1.6.1", features = ["v4"] }` for
+# `UrnUuid::generate()` (never called on the JSON parse path). Enabling `rng-getrandom`
+# on `wasm32` directs `uuid 1.30+` to `getrandom 0.4` (no `wasm-bindgen`/`js-sys`), and
+# `--cfg getrandom_backend="unsupported"` in `.cargo/config.toml` yields a freestanding
+# `wasm32-unknown-unknown` binary with 0 host imports once `lto = "fat"` eliminates dead RNG.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+uuid = { version = "1.30", features = ["rng-getrandom"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

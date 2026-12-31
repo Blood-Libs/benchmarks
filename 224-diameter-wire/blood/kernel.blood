@@ -1,0 +1,230 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_slice(h0: u64, b: [u8]) -> u64 {
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+@inline(always)
+priv fn bench_avp_type(code: u32, vendor_id: Option<u32>) -> diameter_wire.AvpType {
+    if vendor_id == .Some(diameter_wire.VENDOR_3GPP) {
+        if code == 9901u32 { return .Float32 }
+        if code == 9902u32 { return .Float64 }
+    }
+    diameter_wire.lookup_standard_avp_type(code, vendor_id)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_address_view(h0: u64, addr: diameter_wire.AddressView) -> u64 {
+    match addr {
+        .IPv4 { octets } => {
+            let wire: [u8; 6] = [0u8, 1u8, octets[0u64], octets[1u64], octets[2u64], octets[3u64]]
+            fold_slice(h0, wire)
+        },
+        .IPv6 { octets } => {
+            let wire: [u8; 18] = [
+                0u8, 2u8,
+                octets[0u64], octets[1u64], octets[2u64], octets[3u64],
+                octets[4u64], octets[5u64], octets[6u64], octets[7u64],
+                octets[8u64], octets[9u64], octets[10u64], octets[11u64],
+                octets[12u64], octets[13u64], octets[14u64], octets[15u64],
+            ]
+            fold_slice(h0, wire)
+        },
+        .E164 { bytes } => {
+            let h: u64 = mix(h0, 2u64 + bytes.len())
+            let fam: [u8; 2] = [0u8, 8u8]
+            fold_bytes(fold_bytes(h, fam), bytes)
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn fold_avp_list(h0: u64, raw: [u8], depth: u32) -> u64 fails { diameter_wire.DiameterError } {
+    let it: diameter_wire.AvpIter = diameter_wire.AvpIter.with_depth(raw, depth)?
+    let h: u64 = h0
+    let count: u64 = 0u64
+    loop {
+        let .Some(avp) = it.next()? else { break }
+        h = mix(h, avp.code.to_u64())
+        h = mix(h, avp.flags.raw.to_u64())
+        h = mix(h, avp.length.to_u64())
+        h = match avp.vendor_id {
+            .Some(vid) => mix(mix(h, 1u64), vid.to_u64()),
+            .None => mix(h, 0u64),
+        }
+
+        let ty: diameter_wire.AvpType = bench_avp_type(avp.code, avp.vendor_id)
+        if ty == .Unknown {
+            fail diameter_wire.DiameterError.UnknownAvp { code: avp.code, vendor_id: avp.vendor_id }
+        }
+        let tv: diameter_wire.AvpValueView = avp.decode_typed_view(ty, depth)?
+        h = match tv {
+            .OctetString { bytes } => fold_slice(mix(h, 1u64), bytes),
+            .Integer32 { value } => mix(mix(h, 2u64), value.to_u32().to_u64()),
+            .Integer64 { value } => mix(mix(h, 3u64), value.to_u64()),
+            .Unsigned32 { value } => mix(mix(h, 4u64), value.to_u64()),
+            .Unsigned64 { value } => mix(mix(h, 5u64), value),
+            .Float32 { bits } => mix(mix(h, 6u64), bits.to_u64()),
+            .Float64 { bits } => mix(mix(h, 7u64), bits),
+            .Enumerated { value } => mix(mix(h, 8u64), value.to_u32().to_u64()),
+            .Time { value } => mix(mix(h, 9u64), value.to_unix().to_u64()),
+            .Utf8String { bytes } => fold_slice(mix(h, 10u64), bytes),
+            .DiameterIdentity { bytes } => fold_slice(mix(h, 11u64), bytes),
+            .DiameterUri { bytes } => fold_slice(mix(h, 12u64), bytes),
+            .Address { value } => fold_address_view(mix(h, 13u64), value),
+            .Grouped { raw: child_raw, depth: child_depth } => fold_avp_list(mix(h, 14u64), child_raw, child_depth)?,
+            _ => fail diameter_wire.DiameterError.UnknownAvp { code: avp.code, vendor_id: avp.vendor_id },
+        }
+        count += 1u64
+    }
+    mix(h, count)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { diameter_wire.DiameterError } {
+    let it: diameter_wire.StreamIter = diameter_wire.StreamIter.new(data)
+    let h: u64 = FNV_OFFSET
+    let msg_count: u64 = 0u64
+    loop {
+        let .Some(msg) = it.next()? else { break }
+        h = mix(h, msg.header.message_length.to_u64())
+        h = mix(h, msg.header.flags.raw.to_u64())
+        h = mix(h, msg.header.command_code.to_u64())
+        h = mix(h, msg.header.application_id.to_u64())
+        h = mix(h, msg.header.hop_by_hop_id.to_u64())
+        h = mix(h, msg.header.end_to_end_id.to_u64())
+        h = fold_avp_list(h, msg.avps_raw, 0u32)?
+        msg_count += 1u64
+    }
+    if msg_count == 0u64 {
+        fail diameter_wire.DiameterError.Truncated { needed: 20u64, available: 0u64 }
+    }
+    h = mix(h, msg_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        diameter_wire.DiameterError.Truncated { .. }
+        | diameter_wire.DiameterError.InvalidVersion { .. }
+        | diameter_wire.DiameterError.InvalidMessageLength { .. }
+        | diameter_wire.DiameterError.ReservedHeaderFlags { .. }
+        | diameter_wire.DiameterError.InvalidHeaderFlags { .. }
+        | diameter_wire.DiameterError.CommandCodeOutOfRange { .. }
+        | diameter_wire.DiameterError.InvalidAvpLength { .. }
+        | diameter_wire.DiameterError.ReservedAvpFlags { .. }
+        | diameter_wire.DiameterError.VendorFlagMismatch { .. }
+        | diameter_wire.DiameterError.TruncatedPadding { .. }
+        | diameter_wire.DiameterError.NonZeroPadding { .. }
+        | diameter_wire.DiameterError.InvalidPayloadLength { .. }
+        | diameter_wire.DiameterError.InvalidUtf8 { .. }
+        | diameter_wire.DiameterError.InvalidFilterRule { .. }
+        | diameter_wire.DiameterError.UnsupportedAddressFamily { .. }
+        | diameter_wire.DiameterError.InvalidAddressPayload { .. }
+        | diameter_wire.DiameterError.MaxDepthExceeded { .. }
+        | diameter_wire.DiameterError.UnknownAvp { .. }
+        | diameter_wire.DiameterError.UnknownAvpName { .. }
+        | diameter_wire.DiameterError.TimeOutOfRange { .. }
+        | diameter_wire.DiameterError.BufferTooSmall { .. }
+        | diameter_wire.DiameterError.TrailingBytes { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_diameter_rfc6733" {
+    let w: diameter_wire.DiameterWriter = diameter_wire.DiameterWriter.new()
+    let m1: u64 = w.begin_message(
+        diameter_wire.HeaderFlags.request().with_proxyable(),
+        diameter_wire.CMD_CREDIT_CONTROL,
+        diameter_wire.APP_CREDIT_CONTROL,
+        0x1111_2222u32,
+        0x3333_4444u32,
+    )?
+    w.write_avp_str(diameter_wire.AVP_SESSION_ID, diameter_wire.AvpFlags.mandatory(), .None, "bench.example;1;2")?
+    w.write_avp_str(diameter_wire.AVP_ORIGIN_HOST, diameter_wire.AvpFlags.mandatory(), .None, "pgw01.example")?
+    w.write_avp_u32(diameter_wire.AVP_CC_REQUEST_NUMBER, diameter_wire.AvpFlags.mandatory(), .None, 1u32)?
+    let g1: diameter_wire.AvpMark = w.begin_grouped_avp(
+        diameter_wire.AVP_3GPP_SERVICE_INFORMATION,
+        diameter_wire.AvpFlags.mandatory().with_vendor(),
+        .Some(diameter_wire.VENDOR_3GPP),
+    )?
+    let g2: diameter_wire.AvpMark = w.begin_grouped_avp(
+        diameter_wire.AVP_3GPP_PS_INFORMATION,
+        diameter_wire.AvpFlags.mandatory().with_vendor(),
+        .Some(diameter_wire.VENDOR_3GPP),
+    )?
+    w.write_avp_i32(
+        diameter_wire.AVP_3GPP_TIMEZONE_OFFSET,
+        diameter_wire.AvpFlags.none().with_vendor(),
+        .Some(diameter_wire.VENDOR_3GPP),
+        -10800i32,
+    )?
+    w.write_avp_u32(
+        9901u32,
+        diameter_wire.AvpFlags.none().with_vendor(),
+        .Some(diameter_wire.VENDOR_3GPP),
+        std.f32.to_bits(1.5f32),
+    )?
+    w.write_avp_u64(
+        9902u32,
+        diameter_wire.AvpFlags.none().with_vendor(),
+        .Some(diameter_wire.VENDOR_3GPP),
+        std.f64.to_bits(0.125f64),
+    )?
+    w.end_grouped_avp(g2)?
+    w.end_grouped_avp(g1)?
+    w.end_message(m1)?
+
+    let wire: Vec<u8> = diameter_wire.DiameterWriter.into_vec(move w)
+    let cs: u64 = zero_alloc_one_call(wire.view_of())
+    assert cs != REJECTED
+    assert run_kernel(wire.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

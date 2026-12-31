@@ -1,0 +1,127 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, bs: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = bs.len()
+    while i < n {
+        h = (h ^ bs[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { java_properties.PropertiesError } {
+    if data.is_empty() {
+        fail java_properties.PropertiesError.InvalidUnicodeEscape { line: 0u64, offset: 0u64 }
+    }
+    let opts: java_properties.ParseOptions = java_properties.ParseOptions.iso8859_1()
+    let it: java_properties.PropertiesLineIter = java_properties.PropertiesLineIter.with_options(opts)
+    let kbuf: [u8; 1024] = [0u8; 1024]
+    let vbuf: [u8; 4096] = [0u8; 4096]
+
+    let h: u64 = FNV_OFFSET
+    let entry_count: u64 = 0u64
+    let comment_count: u64 = 0u64
+
+    loop {
+        let .Some(ev) = it.next(data) else { break }
+        match ev {
+            .Comment { .. } => {
+                comment_count += 1u64
+            },
+            .Entry { entry } => {
+                entry_count += 1u64
+                if !entry.key_needs_unescape(.Iso8859_1) {
+                    let ks: [u8] = entry.key_slice(data)
+                    h = mix(h, ks.len())
+                    h = fold_bytes(h, ks)
+                } else {
+                    let kn: u64 = java_properties.unescape_into(
+                        entry.key_slice(data),
+                        .Iso8859_1,
+                        true,
+                        entry.line,
+                        mut kbuf,
+                    )?
+                    h = mix(h, kn)
+                    h = fold_bytes(h, kbuf[0u64..kn])
+                }
+
+                if !entry.val_needs_unescape(.Iso8859_1) {
+                    let vs: [u8] = entry.val_slice(data)
+                    h = mix(h, vs.len())
+                    h = fold_bytes(h, vs)
+                } else {
+                    let vn: u64 = java_properties.unescape_into(
+                        entry.val_slice(data),
+                        .Iso8859_1,
+                        true,
+                        entry.line,
+                        mut vbuf,
+                    )?
+                    h = mix(h, vn)
+                    h = fold_bytes(h, vbuf[0u64..vn])
+                }
+            },
+        }
+    }
+
+    h = mix(h, entry_count)
+    h = mix(h, comment_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        java_properties.PropertiesError.InvalidUnicodeEscape { .. }
+        | java_properties.PropertiesError.InvalidSurrogate { .. }
+        | java_properties.PropertiesError.InvalidUtf8 { .. }
+        | java_properties.PropertiesError.BufferTooSmall { .. }
+        | java_properties.PropertiesError.InvalidCommentPrefix
+        | java_properties.PropertiesError.InvalidKvSeparator => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_java_properties" {
+    let sample: str = "# Spring Boot\n! bang\\\nserver.port = 8080\nspring.url: jdbc:pg://db:5432/app\nmulti = hello \\\n   world\ni18n.pt = Ol\\u00E1 \\u2705\nkey\\=1 = val\\t1\nempty=\n"
+    let cs: u64 = zero_alloc_one_call(sample)
+    assert cs != REJECTED
+    assert run_kernel(sample, 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

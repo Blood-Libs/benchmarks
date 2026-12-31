@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# GNU gettext .po and .mo parser (`mondeja/rspolib`, MIT, 2.89M+ downloads).
+# Passing `Vec<u8>` to `pofile` / `mofile` routes exclusively through `FileOptions.byte_content`
+# (pure in-memory `BufReader<&[u8]>` and `Cursor<Vec<u8>>`), avoiding all OS/FS calls so it
+# compiles freestanding to `wasm32-unknown-unknown` with 0 host imports.
+rspolib = "0.2.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

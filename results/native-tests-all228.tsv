@@ -219,3 +219,11 @@ repo	exit_code	elapsed_s	summary
 218-rtf-doc	0	0.76	ok listed=0 picked=33 executed=33 passed=33 failed=0 skipped=0 refused=0
 219-ssh-config	0	1.09	ok listed=0 picked=31 executed=31 passed=31 failed=0 skipped=0 refused=0
 220-lha-archive	0	1.27	ok listed=0 picked=32 executed=32 passed=32 failed=0 skipped=0 refused=0
+221-mp3-audio	0	0.90	ok listed=0 picked=31 executed=31 passed=31 failed=0 skipped=0 refused=0
+222-3mf-cad	0	1.01	ok listed=0 picked=35 executed=35 passed=35 failed=0 skipped=0 refused=0 
+223-bvh-mocap	0	0.63	ok listed=0 picked=28 executed=28 passed=28 failed=0 skipped=0 refused=0
+224-diameter-wire	0	1.07	ok listed=0 picked=38 executed=38 passed=38 failed=0 skipped=0 refused=0
+225-vpk-wad	0	0.93	ok listed=0 picked=32 executed=32 passed=32 failed=0 skipped=0 refused=0
+226-java-properties	0	0.76	ok listed=0 picked=37 executed=37 passed=37 failed=0 skipped=0 refused=0
+227-gettext-po-mo	0	0.92	ok listed=0 picked=37 executed=37 passed=37 failed=0 skipped=0 refused=0
+228-cyclonedx-sbom	0	1.07	ok listed=0 picked=40 executed=40 passed=40 failed=0 skipped=0 refused=0

@@ -1,0 +1,258 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_str(h0: u64, s: str) -> u64 {
+    let b: [u8] = s
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_str(h0: u64, opt: Option<str>) -> u64 {
+    match opt {
+        .Some(s) => fold_str(mix(h0, 1u64), s),
+        .None => mix(h0, 0u64),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_u32(h0: u64, opt: Option<u32>) -> u64 {
+    match opt {
+        .Some(v) => mix(mix(h0, 1u64), v.to_u64()),
+        .None => mix(h0, 0u64),
+    }
+}
+
+@inline(always)
+priv fn canonical_f64_bits(x: f64) -> u64 {
+    if x == 0.0 { 0u64 } else { x.to_bits() }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_transform(h0: u64, opt: Option<threemf_cad.Transform3D>) -> u64 {
+    match opt {
+        .Some(t) => {
+            let h: u64 = mix(h0, 1u64)
+            h = mix(h, canonical_f64_bits(t.m00))
+            h = mix(h, canonical_f64_bits(t.m01))
+            h = mix(h, canonical_f64_bits(t.m02))
+            h = mix(h, canonical_f64_bits(t.m10))
+            h = mix(h, canonical_f64_bits(t.m11))
+            h = mix(h, canonical_f64_bits(t.m12))
+            h = mix(h, canonical_f64_bits(t.m20))
+            h = mix(h, canonical_f64_bits(t.m21))
+            h = mix(h, canonical_f64_bits(t.m22))
+            h = mix(h, canonical_f64_bits(t.m30))
+            h = mix(h, canonical_f64_bits(t.m31))
+            h = mix(h, canonical_f64_bits(t.m32))
+            h
+        }
+        .None => mix(h0, 0u64),
+    }
+}
+
+@overflow(wrap)
+priv fn one_call_inner(
+    data: [u8],
+    mut scratch: threemf_cad.OpcScratch,
+    mut xml_buf: Vec<u8>,
+) -> u64 fails { threemf_cad.ThreeMfError } {
+    let models: Vec<threemf_cad.Model> = threemf_cad.read_models_with_buffers(
+        data,
+        threemf_cad.ThreeMfLimits.default(),
+        mut scratch,
+        mut xml_buf,
+    )?
+
+    let h: u64 = mix(FNV_OFFSET, models.len())
+    let mi: u64 = 0u64
+    let n_models: u64 = models.len()
+    while mi < n_models {
+        h = mix(h, models[mi].unit.to_code().to_u64())
+
+        // Metadata
+        let n_meta: u64 = models[mi].metadata.len()
+        h = mix(h, n_meta)
+        let k: u64 = 0u64
+        while k < n_meta {
+            h = fold_str(h, models[mi].metadata[k].name)
+            h = fold_str(h, models[mi].metadata[k].value)
+            k += 1u64
+        }
+
+        // Objects (meshes + components)
+        let n_objs: u64 = models[mi].objects.len()
+        h = mix(h, n_objs)
+        let oi: u64 = 0u64
+        while oi < n_objs {
+            h = mix(h, models[mi].objects[oi].id.to_u64())
+            h = fold_opt_str(h, models[mi].objects[oi].name)
+            h = fold_opt_str(h, models[mi].objects[oi].part_number)
+            h = fold_opt_u32(h, models[mi].objects[oi].pid)
+            h = fold_opt_u32(h, models[mi].objects[oi].pindex)
+
+            match models[mi].objects[oi].mesh {
+                .Some(mesh) => {
+                    h = mix(h, 1u64)
+                    let n_verts: u64 = mesh.vertices.len()
+                    h = mix(h, n_verts)
+                    let vi: u64 = 0u64
+                    while vi < n_verts {
+                        let v: threemf_cad.Vertex = mesh.vertices[vi]
+                        h = mix(h, canonical_f64_bits(v.x))
+                        h = mix(h, canonical_f64_bits(v.y))
+                        h = mix(h, canonical_f64_bits(v.z))
+                        vi += 1u64
+                    }
+                    let n_tris: u64 = mesh.triangles.len()
+                    h = mix(h, n_tris)
+                    let ti: u64 = 0u64
+                    while ti < n_tris {
+                        let tr: threemf_cad.Triangle = mesh.triangles[ti]
+                        h = mix(h, tr.v1.to_u64())
+                        h = mix(h, tr.v2.to_u64())
+                        h = mix(h, tr.v3.to_u64())
+                        ti += 1u64
+                    }
+                }
+                .None => {
+                    h = mix(h, 0u64)
+                }
+            }
+
+            let n_comps: u64 = models[mi].objects[oi].components.len()
+            h = mix(h, n_comps)
+            let ci: u64 = 0u64
+            while ci < n_comps {
+                h = mix(h, models[mi].objects[oi].components[ci].object_id.to_u64())
+                h = fold_opt_transform(h, models[mi].objects[oi].components[ci].transform)
+                ci += 1u64
+            }
+            oi += 1u64
+        }
+
+        // Build items
+        let n_items: u64 = models[mi].build_items.len()
+        h = mix(h, n_items)
+        let ii: u64 = 0u64
+        while ii < n_items {
+            h = mix(h, models[mi].build_items[ii].object_id.to_u64())
+            h = fold_opt_str(h, models[mi].build_items[ii].part_number)
+            h = fold_opt_transform(h, models[mi].build_items[ii].transform)
+            ii += 1u64
+        }
+
+        mi += 1u64
+    }
+
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call_with(
+    data: [u8],
+    mut scratch: threemf_cad.OpcScratch,
+    mut xml_buf: Vec<u8>,
+) -> u64 {
+    let r: Result<u64, threemf_cad.ThreeMfError> = try one_call_inner(data, mut scratch, mut xml_buf)
+    match r {
+        .Ok(v) => v,
+        .Err(_) => REJECTED,
+    }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let scratch: threemf_cad.OpcScratch = threemf_cad.OpcScratch.new()
+    let xml_buf: Vec<u8> = Vec.new<u8>()
+    one_call_with(data, mut scratch, mut xml_buf)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let scratch: threemf_cad.OpcScratch = threemf_cad.OpcScratch.new()
+    let xml_buf: Vec<u8> = Vec.new<u8>()
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call_with(data, mut scratch, mut xml_buf)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke_3mf_cad" {
+    let model: threemf_cad.Model = threemf_cad.Model.new()
+    model.metadata.push(threemf_cad.MetadataEntry { name: "Title", value: "Smoke 3MF" })
+    model.base_materials.push(threemf_cad.BaseMaterialsGroup {
+        id: 1u32,
+        materials: [
+            threemf_cad.BaseMaterial {
+                name: "PLA Black",
+                display_color: "#202020FF",
+                rgba: threemf_cad.ColorRgba { r: 32u8, g: 32u8, b: 32u8, a: 255u8 },
+            },
+        ],
+    })
+    let mesh: threemf_cad.Mesh = threemf_cad.Mesh {
+        vertices: [
+            threemf_cad.Vertex { x: 0.0, y: 0.0, z: 0.0 },
+            threemf_cad.Vertex { x: 4.5, y: 0.0, z: 0.0 },
+            threemf_cad.Vertex { x: 0.0, y: 2.25, z: 1.5 },
+        ],
+        triangles: [threemf_cad.Triangle.new(0u32, 1u32, 2u32)],
+    }
+    model.objects.push(threemf_cad.Object {
+        id: 10u32,
+        name: .Some("Tri"),
+        part_number: .Some("T-1"),
+        pid: .Some(1u32),
+        pindex: .Some(0u32),
+        mesh: .Some(move mesh),
+    })
+    model.build_items.push(threemf_cad.BuildItem {
+        object_id: 10u32,
+        transform: .Some(threemf_cad.Transform3D.translation(1.0, 2.0, 3.0)),
+    })
+
+    let opts: threemf_cad.WriteOptions = threemf_cad.WriteOptions {
+        compress: true,
+        compression_level: 6u8,
+        use_material_prefix: true,
+    }
+    let archive: Vec<u8> = threemf_cad.write_3mf_with_options(model, opts)?
+    let cs: u64 = one_call(archive.view_of())
+    assert cs != REJECTED
+    assert run_kernel(archive.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

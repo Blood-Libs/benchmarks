@@ -1,0 +1,29 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official Biovision Hierarchy (.bvh) motion capture parser (`burtonageo/bvh_anim`,
+# MIT, ~46.7K downloads on crates.io). `default-features = false` keeps optional
+# C-API features (`ffi`, `bindings`, `ctests` -> `cfile`/`libc`/`cbindgen`/`cc`)
+# disabled, leaving only pure-Rust dependencies (`bstr 0.1`, `lexical 2.1`,
+# `mint 0.5`, `num-traits 0.2`, `smallvec 0.6`). `bvh_anim::from_bytes` operates
+# solely over `std::io::Cursor<&[u8]>` with zero OS/FS/clock/RNG syscalls ->
+# compiles freestanding to `wasm32-unknown-unknown` with 0 host imports.
+bvh_anim = { version = "0.4.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
