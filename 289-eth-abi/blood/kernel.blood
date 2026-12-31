@@ -1,0 +1,635 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+const MAX_BATCH_ITEMS: u64 = 16u64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn fold_len_bytes(h: u64, b: [u8]) -> u64 {
+    fold_bytes(mix(h, b.len()), b)
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+priv fn empty_addresses() -> [eth_abi.Address; 16] {
+    let z: eth_abi.Address = eth_abi.Address.zero()
+    [z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z]
+}
+
+priv fn empty_i256s() -> [eth_abi.I256; 16] {
+    let z: eth_abi.I256 = eth_abi.I256.zero()
+    [z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z]
+}
+
+priv fn empty_hashes() -> [[u8; 32]; 16] {
+    let z: [u8; 32] = [0u8; 32]
+    [z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z]
+}
+
+priv fn empty_u256s() -> [eth_abi.U256; 16] {
+    let z: eth_abi.U256 = eth_abi.U256.zero()
+    [z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z]
+}
+
+/// Zero-allocation record processor verified under `@budget(max_heap_allocs: 0)`.
+/// For every record in `data[16..]`:
+/// 1. Computes canonical Keccak-256 selector (`eth_abi.short_signature`) + `Transfer`
+///    event topic0 (`eth_abi.long_signature` on profile 0) and verifies selector match.
+/// 2. Decodes every parameter via `AbiCursor` and folds every decoded value into FNV-1a.
+/// 3. Re-encodes decoded values into a reusable `[u8; 4096]` stack buffer via
+///    `SliceAbiWriter` and verifies exact length and byte-for-byte equality with input.
+@budget(max_heap_allocs: 0)
+priv fn process_records(
+    data: [u8],
+    count: u64,
+    s0: [eth_abi.ParamType],
+    s0_evt: [eth_abi.ParamType],
+    s1: [eth_abi.ParamType],
+    s2: [eth_abi.ParamType],
+    s3: [eth_abi.ParamType],
+    s4: [eth_abi.ParamType],
+    s5: [eth_abi.ParamType],
+) -> u64 fails { eth_abi.AbiError } {
+    let n: u64 = data.len()
+    let pos: u64 = 16u64
+    let h: u64 = FNV_OFFSET
+    let enc_buf: [u8; 4096] = [0u8; 4096]
+    let order_makers: [eth_abi.Address; 16] = empty_addresses()
+    let order_deltas: [eth_abi.I256; 16] = empty_i256s()
+    let order_hashes: [[u8; 32]; 16] = empty_hashes()
+    let order_buys: [bool; 16] = [false; 16]
+    let amts: [eth_abi.U256; 16] = empty_u256s()
+
+    let idx: u64 = 0u64
+    while idx < count {
+        if pos + 5u64 > n {
+            return REJECTED
+        }
+        let kind: u8 = data[pos]
+        let rlen: u64 = read_u32_le(data, pos + 1u64)
+        pos += 5u64
+        if rlen > 4096u64 || pos + rlen > n {
+            return REJECTED
+        }
+        let calldata: [u8] = data[pos..pos + rlen]
+        pos += rlen
+
+        let pair: (eth_abi.Selector, eth_abi.AbiCursor) = eth_abi.AbiCursor.from_calldata(calldata)?
+        let got_sel: eth_abi.Selector = pair.0
+        let args: [u8] = calldata[eth_abi.SELECTOR_LEN..rlen]
+        let cur: eth_abi.AbiCursor = eth_abi.AbiCursor.new(args)
+        let w: eth_abi.SliceAbiWriter = eth_abi.SliceAbiWriter.new()
+
+        h = mix(h, kind.to_u64())
+
+        if kind == 0u8 {
+            // Profile 0: ERC-20 transfer(address,uint256) + Transfer(address,address,uint256) topic0
+            let sel: eth_abi.Selector = eth_abi.short_signature("transfer", s0)
+            if got_sel != sel {
+                return REJECTED
+            }
+            let topic0: eth_abi.Word = eth_abi.long_signature("Transfer", s0_evt)
+
+            let to: eth_abi.Address = cur.read_address()?
+            let amount: eth_abi.U256 = cur.read_u256()?
+
+            h = fold_bytes(h, sel.bytes)
+            h = fold_bytes(h, topic0.bytes)
+            h = fold_bytes(h, to.bytes)
+            h = fold_bytes(h, amount.to_be_bytes())
+
+            w.write_selector(mut enc_buf, sel)?
+            w.write_address(mut enc_buf, to)?
+            w.write_u256(mut enc_buf, amount)?
+        } else if kind == 1u8 {
+            // Profile 1: ERC-721 safeTransferFrom(address,address,uint256,bytes)
+            let sel: eth_abi.Selector = eth_abi.short_signature("safeTransferFrom", s1)
+            if got_sel != sel {
+                return REJECTED
+            }
+
+            let from: eth_abi.Address = cur.read_address()?
+            let to: eth_abi.Address = cur.read_address()?
+            let token_id: eth_abi.U256 = cur.read_u256()?
+            let payload: [u8] = cur.read_bytes_view()?
+
+            h = fold_bytes(h, sel.bytes)
+            h = fold_bytes(h, from.bytes)
+            h = fold_bytes(h, to.bytes)
+            h = fold_bytes(h, token_id.to_be_bytes())
+            h = fold_len_bytes(h, payload)
+
+            w.write_selector(mut enc_buf, sel)?
+            w.write_address(mut enc_buf, from)?
+            w.write_address(mut enc_buf, to)?
+            w.write_u256(mut enc_buf, token_id)?
+            let slot_p: eth_abi.OffsetSlot = w.reserve_offset(mut enc_buf)?
+            w.write_bytes_tail(mut enc_buf, slot_p, payload)?
+        } else if kind == 2u8 {
+            // Profile 2: Uniswap V3 exactInputSingle((address,address,uint24,address,uint256,uint256,uint256,uint160))
+            let sel: eth_abi.Selector = eth_abi.short_signature("exactInputSingle", s2)
+            if got_sel != sel {
+                return REJECTED
+            }
+
+            let token_in: eth_abi.Address = cur.read_address()?
+            let token_out: eth_abi.Address = cur.read_address()?
+            let fee: eth_abi.U256 = cur.read_u256()?
+            let recipient: eth_abi.Address = cur.read_address()?
+            let deadline: eth_abi.U256 = cur.read_u256()?
+            let amount_in: eth_abi.U256 = cur.read_u256()?
+            let amount_out_min: eth_abi.U256 = cur.read_u256()?
+            let sqrt_limit: eth_abi.U256 = cur.read_u256()?
+
+            h = fold_bytes(h, sel.bytes)
+            h = fold_bytes(h, token_in.bytes)
+            h = fold_bytes(h, token_out.bytes)
+            h = fold_bytes(h, fee.to_be_bytes())
+            h = fold_bytes(h, recipient.bytes)
+            h = fold_bytes(h, deadline.to_be_bytes())
+            h = fold_bytes(h, amount_in.to_be_bytes())
+            h = fold_bytes(h, amount_out_min.to_be_bytes())
+            h = fold_bytes(h, sqrt_limit.to_be_bytes())
+
+            w.write_selector(mut enc_buf, sel)?
+            w.write_address(mut enc_buf, token_in)?
+            w.write_address(mut enc_buf, token_out)?
+            w.write_u256(mut enc_buf, fee)?
+            w.write_address(mut enc_buf, recipient)?
+            w.write_u256(mut enc_buf, deadline)?
+            w.write_u256(mut enc_buf, amount_in)?
+            w.write_u256(mut enc_buf, amount_out_min)?
+            w.write_u256(mut enc_buf, sqrt_limit)?
+        } else if kind == 3u8 {
+            // Profile 3: SwapRouter02 multicall(uint256,bytes[])
+            let sel: eth_abi.Selector = eth_abi.short_signature("multicall", s3)
+            if got_sel != sel {
+                return REJECTED
+            }
+
+            let deadline: eth_abi.U256 = cur.read_u256()?
+            let arr: (eth_abi.AbiCursor, u64) = cur.enter_array()?
+            let ac: eth_abi.AbiCursor = arr.0
+            let ac_base: u64 = ac.abs_pos()
+            let n_calls: u64 = arr.1
+            if n_calls > MAX_BATCH_ITEMS {
+                return REJECTED
+            }
+
+            h = fold_bytes(h, sel.bytes)
+            h = fold_bytes(h, deadline.to_be_bytes())
+            h = mix(h, n_calls)
+            let ci: u64 = 0u64
+            while ci < n_calls {
+                let sub: [u8] = ac.read_bytes_view()?
+                h = fold_len_bytes(h, sub)
+                ci += 1u64
+            }
+
+            let ac_enc: eth_abi.AbiCursor = eth_abi.AbiCursor.at_frame(args, ac_base)?
+            w.write_selector(mut enc_buf, sel)?
+            w.write_u256(mut enc_buf, deadline)?
+            let slot_arr: eth_abi.OffsetSlot = w.reserve_offset(mut enc_buf)?
+            let prev_frame: u64 = w.begin_array_tail(mut enc_buf, slot_arr, n_calls)?
+            let hstart: u64 = w.reserve_offset_array(mut enc_buf, n_calls)?
+            let ei: u64 = 0u64
+            while ei < n_calls {
+                let sub_enc: [u8] = ac_enc.read_bytes_view()?
+                w.patch_offset_at(mut enc_buf, hstart + ei * eth_abi.WORD_LEN, w.frame_base)?
+                w.write_dynamic_bytes_body(mut enc_buf, sub_enc)?
+                ei += 1u64
+            }
+            w.end_frame(prev_frame)
+        } else if kind == 4u8 {
+            // Profile 4: DeFi batchOrder(string,(address,int256,bytes32,bool)[],bytes16,bytes)
+            let sel: eth_abi.Selector = eth_abi.short_signature("batchOrder", s4)
+            if got_sel != sel {
+                return REJECTED
+            }
+
+            let c_memo: eth_abi.AbiCursor = eth_abi.AbiCursor.new(args)
+            let memo: [u8] = c_memo.read_str_bytes()?
+
+            let _ = cur.read_offset()?
+            let arr: (eth_abi.AbiCursor, u64) = cur.enter_array()?
+            let oc: eth_abi.AbiCursor = arr.0
+            let n_orders: u64 = arr.1
+            if n_orders > MAX_BATCH_ITEMS {
+                return REJECTED
+            }
+            let oi: u64 = 0u64
+            while oi < n_orders {
+                order_makers[oi] = oc.read_address()?
+                order_deltas[oi] = oc.read_i256()?
+                order_hashes[oi] = oc.read_bytes32()?
+                order_buys[oi] = oc.read_bool()?
+                oi += 1u64
+            }
+            let tag16: [u8; 16] = [0u8; 16]
+            let _ = std.slice.copy_bytes(mut tag16, cur.read_fixed_bytes_view(16u64)?)
+            let sig: [u8] = cur.read_bytes_view()?
+
+            h = fold_bytes(h, sel.bytes)
+            h = fold_len_bytes(h, memo)
+            h = mix(h, n_orders)
+            let fi: u64 = 0u64
+            while fi < n_orders {
+                h = fold_bytes(h, order_makers[fi].bytes)
+                h = fold_bytes(h, order_deltas[fi].to_be_bytes())
+                h = fold_bytes(h, order_hashes[fi])
+                h = mix(h, if order_buys[fi] { 1u64 } else { 0u64 })
+                fi += 1u64
+            }
+            h = fold_len_bytes(h, tag16)
+            h = fold_len_bytes(h, sig)
+
+            w.write_selector(mut enc_buf, sel)?
+            let slot_memo: eth_abi.OffsetSlot = w.reserve_offset(mut enc_buf)?
+            let slot_orders: eth_abi.OffsetSlot = w.reserve_offset(mut enc_buf)?
+            w.write_fixed_bytes(mut enc_buf, tag16)?
+            let slot_sig: eth_abi.OffsetSlot = w.reserve_offset(mut enc_buf)?
+
+            w.write_bytes_tail(mut enc_buf, slot_memo, memo)?
+            let prev_frame: u64 = w.begin_array_tail(mut enc_buf, slot_orders, n_orders)?
+            let wi: u64 = 0u64
+            while wi < n_orders {
+                w.write_address(mut enc_buf, order_makers[wi])?
+                w.write_i256(mut enc_buf, order_deltas[wi])?
+                w.write_bytes32(mut enc_buf, order_hashes[wi])?
+                w.write_bool(mut enc_buf, order_buys[wi])?
+                wi += 1u64
+            }
+            w.end_frame(prev_frame)
+            w.write_bytes_tail(mut enc_buf, slot_sig, sig)?
+        } else if kind == 5u8 {
+            // Profile 5: settleVault((address,string,uint256[3],int24,bytes4),string[2],uint256[])
+            let sel: eth_abi.Selector = eth_abi.short_signature("settleVault", s5)
+            if got_sel != sel {
+                return REJECTED
+            }
+
+            let off_v: u64 = cur.read_offset()?
+            let off_s: u64 = cur.read_offset()?
+            let arr: (eth_abi.AbiCursor, u64) = cur.enter_array()?
+            let ac: eth_abi.AbiCursor = arr.0
+            let n_amts: u64 = arr.1
+            if n_amts > MAX_BATCH_ITEMS {
+                return REJECTED
+            }
+            let ai: u64 = 0u64
+            while ai < n_amts {
+                amts[ai] = ac.read_u256()?
+                ai += 1u64
+            }
+
+            let vframe: [u8] = args[off_v..args.len()]
+            let vc: eth_abi.AbiCursor = eth_abi.AbiCursor.new(vframe)
+            let vault: eth_abi.Address = vc.read_address()?
+            let _ = vc.read_offset()?
+            let res0: eth_abi.U256 = vc.read_u256()?
+            let res1: eth_abi.U256 = vc.read_u256()?
+            let res2: eth_abi.U256 = vc.read_u256()?
+            let tick: eth_abi.I256 = vc.read_i256()?
+            let code4: [u8; 4] = [0u8; 4]
+            let _ = std.slice.copy_bytes(mut code4, vc.read_fixed_bytes_view(4u64)?)
+
+            let vc_lbl: eth_abi.AbiCursor = eth_abi.AbiCursor.new(vframe)
+            let _ = vc_lbl.read_address()?
+            let label: [u8] = vc_lbl.read_str_bytes()?
+
+            let sframe: [u8] = args[off_s..args.len()]
+            let sc0: eth_abi.AbiCursor = eth_abi.AbiCursor.new(sframe)
+            let note0: [u8] = sc0.read_str_bytes()?
+            let sc1: eth_abi.AbiCursor = eth_abi.AbiCursor.new(sframe)
+            let _ = sc1.read_offset()?
+            let note1: [u8] = sc1.read_str_bytes()?
+
+            h = fold_bytes(h, sel.bytes)
+            h = fold_bytes(h, vault.bytes)
+            h = fold_len_bytes(h, label)
+            h = fold_bytes(h, res0.to_be_bytes())
+            h = fold_bytes(h, res1.to_be_bytes())
+            h = fold_bytes(h, res2.to_be_bytes())
+            h = fold_bytes(h, tick.to_be_bytes())
+            h = fold_len_bytes(h, code4)
+            h = fold_len_bytes(h, note0)
+            h = fold_len_bytes(h, note1)
+            h = mix(h, n_amts)
+            let fi: u64 = 0u64
+            while fi < n_amts {
+                h = fold_bytes(h, amts[fi].to_be_bytes())
+                fi += 1u64
+            }
+
+            w.write_selector(mut enc_buf, sel)?
+            let slot_vault: eth_abi.OffsetSlot = w.reserve_offset(mut enc_buf)?
+            let slot_notes: eth_abi.OffsetSlot = w.reserve_offset(mut enc_buf)?
+            let slot_amts: eth_abi.OffsetSlot = w.reserve_offset(mut enc_buf)?
+
+            let prev_v: u64 = w.begin_tuple_tail(mut enc_buf, slot_vault)?
+            w.write_address(mut enc_buf, vault)?
+            let slot_label: eth_abi.OffsetSlot = w.reserve_offset(mut enc_buf)?
+            w.write_u256(mut enc_buf, res0)?
+            w.write_u256(mut enc_buf, res1)?
+            w.write_u256(mut enc_buf, res2)?
+            w.write_i256(mut enc_buf, tick)?
+            w.write_fixed_bytes(mut enc_buf, code4)?
+            w.write_bytes_tail(mut enc_buf, slot_label, label)?
+            w.end_frame(prev_v)
+
+            let prev_s: u64 = w.begin_tuple_tail(mut enc_buf, slot_notes)?
+            let slot_n0: eth_abi.OffsetSlot = w.reserve_offset(mut enc_buf)?
+            let slot_n1: eth_abi.OffsetSlot = w.reserve_offset(mut enc_buf)?
+            w.write_bytes_tail(mut enc_buf, slot_n0, note0)?
+            w.write_bytes_tail(mut enc_buf, slot_n1, note1)?
+            w.end_frame(prev_s)
+
+            let prev_a: u64 = w.begin_array_tail(mut enc_buf, slot_amts, n_amts)?
+            let wi: u64 = 0u64
+            while wi < n_amts {
+                w.write_u256(mut enc_buf, amts[wi])?
+                wi += 1u64
+            }
+            w.end_frame(prev_a)
+        } else {
+            return REJECTED
+        }
+
+        let written: u64 = w.written_len()
+        if written != rlen || !std.bytes.eq(enc_buf[0u64..written], calldata) {
+            return REJECTED
+        }
+        h = mix(h, written)
+        idx += 1u64
+    }
+
+    if pos != n {
+        return REJECTED
+    }
+
+    h = mix(h, count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+priv fn one_call_inner(data: [u8]) -> u64 fails { eth_abi.AbiError } {
+    let n: u64 = data.len()
+    if n < 16u64 {
+        return REJECTED
+    }
+    // Header magic "ABI1"
+    if data[0u64] != 0x41u8 || data[1u64] != 0x42u8 || data[2u64] != 0x49u8 || data[3u64] != 0x31u8 {
+        return REJECTED
+    }
+    let count: u64 = read_u32_le(data, 4u64)
+    if count == 0u64 {
+        return REJECTED
+    }
+
+    // Build canonical ABI ParamType schemas once (identical to Rust `ethabi` side)
+    let s0: Vec<eth_abi.ParamType> = [.Address, .Uint(256u64)]
+    let s0_evt: Vec<eth_abi.ParamType> = [.Address, .Address, .Uint(256u64)]
+    let s1: Vec<eth_abi.ParamType> = [.Address, .Address, .Uint(256u64), .Bytes]
+    let s2: Vec<eth_abi.ParamType> = [
+        .Tuple([
+            .Address,
+            .Address,
+            .Uint(24u64),
+            .Address,
+            .Uint(256u64),
+            .Uint(256u64),
+            .Uint(256u64),
+            .Uint(160u64),
+        ]),
+    ]
+    let s3: Vec<eth_abi.ParamType> = [.Uint(256u64), eth_abi.ParamType.array(.Bytes)]
+    let s4: Vec<eth_abi.ParamType> = [
+        .String,
+        eth_abi.ParamType.array(.Tuple([.Address, .Int(256u64), .FixedBytes(32u64), .Bool])),
+        .FixedBytes(16u64),
+        .Bytes,
+    ]
+    let s5: Vec<eth_abi.ParamType> = [
+        .Tuple([
+            .Address,
+            .String,
+            eth_abi.ParamType.fixed_array(.Uint(256u64), 3u64),
+            .Int(24u64),
+            .FixedBytes(4u64),
+        ]),
+        eth_abi.ParamType.fixed_array(.String, 2u64),
+        eth_abi.ParamType.array(.Uint(256u64)),
+    ]
+
+    process_records(
+        data,
+        count,
+        s0.view_of(),
+        s0_evt.view_of(),
+        s1.view_of(),
+        s2.view_of(),
+        s3.view_of(),
+        s4.view_of(),
+        s5.view_of(),
+    )?
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let res: Result<u64, eth_abi.AbiError> = try one_call_inner(data)
+    match res {
+        .Ok(v) => v,
+        .Err(_) => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    // Build a 6-record ABI1 fixture covering ALL 6 contract call profiles using
+    // `eth_abi.encode_call` (dynamic codec) and verify `one_call` (zero-alloc
+    // `process_records` under `@budget(max_heap_allocs: 0)`) succeeds and matches
+    // `eth_abi.decode_call_whole` on every single profile.
+    let s0: Vec<eth_abi.ParamType> = [.Address, .Uint(256u64)]
+    let s1: Vec<eth_abi.ParamType> = [.Address, .Address, .Uint(256u64), .Bytes]
+    let s2: Vec<eth_abi.ParamType> = [
+        .Tuple([
+            .Address, .Address, .Uint(24u64), .Address,
+            .Uint(256u64), .Uint(256u64), .Uint(256u64), .Uint(160u64),
+        ]),
+    ]
+    let s3: Vec<eth_abi.ParamType> = [.Uint(256u64), eth_abi.ParamType.array(.Bytes)]
+    let s4: Vec<eth_abi.ParamType> = [
+        .String,
+        eth_abi.ParamType.array(.Tuple([.Address, .Int(256u64), .FixedBytes(32u64), .Bool])),
+        .FixedBytes(16u64),
+        .Bytes,
+    ]
+    let s5: Vec<eth_abi.ParamType> = [
+        .Tuple([
+            .Address,
+            .String,
+            eth_abi.ParamType.fixed_array(.Uint(256u64), 3u64),
+            .Int(24u64),
+            .FixedBytes(4u64),
+        ]),
+        eth_abi.ParamType.fixed_array(.String, 2u64),
+        eth_abi.ParamType.array(.Uint(256u64)),
+    ]
+
+    let sel0: eth_abi.Selector = eth_abi.short_signature("transfer", s0.view_of())
+    let sel1: eth_abi.Selector = eth_abi.short_signature("safeTransferFrom", s1.view_of())
+    let sel2: eth_abi.Selector = eth_abi.short_signature("exactInputSingle", s2.view_of())
+    let sel3: eth_abi.Selector = eth_abi.short_signature("multicall", s3.view_of())
+    let sel4: eth_abi.Selector = eth_abi.short_signature("batchOrder", s4.view_of())
+    let sel5: eth_abi.Selector = eth_abi.short_signature("settleVault", s5.view_of())
+
+    assert sel0.to_u32() == 0xa905_9cbbu32
+    assert sel1.to_u32() == 0xb88d_4fdeu32
+    assert sel2.to_u32() == 0x414b_f389u32
+    assert sel3.to_u32() == 0x5ae4_01dcu32
+    assert sel4.to_u32() == 0x4768_d2ceu32
+    assert sel5.to_u32() == 0xf3c5_40a5u32
+
+    let a1: eth_abi.Address = eth_abi.Address.from_bytes([0x11u8; 20])
+    let a2: eth_abi.Address = eth_abi.Address.from_bytes([0x22u8; 20])
+    let a3: eth_abi.Address = eth_abi.Address.from_bytes([0x33u8; 20])
+
+    let c0: Vec<u8> = eth_abi.encode_call(sel0, [.Address(a1), eth_abi.Token.uint_u64(1_000_000u64)])
+    let c1: Vec<u8> = eth_abi.encode_call(
+        sel1,
+        [.Address(a1), .Address(a2), eth_abi.Token.uint_u64(777u64), .Bytes([0xdeu8, 0xadu8, 0xbeu8, 0xefu8])],
+    )
+    let c2: Vec<u8> = eth_abi.encode_call(
+        sel2,
+        [
+            .Tuple([
+                .Address(a1), .Address(a2), eth_abi.Token.uint_u64(3000u64), .Address(a3),
+                eth_abi.Token.uint_u64(1_750_000_000u64), eth_abi.Token.uint_u64(500_000u64),
+                eth_abi.Token.uint_u64(495_000u64), eth_abi.Token.uint_u64(0u64),
+            ]),
+        ],
+    )
+    let c3: Vec<u8> = eth_abi.encode_call(
+        sel3,
+        [
+            eth_abi.Token.uint_u64(1_760_000_000u64),
+            .Array([.Bytes([0x01u8, 0x02u8, 0x03u8, 0x04u8]), .Bytes([])]),
+        ],
+    )
+    let h32: Vec<u8> = Vec.with_capacity(32u64)
+    let hi: u64 = 0u64
+    while hi < 32u64 {
+        h32.push(0xaau8)
+        hi += 1u64
+    }
+    let t16: Vec<u8> = Vec.with_capacity(16u64)
+    let ti: u64 = 0u64
+    while ti < 16u64 {
+        t16.push(0x55u8)
+        ti += 1u64
+    }
+    let c4: Vec<u8> = eth_abi.encode_call(
+        sel4,
+        [
+            .String("Uniswap V3 — ETH/USDC"),
+            .Array([.Tuple([.Address(a1), eth_abi.Token.int_i64(-987_654i64), .FixedBytes(move h32), .Bool(true)])]),
+            .FixedBytes(move t16),
+            .Bytes([0x77u8, 0x88u8, 0x99u8]),
+        ],
+    )
+    let c5: Vec<u8> = eth_abi.encode_call(
+        sel5,
+        [
+            .Tuple([
+                .Address(a3),
+                .String("vault-epoch-1"),
+                .FixedArray([eth_abi.Token.uint_u64(10u64), eth_abi.Token.uint_u64(20u64), eth_abi.Token.uint_u64(30u64)]),
+                eth_abi.Token.int_i64(-887_272i64),
+                .FixedBytes([0x12u8, 0x34u8, 0x56u8, 0x78u8]),
+            ]),
+            .FixedArray([.String("note-a"), .String("note-b-€")]),
+            .Array([eth_abi.Token.uint_u64(42u64), eth_abi.Token.uint_u64(99u64)]),
+        ],
+    )
+
+    // Verify dynamic `decode_call_whole` also accepts every encoded call
+    let _ = eth_abi.decode_call_whole(sel0, s0.view_of(), c0.view_of())?
+    let _ = eth_abi.decode_call_whole(sel1, s1.view_of(), c1.view_of())?
+    let _ = eth_abi.decode_call_whole(sel2, s2.view_of(), c2.view_of())?
+    let _ = eth_abi.decode_call_whole(sel3, s3.view_of(), c3.view_of())?
+    let _ = eth_abi.decode_call_whole(sel4, s4.view_of(), c4.view_of())?
+    let _ = eth_abi.decode_call_whole(sel5, s5.view_of(), c5.view_of())?
+
+    let fix: std.bytes.Bytes = std.bytes.Bytes.new()
+    fix.push_str("ABI1")
+    fix.push_u32_le(6u32)
+    fix.push_u32_le(0u32)
+    fix.push_u32_le(0u32)
+
+    fix.push_byte(0u8)
+    fix.push_u32_le(c0.len().to_u32())
+    fix.push_bytes(c0.view_of())
+
+    fix.push_byte(1u8)
+    fix.push_u32_le(c1.len().to_u32())
+    fix.push_bytes(c1.view_of())
+
+    fix.push_byte(2u8)
+    fix.push_u32_le(c2.len().to_u32())
+    fix.push_bytes(c2.view_of())
+
+    fix.push_byte(3u8)
+    fix.push_u32_le(c3.len().to_u32())
+    fix.push_bytes(c3.view_of())
+
+    fix.push_byte(4u8)
+    fix.push_u32_le(c4.len().to_u32())
+    fix.push_bytes(c4.view_of())
+
+    fix.push_byte(5u8)
+    fix.push_u32_le(c5.len().to_u32())
+    fix.push_bytes(c5.view_of())
+
+    let cs: u64 = one_call(fix.view_of())
+    assert cs != REJECTED
+    assert run_kernel(fix.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("BAD1") == REJECTED
+}

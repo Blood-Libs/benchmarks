@@ -278,4 +278,14 @@ repo	exit_code	elapsed_s	summary
 277-data-url	0	1.05	ok listed=0 picked=81 executed=81 passed=81 failed=0 skipped=0 refused=0 
 278-deunicode	0	0.99	ok listed=0 picked=60 executed=60 passed=60 failed=0 skipped=0 refused=0 
 279-snowball-stemmer	0	1.05	ok listed=0 picked=59 executed=59 passed=59 failed=0 skipped=0 refused=0 
-280-cvss-score	0	1.01	ok listed=0 picked=64 executed=64 passed=64 failed=0 skipped=0 refused=0 
+280-cvss-score	0	1.01	ok listed=0 picked=64 executed=64 passed=64 failed=0 skipped=0 refused=0
+281-whatlang	0	0.79	ok listed=0 picked=60 executed=60 passed=60 failed=0 skipped=0 refused=0
+282-ssri-integrity	0	1.29	ok listed=0 picked=66 executed=66 passed=66 failed=0 skipped=0 refused=0
+283-eui48-mac	0	2.56	ok listed=0 picked=60 executed=60 passed=60 failed=0 skipped=0 refused=0
+284-osc-wire	0	1.16	ok listed=0 picked=60 executed=60 passed=60 failed=0 skipped=0 refused=0 
+285-sqids	0	0.73	ok listed=0 picked=63 executed=63 passed=63 failed=0 skipped=0 refused=0
+286-eth-ssz	0	1.04	ok listed=0 picked=72 executed=72 passed=72 failed=0 skipped=0 refused=0 
+287-garmin-fit	0	0.94	ok listed=0 picked=72 executed=72 passed=72 failed=0 skipped=0 refused=0
+288-zxcvbn	0	0.95	ok listed=0 picked=74 executed=74 passed=74 failed=0 skipped=0 refused=0
+289-eth-abi	0	0.90	ok listed=0 picked=69 executed=69 passed=69 failed=0 skipped=0 refused=0
+290-content-disposition	0	0.84	ok listed=0 picked=74 executed=74 passed=74 failed=0 skipped=0 refused=0

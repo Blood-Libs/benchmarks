@@ -1,0 +1,6 @@
+Package {
+    name: "bench_kernel"
+    src: "."
+    deps: [Dep { name: "zxcvbn", caps: [] }]
+    caps: []
+}

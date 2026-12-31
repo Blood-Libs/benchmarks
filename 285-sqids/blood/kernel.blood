@@ -1,0 +1,190 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+const CUSTOM_ALPHA64: str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_"
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+@inline(always)
+priv fn read_u64_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u64_le(data, at)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { sqids.SqidsError } {
+    let n: u64 = data.len()
+    if n < 16u64 {
+        return REJECTED
+    }
+    // Header magic "SQD1"
+    if data[0u64] != 0x53u8 || data[1u64] != 0x51u8 || data[2u64] != 0x44u8 || data[3u64] != 0x31u8 {
+        return REJECTED
+    }
+    let count: u64 = read_u32_le(data, 4u64)
+    let expected_numbers: u64 = read_u32_le(data, 8u64)
+    if count == 0u64 {
+        return REJECTED
+    }
+
+    // Build all 3 profiles once per call with zero heap allocations.
+    let sq0: sqids.Sqids = sqids.Sqids.default()
+    let sq1: sqids.Sqids = sqids.Sqids.with_min_length(8u8)
+    let sq2: sqids.Sqids = sqids.Sqids.from_parts(CUSTOM_ALPHA64, 0u8, true)?
+
+    let pos: u64 = 16u64
+    let h: u64 = FNV_OFFSET
+    let total_numbers: u64 = 0u64
+    let nums: [u64; 6] = [0u64; 6]
+    let id_buf: [u8; 128] = [0u8; 128]
+    let dec_buf: [u64; 6] = [0u64; 6]
+
+    let idx: u64 = 0u64
+    while idx < count {
+        if pos + 2u64 > n {
+            return REJECTED
+        }
+        let profile: u8 = data[pos]
+        let arity: u64 = data[pos + 1u64].to_u64()
+        pos += 2u64
+        if arity == 0u64 || arity > 6u64 || pos + arity * 8u64 > n {
+            return REJECTED
+        }
+
+        let j: u64 = 0u64
+        while j < arity {
+            nums[j] = read_u64_le(data, pos)
+            pos += 8u64
+            j += 1u64
+        }
+        total_numbers += arity
+
+        let id_len: u64 = 0u64
+        let dec_len: u64 = 0u64
+        if profile == 0u8 {
+            id_len = sq0.encode_into(nums[0u64..arity], mut id_buf)?
+            dec_len = sq0.decode_into(id_buf[0u64..id_len], mut dec_buf)
+        } else if profile == 1u8 {
+            id_len = sq1.encode_into(nums[0u64..arity], mut id_buf)?
+            dec_len = sq1.decode_into(id_buf[0u64..id_len], mut dec_buf)
+        } else if profile == 2u8 {
+            id_len = sq2.encode_into(nums[0u64..arity], mut id_buf)?
+            dec_len = sq2.decode_into(id_buf[0u64..id_len], mut dec_buf)
+        } else {
+            return REJECTED
+        }
+
+        if dec_len != arity {
+            return REJECTED
+        }
+
+        h = mix(h, profile.to_u64())
+        h = mix(h, id_len)
+        h = fold_bytes(h, id_buf[0u64..id_len])
+        h = mix(h, dec_len)
+
+        let k: u64 = 0u64
+        while k < arity {
+            let v: u64 = dec_buf[k]
+            if v != nums[k] {
+                return REJECTED
+            }
+            h = mix(h, v)
+            k += 1u64
+        }
+        idx += 1u64
+    }
+
+    if pos != n || total_numbers != expected_numbers {
+        return REJECTED
+    }
+
+    h = mix(h, count)
+    h = mix(h, total_numbers)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        sqids.SqidsError.AlphabetMultibyteCharacters
+        | sqids.SqidsError.AlphabetLength
+        | sqids.SqidsError.AlphabetUniqueCharacters
+        | sqids.SqidsError.BlocklistMaxAttempts
+        | sqids.SqidsError.BufferTooSmall { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+priv fn push_tuple(mut out: std.bytes.Bytes, profile: u8, vals: [u64]) {
+    out.push_byte(profile)
+    out.push_byte(vals.len().to_u8())
+    let i: u64 = 0u64
+    while i < vals.len() {
+        out.push_u64_le(vals[i])
+        i += 1u64
+    }
+}
+
+test "bench_kernel_smoke_zero_alloc_sqids" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("SQD1")
+    b.push_u32_le(4u32)  // count
+    b.push_u32_le(10u32) // total_numbers
+    b.push_u32_le(0u32)  // reserved
+
+    push_tuple(mut b, 0u8, [1u64, 2u64, 3u64])
+    push_tuple(mut b, 0u8, [4_572_721u64])
+    push_tuple(mut b, 1u8, [0u64, 42u64, 1_700_000_000u64])
+    push_tuple(mut b, 2u8, [0u64, 9_007_199_254_740_991u64, std.u64.MAX])
+
+    let cs: u64 = zero_alloc_one_call(b.view_of())
+    assert cs != REJECTED
+    assert run_kernel(b.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("BAD1") == REJECTED
+}

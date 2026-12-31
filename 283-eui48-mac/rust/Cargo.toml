@@ -1,0 +1,27 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Upstream `eui48 1.1.0` (`abaumhauer/eui48`, MIT/Apache-2.0, 1.79M+ downloads,
+# crates.io VCS SHA-1 7a72ad41e34470dae157bbb5418a5e343f23cda4).
+# `default-features = false` disables `rustc-serialize`, leaving pure-Rust
+# `regex 1` with zero OS/FS/clock/RNG syscalls -> compiles freestanding on
+# `wasm32-unknown-unknown` with 0 host imports under `lto = "fat"`.
+eui48 = { version = "=1.1.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

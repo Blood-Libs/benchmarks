@@ -1,0 +1,33 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official upstream Rust zxcvbn crate (`shssoichiro/zxcvbn-rs`, MIT, 15.1M+ downloads).
+# Note on freestanding `wasm32-unknown-unknown` (`wasm_rust_unsupported: true`):
+# In `zxcvbn 3.1.2`, `src/lib.rs` (lines 47-81) and `src/scoring.rs` (lines 90-109)
+# unconditionally require host imports on `target_arch = "wasm32"`:
+# - default (`not(feature = "custom_wasm_env")`): pulls `wasm-bindgen` + `web-sys`
+#   (`performance.now()` and `js_sys::Date::new_0().get_full_year()`).
+# - `feature = "custom_wasm_env"`: links `#[link(wasm_import_module = "zxcvbn")]`
+#   `extern "C" { fn unix_time_milliseconds_imported() -> u64; }`.
+# Consequently, freestanding 0-import `wasm32-unknown-unknown` is unsupported on the Rust
+# side (documented in WORKLOAD.md), while Native Linux x86_64 benchmarks Blood vs Rust
+# in full and Blood `zxcvbn` also benchmarks on freestanding 0-import WASM32.
+zxcvbn = { version = "=3.1.2", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

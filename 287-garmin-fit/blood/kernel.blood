@@ -1,0 +1,226 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes_range(h0: u64, data: [u8], start: u64, len: u64) -> u64 {
+    let h: u64 = h0
+    let i: u64 = start
+    let end: u64 = start + len
+    while i < end {
+        h = (h ^ data[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_scalar_view(h: u64, v: garmin_fit.FitValueView) -> u64 {
+    match v {
+        .Invalid => mix(h, 0u64),
+        .Timestamp(ts) => mix(mix(h, 2u64), ts.to_u64()),
+        .Enum(x) => mix(mix(h, 1u64), x.to_i64().to_u64()),
+        .SInt8(x) => mix(mix(h, 1u64), x.to_i64().to_u64()),
+        .UInt8(x) => mix(mix(h, 1u64), x.to_i64().to_u64()),
+        .SInt16(x) => mix(mix(h, 1u64), x.to_i64().to_u64()),
+        .UInt16(x) => mix(mix(h, 1u64), x.to_i64().to_u64()),
+        .SInt32(x) => mix(mix(h, 1u64), x.to_i64().to_u64()),
+        .UInt32(x) => mix(mix(h, 1u64), x.to_i64().to_u64()),
+        .UInt8z(x) => mix(mix(h, 1u64), x.to_i64().to_u64()),
+        .UInt16z(x) => mix(mix(h, 1u64), x.to_i64().to_u64()),
+        .UInt32z(x) => mix(mix(h, 1u64), x.to_i64().to_u64()),
+        .Byte(x) => mix(mix(h, 1u64), x.to_i64().to_u64()),
+        .SInt64(x) => mix(mix(h, 1u64), x.to_u64()),
+        .UInt64(x) => mix(mix(h, 1u64), x),
+        .UInt64z(x) => mix(mix(h, 1u64), x),
+        .Float32(x) => mix(mix(h, 3u64), x.to_f64().to_bits()),
+        .Float64(x) => mix(mix(h, 3u64), x.to_bits()),
+        .StringSpan(_, _) | .BytesSpan(_, _) | .ArraySpan(_, _, _, _) => mix(h, 0u64),
+    }
+}
+
+@overflow(wrap)
+priv fn fold_value_view(
+    h0: u64,
+    data: [u8],
+    v: garmin_fit.FitValueView,
+    scale: f64,
+    offset: f64,
+    is_datetime: bool,
+) -> u64 {
+    let h: u64 = h0
+    match v {
+        .Invalid => mix(h, 0u64),
+        .Timestamp(ts) => mix(mix(h, 2u64), ts.to_u64()),
+        .StringSpan(st, ln) => {
+            h = mix(mix(h, 4u64), ln.to_u64())
+            fold_bytes_range(h, data, st.to_u64(), ln.to_u64())
+        },
+        .BytesSpan(st, ln) => {
+            let need_scale: bool = (scale - 1.0f64).abs() > std.f64.EPSILON || offset.abs() > std.f64.EPSILON
+            let cnt: u64 = ln.to_u64()
+            let base: u64 = st.to_u64()
+            h = mix(mix(h, 5u64), cnt)
+            let i: u64 = 0u64
+            while i < cnt {
+                let b: u8 = data[base + i]
+                if need_scale {
+                    let f: f64 = b.to_f64() / scale - offset
+                    h = mix(mix(h, 3u64), f.to_bits())
+                } else {
+                    h = mix(mix(h, 1u64), b.to_u64())
+                }
+                i += 1u64
+            }
+            h
+        },
+        .ArraySpan(bt, endian, st, cnt) => {
+            let need_scale: bool = (scale - 1.0f64).abs() > std.f64.EPSILON || offset.abs() > std.f64.EPSILON
+            let n: u64 = cnt.to_u64()
+            h = mix(mix(h, 5u64), n)
+            let i: u64 = 0u64
+            while i < n {
+                let ev: garmin_fit.FitValueView = garmin_fit.read_array_elem(data, bt, endian, st, i.to_u16())
+                if ev is .Invalid {
+                    h = mix(h, 0u64)
+                } else {
+                    let scaled_ev: garmin_fit.FitValueView = if need_scale { ev.apply_scale(scale, offset) } else { ev }
+                    h = fold_scalar_view(h, scaled_ev)
+                }
+                i += 1u64
+            }
+            h
+        },
+        other => {
+            if is_datetime {
+                let fit_secs: u32 = match other.as_i64() {
+                    .Some(x) => x.to_u32(),
+                    .None => 0u32,
+                }
+                return mix(mix(h, 2u64), garmin_fit.fit_timestamp_to_unix(fit_secs).to_u64())
+            }
+            let scaled_v: garmin_fit.FitValueView = other.apply_scale(scale, offset)
+            fold_scalar_view(h, scaled_v)
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { garmin_fit.FitError } {
+    if data.len() < 14u64 {
+        return REJECTED
+    }
+    let stream: garmin_fit.FitStream = garmin_fit.FitStream.default()
+    let h: u64 = FNV_OFFSET
+    let record_count: u64 = 0u64
+    let total_fields: u64 = 0u64
+
+    while true {
+        let ev: garmin_fit.StreamEvent = stream.next(data)?
+        match ev {
+            .Eof => break,
+            .Header(_) | .Definition(_, _, _, _, _) | .FileCrc(_) => {},
+            .Data(msg) => {
+                record_count += 1u64
+                h = mix(h, 0xF170u64)
+                h = mix(h, msg.global_mesg_num.to_u64())
+                let rec_fields: u64 = 0u64
+                let it: garmin_fit.FieldIter = msg.fields()
+                while true {
+                    let .Some(entry) = it.next_valid(data, stream) else { break }
+                    rec_fields += 1u64
+                    total_fields += 1u64
+                    h = mix(h, entry.field_num.to_u64())
+                    if entry.dev_data_index is .Some(dev_idx) {
+                        match stream.find_dev_desc(dev_idx, entry.field_num) {
+                            .Some(desc) => {
+                                h = fold_value_view(h, data, entry.value, desc.scale, desc.offset, false)
+                            },
+                            .None => {
+                                h = fold_value_view(h, data, entry.value, 1.0f64, 0.0f64, false)
+                            },
+                        }
+                    } else {
+                        let info: garmin_fit.FieldScaleInfo = garmin_fit.lookup_field_scale(
+                            msg.global_mesg_num,
+                            entry.field_num,
+                        )
+                        let is_dt: bool = info.kind is .DateTime
+                        h = fold_value_view(h, data, entry.value, info.scale, info.offset, is_dt)
+                    }
+                }
+                h = mix(h, rec_fields)
+            },
+        }
+    }
+
+    if record_count == 0u64 {
+        return REJECTED
+    }
+    h = mix(h, record_count)
+    h = mix(h, total_fields)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        garmin_fit.FitError { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_garmin_fit" {
+    let buf: [u8; 256] = [0u8; 256]
+    let w: garmin_fit.SliceFitWriter = garmin_fit.SliceFitWriter.new(0x20u8, 21218u16)
+    w.begin(mut buf)?
+    let fdefs: [garmin_fit.FieldDef; 4] = [
+        garmin_fit.FieldDef.new(3u8, 1u8, .UInt8),
+        garmin_fit.FieldDef.new(5u8, 4u8, .UInt32),
+        garmin_fit.FieldDef.new(78u8, 4u8, .UInt32),
+        garmin_fit.FieldDef.new(253u8, 4u8, .UInt32),
+    ]
+    w.write_definition(mut buf, 0u8, .Little, 20u16, fdefs)?
+    w.begin_data_message(mut buf, 0u8)?
+    w.write_u8(mut buf, 152u8)?
+    w.write_u32(mut buf, .Little, 125_000u32)?
+    w.write_u32(mut buf, .Little, 3_500u32)?
+    w.write_u32(mut buf, .Little, 1_100_000_000u32)?
+    let len: u64 = w.finish(mut buf)?
+
+    let cs: u64 = zero_alloc_one_call(buf[0u64..len])
+    assert cs != REJECTED
+    assert run_kernel(buf[0u64..len], 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("NOT_A_FIT_FILE_AT_ALL") == REJECTED
+}

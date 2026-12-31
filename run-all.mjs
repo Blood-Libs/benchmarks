@@ -297,6 +297,15 @@ const ALL_SLUGS = [
   '279-snowball-stemmer',
   '280-cvss-score',
   '281-whatlang',
+  '282-ssri-integrity',
+  '283-eui48-mac',
+  '284-osc-wire',
+  '285-sqids',
+  '286-eth-ssz',
+  '287-garmin-fit',
+  '288-zxcvbn',
+  '289-eth-abi',
+  '290-content-disposition',
 ];
 
 const P = 0x100000001b3n;
@@ -829,15 +838,19 @@ function benchWasm(slug, bloodWasm, rustWasm, fixtureBytes, expectedPayload) {
     return ms;
   };
 
-  // Tune iters for >= 25 ms
+  // Tune iters for >= 25 ms without letting a very slow side blow past 1.2s/sample
   const MIN_MS = 25;
+  const MAX_SAMPLE_MS = 1200;
   let iters = 1;
   for (let g = 0; g < 12; g++) {
     const times = probes.map((p) => sampleOnce(p, 0, iters));
     const minMs = Math.min(...times);
     const maxMs = Math.max(...times);
-    if (minMs >= MIN_MS || maxMs >= 2000) break;
-    const scale = Math.max(2, Math.ceil((MIN_MS * 1.5) / Math.max(minMs, 0.05)));
+    if (minMs >= MIN_MS || maxMs >= MAX_SAMPLE_MS) break;
+    const wantScale = Math.max(2, Math.ceil((MIN_MS * 1.5) / Math.max(minMs, 0.05)));
+    const safeMaxScale = Math.max(1, Math.floor(MAX_SAMPLE_MS / Math.max(maxMs, 0.05)));
+    const scale = Math.min(wantScale, safeMaxScale);
+    if (scale <= 1) break;
     iters = Math.min(iters * scale, 1 << 18);
   }
 

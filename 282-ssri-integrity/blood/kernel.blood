@@ -1,0 +1,250 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn read_u16_le(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64)
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+@inline(always)
+priv fn alg_code(alg: ssri_integrity.Algorithm) -> u64 {
+    match alg {
+        .Sha512 => 512u64,
+        .Sha384 => 384u64,
+        .Sha256 => 256u64,
+        .Sha1 => 1u64,
+        .Xxh3 => 3u64,
+    }
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { ssri_integrity.SsriError } {
+    let n: u64 = data.len()
+    if n < 24u64 {
+        return REJECTED
+    }
+    // Header magic "SRI1"
+    if data[0u64] != 0x53u8 || data[1u64] != 0x52u8 || data[2u64] != 0x49u8 || data[3u64] != 0x31u8 {
+        return REJECTED
+    }
+    let p1_count: u64 = read_u32_le(data, 4u64)
+    let p1_expected_ok: u64 = read_u32_le(data, 8u64)
+    let p2_count: u64 = read_u32_le(data, 12u64)
+    let p2_expected_ok: u64 = read_u32_le(data, 16u64)
+    if p1_count == 0u64 && p2_count == 0u64 {
+        return REJECTED
+    }
+
+    let pos: u64 = 24u64
+    let h: u64 = FNV_OFFSET
+    let p1_ok: u64 = 0u64
+    let p1_err: u64 = 0u64
+
+    let views: [ssri_integrity.HashView; 8] = [ssri_integrity.HashView {
+        algorithm: .Sha512,
+        digest_start: 0u64,
+        digest_end: 0u64,
+        b64_end: 0u64,
+    }; 8]
+    let hex_buf: [u8; 128] = [0u8; 128]
+    let canon_buf: [u8; 512] = [0u8; 512]
+
+    // Phase 1: Multi-hash SRI parse + pick_algorithm + to_hex + canonical re-serialization
+    let i: u64 = 0u64
+    while i < p1_count {
+        if pos + 2u64 > n {
+            return REJECTED
+        }
+        let rlen: u64 = read_u16_le(data, pos)
+        pos += 2u64
+        if pos + rlen > n {
+            return REJECTED
+        }
+        let sri_slice: [u8] = data[pos..pos + rlen]
+        pos += rlen
+
+        let parsed: Result<u64, ssri_integrity.SsriError> = try ssri_integrity.parse_views(sri_slice, mut views)
+        if parsed is .Ok(cnt) && cnt > 0u64 {
+            p1_ok += 1u64
+            let alg: ssri_integrity.Algorithm = views[0u64].algorithm
+            let hex_len: u64 = views[0u64].to_hex_into(sri_slice, mut hex_buf)?
+            let canon_len: u64 = ssri_integrity.format_views_into(views[0u64..cnt], sri_slice, mut canon_buf)?
+
+            h = mix(h, 1u64)
+            h = mix(h, alg_code(alg))
+            h = mix(h, alg_code(alg))
+            h = fold_bytes(mix(h, hex_len), hex_buf[0u64..hex_len])
+            h = fold_bytes(mix(h, canon_len), canon_buf[0u64..canon_len])
+        } else {
+            p1_err += 1u64
+            h = mix(h, 0u64)
+        }
+        i += 1u64
+    }
+
+    // Phase 2: End-to-end check(data) + multi-algorithm IntegrityOpts (sha256 + sha512)
+    let p2_ok: u64 = 0u64
+    let p2_fail: u64 = 0u64
+    let gen_buf: [u8; 256] = [0u8; 256]
+
+    let j: u64 = 0u64
+    while j < p2_count {
+        if pos + 4u64 > n {
+            return REJECTED
+        }
+        let sri_len: u64 = read_u16_le(data, pos)
+        let pay_len: u64 = read_u16_le(data, pos + 2u64)
+        pos += 4u64
+        if pos + sri_len + pay_len > n {
+            return REJECTED
+        }
+        let sri_slice: [u8] = data[pos..pos + sri_len]
+        pos += sri_len
+        let payload: [u8] = data[pos..pos + pay_len]
+        pos += pay_len
+
+        let chk: Result<ssri_integrity.Algorithm, ssri_integrity.SsriError> = try ssri_integrity.check_bytes(sri_slice, payload)
+        match chk {
+            .Ok(alg) => {
+                p2_ok += 1u64
+                h = mix(h, 1u64)
+                h = mix(h, alg_code(alg))
+            },
+            .Err(.IntegrityCheckError) => {
+                p2_fail += 1u64
+                h = mix(h, 0u64)
+            },
+            .Err(_) => return REJECTED,
+        }
+
+        let gen_len: u64 = ssri_integrity.IntegrityOpts.new()
+            .algorithm(.Sha256)
+            .algorithm(.Sha512)
+            .chain(payload)
+            .finish_into_wipe(mut gen_buf)?
+        h = fold_bytes(mix(h, gen_len), gen_buf[0u64..gen_len])
+        j += 1u64
+    }
+
+    if pos != n || p1_ok != p1_expected_ok || p2_ok != p2_expected_ok {
+        return REJECTED
+    }
+
+    h = mix(h, p1_ok)
+    h = mix(h, p1_err)
+    h = mix(h, p2_ok)
+    h = mix(h, p2_fail)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        ssri_integrity.SsriError.ParseIntegrityError { .. } => REJECTED,
+        ssri_integrity.SsriError.IntegrityCheckError => REJECTED,
+        ssri_integrity.SsriError.HexDecodeError { .. } => REJECTED,
+        ssri_integrity.SsriError.Base64DecodeError { .. } => REJECTED,
+        ssri_integrity.SsriError.EmptyIntegrity => REJECTED,
+        ssri_integrity.SsriError.BufferTooSmall { .. } => REJECTED,
+        ssri_integrity.SsriError.AlreadyDisturbed => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+priv fn push_u16_le(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((v & 0xFFu64).to_u8())
+    out.push_byte(((v >> 8u64) & 0xFFu64).to_u8())
+}
+
+priv fn push_p1(mut out: std.bytes.Bytes, s: str) {
+    push_u16_le(mut out, s.len())
+    out.push_str(s)
+}
+
+priv fn push_p2(mut out: std.bytes.Bytes, sri: str, payload: str) {
+    push_u16_le(mut out, sri.len())
+    push_u16_le(mut out, payload.len())
+    out.push_str(sri)
+    out.push_str(payload)
+}
+
+test "bench_kernel_smoke_zero_alloc_ssri" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("SRI1")
+    b.push_u32_le(4u32) // p1_count
+    b.push_u32_le(2u32) // p1_expected_ok
+    b.push_u32_le(2u32) // p2_count
+    b.push_u32_le(1u32) // p2_expected_ok
+    b.push_u32_le(0u32) // reserved
+
+    // Phase 1
+    push_p1(mut b, "sha256-uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek=?ct=text/javascript sha512-MJ7MSJwS1utMxA9QyQLytNDtd+5RGnx6m808qG1M2G+YndNbxf9JlnDaNCVbRbDP2DDoH2Bdz33FVC6TrpzXbw==")
+    push_p1(mut b, "md5-deadbeef")
+    push_p1(mut b, "sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=")
+    push_p1(mut b, "   ")
+
+    // Phase 2
+    push_p2(
+        mut b,
+        "sha256-uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek= sha512-MJ7MSJwS1utMxA9QyQLytNDtd+5RGnx6m808qG1M2G+YndNbxf9JlnDaNCVbRbDP2DDoH2Bdz33FVC6TrpzXbw==",
+        "hello world",
+    )
+    push_p2(
+        mut b,
+        "sha256-uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek= sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+        "hello world",
+    )
+
+    let cs: u64 = zero_alloc_one_call(b.view_of())
+    assert cs != REJECTED
+    assert run_kernel(b.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("BAD1") == REJECTED
+}

@@ -1,0 +1,25 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Upstream `whatlang 0.18.0` (`greyblake/whatlang-rs`, MIT, 6.92M+ downloads).
+# Pure Rust (`hashbrown` + `std` without OS/IO/RNG host imports), compiling
+# 100% freestanding on `wasm32-unknown-unknown` with 0 host imports.
+whatlang = { version = "=0.18.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Upstream `sqids 0.4.2` (`sqids/sqids-rust`, MIT, 543K+ downloads).
+# Pure Rust (`std` + `serde_json` + proc-macros `derive_builder`/`thiserror`,
+# zero OS/IO/RNG host imports), compiling 100% freestanding on
+# `wasm32-unknown-unknown` with 0 host imports.
+sqids = { version = "=0.4.2", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

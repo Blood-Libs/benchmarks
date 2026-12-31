@@ -1,0 +1,142 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { std.Malformed } {
+    let n: u64 = data.len()
+    if n < 16u64 {
+        return REJECTED
+    }
+    // Header magic "ZXV1"
+    if data[0u64] != 0x5Au8 || data[1u64] != 0x58u8 || data[2u64] != 0x56u8 || data[3u64] != 0x31u8 {
+        return REJECTED
+    }
+    let count: u64 = read_u32_le(data, 4u64)
+    if count == 0u64 {
+        return REJECTED
+    }
+
+    let pos: u64 = 16u64
+    let h: u64 = FNV_OFFSET
+    let ui_buf: Vec<str> = Vec.with_capacity<str>(4u64)
+
+    let idx: u64 = 0u64
+    while idx < count {
+        if pos >= n {
+            return REJECTED
+        }
+        let pw_len: u64 = data[pos].to_u64()
+        pos += 1u64
+        if pos + pw_len > n {
+            return REJECTED
+        }
+        let pw_start: u64 = pos
+        pos += pw_len
+
+        if pos >= n {
+            return REJECTED
+        }
+        let ui_count: u64 = data[pos].to_u64()
+        pos += 1u64
+        ui_buf.clear()
+        let u: u64 = 0u64
+        while u < ui_count {
+            if pos >= n {
+                return REJECTED
+            }
+            let u_len: u64 = data[pos].to_u64()
+            pos += 1u64
+            if pos + u_len > n {
+                return REJECTED
+            }
+            let u_str: str = std.text.from_utf8_slice(data[pos..pos + u_len])?
+            ui_buf.push(move u_str)
+            pos += u_len
+            u += 1u64
+        }
+
+        let entropy: zxcvbn.Entropy = zxcvbn.zxcvbn_bytes(
+            data[pw_start..pw_start + pw_len],
+            ui_buf.view_of(),
+        )?
+        h = mix(h, entropy.score().as_u64())
+        h = mix(h, entropy.guesses())
+        idx += 1u64
+    }
+
+    if pos != n {
+        return REJECTED
+    }
+
+    h = mix(h, count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        std.Malformed { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+priv fn push_record(mut out: std.bytes.Bytes, pw: str, uis: [str]) {
+    out.push_byte(pw.len().to_u8())
+    out.push_str(pw)
+    out.push_byte(uis.len().to_u8())
+    let i: u64 = 0u64
+    while i < uis.len() {
+        out.push_byte(uis[i].len().to_u8())
+        out.push_str(uis[i])
+        i += 1u64
+    }
+}
+
+test "bench_kernel_smoke_zxcvbn" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("ZXV1")
+    b.push_u32_le(5u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+
+    push_record(mut b, "password123", [])
+    push_record(mut b, "TestMeNow!", [])
+    push_record(mut b, "hey<123", [])
+    push_record(mut b, "bejeebus", ["bejeebus"])
+    push_record(mut b, "correcthorsebatterystaple", [])
+
+    let cs: u64 = one_call(b.view_of())
+    assert cs != REJECTED
+    assert run_kernel(b.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("BAD1") == REJECTED
+}

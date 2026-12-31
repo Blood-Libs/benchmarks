@@ -1,0 +1,173 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+@inline(always)
+priv fn read_u16_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u16_le(data, at).to_u64()
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { content_disposition.FormatError } {
+    let n: u64 = data.len()
+    if n < 16u64 {
+        return REJECTED
+    }
+    // Header magic "CDIS"
+    if data[0u64] != 0x43u8 || data[1u64] != 0x44u8 || data[2u64] != 0x49u8 || data[3u64] != 0x53u8 {
+        return REJECTED
+    }
+    let count: u64 = read_u32_le(data, 4u64)
+    let expected_full: u64 = read_u32_le(data, 8u64)
+    let expected_san: u64 = read_u32_le(data, 12u64)
+    if count == 0u64 {
+        return REJECTED
+    }
+
+    let pos: u64 = 16u64
+    let h: u64 = FNV_OFFSET
+    let with_full: u64 = 0u64
+    let with_san: u64 = 0u64
+
+    // Reusable stack buffers — 0 heap allocations across all 4,000 headers!
+    let full_buf: [u8; 512] = [0u8; 512]
+    let san_buf: [u8; 512] = [0u8; 512]
+    let ext_buf: [u8; 128] = [0u8; 128]
+
+    let idx: u64 = 0u64
+    while idx < count {
+        if pos + 2u64 > n {
+            return REJECTED
+        }
+        let rlen: u64 = read_u16_le(data, pos)
+        pos += 2u64
+        if pos + rlen > n {
+            return REJECTED
+        }
+        let rec_start: u64 = pos
+        let rec_end: u64 = pos + rlen
+        pos = rec_end
+
+        let view: content_disposition.ContentDispositionView = content_disposition.parse_bytes_range(
+            data,
+            rec_start,
+            rec_end,
+        )
+        let code: u64 = view.kind.code()
+        h = mix(h, code)
+        if code == 4u64 {
+            let ext_len: u64 = view.write_disposition_lower_into(data, mut ext_buf)?
+            h = fold_bytes(mix(h, ext_len), ext_buf[0u64..ext_len])
+        }
+
+        if view.extract_filename_full_into(data, mut full_buf) is .Some(flen) {
+            with_full += 1u64
+            h = mix(h, 1u64)
+            h = fold_bytes(mix(h, flen), full_buf[0u64..flen])
+
+            if content_disposition.sanitize_filename_into(full_buf[0u64..flen], mut san_buf) is .Some(slen) {
+                with_san += 1u64
+                h = mix(h, 1u64)
+                h = fold_bytes(mix(h, slen), san_buf[0u64..slen])
+            } else {
+                h = mix(h, 0u64)
+            }
+        } else {
+            h = mix(h, 0u64)
+            h = mix(h, 0u64)
+        }
+
+        idx += 1u64
+    }
+
+    if pos != n || with_full != expected_full || with_san != expected_san {
+        return REJECTED
+    }
+
+    h = mix(h, with_full)
+    h = mix(h, with_san)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        content_disposition.FormatError.BufferTooSmall { .. } => REJECTED,
+        content_disposition.FormatError.InvalidDispositionType => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+priv fn push_rec(mut out: std.bytes.Bytes, s: str) {
+    out.push_u16_le(s.len().to_u16())
+    out.push_str(s)
+}
+
+test "bench_kernel_smoke_zero_alloc_content_disposition" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("CDIS")
+    b.push_u32_le(8u32) // count
+    b.push_u32_le(6u32) // expected_full
+    b.push_u32_le(5u32) // expected_san
+
+    push_rec(mut b, "attachment; filename=\"report.pdf\"")
+    push_rec(mut b, "attachment; filename*=UTF-8''relat%C3%B3rio%202026.pdf")
+    push_rec(mut b, "attachment; filename*=iso-8859-1'en'%A3%20rates.pdf")
+    push_rec(mut b, "inline")
+    push_rec(mut b, "form-data; name=\"avatar\"; filename=\"pic.png\"")
+    push_rec(mut b, "attachment; filename=\"../../etc/passwd\"")
+    push_rec(mut b, "attachment; filename=\"..\"")
+    push_rec(mut b, "x-custom; foo=bar")
+
+    let cs: u64 = zero_alloc_one_call(b.view_of())
+    assert cs != REJECTED
+    assert run_kernel(b.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("BAD1") == REJECTED
+}

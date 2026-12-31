@@ -1,0 +1,28 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Upstream `ethabi 18.0.0` (`rust-ethereum/ethabi`, Apache-2.0, crates.io VCS
+# commit `beb208bf24df9c3d7639fa661e6a1ac87dee7886`). With `default-features = false`,
+# `ethabi` builds `#![no_std]` + `alloc` depending only on `ethereum-types 0.14`
+# (`default-features = false`), `hex 0.4` (`alloc`), and `sha3 0.10`
+# (`default-features = false`), compiling 100% freestanding on
+# `wasm32-unknown-unknown` with 0 host imports.
+ethabi = { path = "../../../289-eth-abi/_upstream/ethabi-18.0.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
