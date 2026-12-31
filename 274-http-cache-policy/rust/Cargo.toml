@@ -1,0 +1,30 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official upstream Rust `http-cache-semantics 3.0.0` crate on crates.io
+# (BSD-2-Clause License, 7.25M+ downloads).
+# With `default-features = false` (no serde/reqwest), its runtime deps are
+# purely in-memory (`http 1.4.0` + `time 0.3.46`). Using explicit
+# `SystemTime::UNIX_EPOCH + Duration::from_secs(...)` with `new_options`,
+# `before_request`, and `after_response` never invokes `SystemTime::now()`,
+# so it compiles freestanding to `wasm32-unknown-unknown` with 0 host imports.
+http-cache-semantics = { version = "=3.0.0", default-features = false }
+http = "1.4.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

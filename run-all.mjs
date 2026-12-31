@@ -286,6 +286,17 @@ const ALL_SLUGS = [
   '268-http-range',
   '269-bytesize',
   '270-scale-codec',
+  '271-eth-rlp',
+  '272-bip39-mnemonic',
+  '273-woothee-ua',
+  '274-http-cache-policy',
+  '275-heck-case',
+  '276-email-address',
+  '277-data-url',
+  '278-deunicode',
+  '279-snowball-stemmer',
+  '280-cvss-score',
+  '281-whatlang',
 ];
 
 const P = 0x100000001b3n;

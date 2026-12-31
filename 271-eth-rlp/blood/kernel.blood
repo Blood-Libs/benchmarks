@@ -1,0 +1,462 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix_u128(h: u64, v: eth_rlp.U128) -> u64 {
+    mix(mix(h, v.hi), v.lo)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@derive(Copy)
+priv struct AccessItemView {
+    priv address: [u8; 20],
+    priv keys_count: u64,
+    priv keys: [[u8; 32]; 4],
+}
+
+@inline(always)
+priv fn AccessItemView.empty() -> AccessItemView {
+    AccessItemView {
+        address: [0u8; 20],
+        keys_count: 0u64,
+        keys: [[0u8; 32]; 4],
+    }
+}
+
+@derive(Copy)
+priv struct TxView {
+    priv chain_id: u64,
+    priv nonce: u64,
+    priv max_priority_fee: eth_rlp.U128,
+    priv max_fee: eth_rlp.U128,
+    priv gas_limit: u64,
+    priv to: [u8; 20],
+    priv value: eth_rlp.U128,
+    priv input_start: u64,
+    priv input_end: u64,
+    priv al_count: u64,
+    priv al: [AccessItemView; 4],
+}
+
+@inline(always)
+priv fn TxView.empty() -> TxView {
+    TxView {
+        chain_id: 0u64,
+        nonce: 0u64,
+        max_priority_fee: eth_rlp.U128.zero(),
+        max_fee: eth_rlp.U128.zero(),
+        gas_limit: 0u64,
+        to: [0u8; 20],
+        value: eth_rlp.U128.zero(),
+        input_start: 0u64,
+        input_end: 0u64,
+        al_count: 0u64,
+        al: [AccessItemView.empty(); 4],
+    }
+}
+
+@inline(always)
+priv fn tx_payload_len(tx: TxView, data: [u8]) -> u64 {
+    let al_plen: u64 = 0u64
+    let a: u64 = 0u64
+    while a < tx.al_count {
+        let keys_plen: u64 = eth_rlp.list_fixed_32_payload_length(tx.al[a].keys_count)
+        let item_plen: u64 = 21u64 + eth_rlp.encoded_len_list(keys_plen)
+        al_plen += eth_rlp.encoded_len_list(item_plen)
+        a += 1u64
+    }
+    eth_rlp.encoded_len_u64(tx.chain_id)
+        + eth_rlp.encoded_len_u64(tx.nonce)
+        + eth_rlp.encoded_len_u128(tx.max_priority_fee)
+        + eth_rlp.encoded_len_u128(tx.max_fee)
+        + eth_rlp.encoded_len_u64(tx.gas_limit)
+        + 21u64
+        + eth_rlp.encoded_len_u128(tx.value)
+        + eth_rlp.encoded_len_bytes(data[tx.input_start..tx.input_end])
+        + eth_rlp.encoded_len_list(al_plen)
+}
+
+@inline(always)
+priv fn write_tx(
+    mut w: eth_rlp.SliceRlpWriter,
+    mut out: [u8],
+    tx: TxView,
+    tx_plen: u64,
+    data: [u8],
+) fails { eth_rlp.RlpError } {
+    w.write_list_header(mut out, tx_plen)?
+    w.write_u64(mut out, tx.chain_id)?
+    w.write_u64(mut out, tx.nonce)?
+    w.write_u128(mut out, tx.max_priority_fee)?
+    w.write_u128(mut out, tx.max_fee)?
+    w.write_u64(mut out, tx.gas_limit)?
+    w.write_fixed_20(mut out, tx.to)?
+    w.write_u128(mut out, tx.value)?
+    w.write_bytes(mut out, data[tx.input_start..tx.input_end])?
+
+    let al_plen: u64 = 0u64
+    let a0: u64 = 0u64
+    while a0 < tx.al_count {
+        let kp: u64 = eth_rlp.list_fixed_32_payload_length(tx.al[a0].keys_count)
+        let ip: u64 = 21u64 + eth_rlp.encoded_len_list(kp)
+        al_plen += eth_rlp.encoded_len_list(ip)
+        a0 += 1u64
+    }
+    w.write_list_header(mut out, al_plen)?
+    let a: u64 = 0u64
+    while a < tx.al_count {
+        let item: AccessItemView = tx.al[a]
+        let kp: u64 = eth_rlp.list_fixed_32_payload_length(item.keys_count)
+        let ip: u64 = 21u64 + eth_rlp.encoded_len_list(kp)
+        w.write_list_header(mut out, ip)?
+        w.write_fixed_20(mut out, item.address)?
+        w.write_list_header(mut out, kp)?
+        let k: u64 = 0u64
+        while k < item.keys_count {
+            w.write_fixed_32(mut out, item.keys[k])?
+            k += 1u64
+        }
+        a += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { eth_rlp.RlpError } {
+    if data.len() == 0u64 {
+        return REJECTED
+    }
+    let h: u64 = FNV_OFFSET
+    let env_count: u64 = 0u64
+    let tx_count: u64 = 0u64
+    let al_item_count: u64 = 0u64
+    let slot_count: u64 = 0u64
+
+    let out_buf: [u8; 4096] = [0u8; 4096]
+    let txs: [TxView; 4] = [TxView.empty(); 4]
+    let tx_plens: [u64; 4] = [0u64; 4]
+
+    let root: eth_rlp.RlpReader = eth_rlp.RlpReader.new(data)
+    while !root.is_empty() {
+        let env_start: u64 = root.position()
+        let env_r: eth_rlp.RlpReader = root.enter_list()?
+        let env_end: u64 = root.position()
+        let env_base: u64 = env_end - env_r.remaining_len()
+        env_count += 1u64
+
+        // 1. Decode BlockHeader
+        let hdr_r: eth_rlp.RlpReader = env_r.enter_list()?
+        let hdr_end: u64 = env_base + env_r.position()
+        let hdr_base: u64 = hdr_end - hdr_r.remaining_len()
+        let parent_hash: [u8; 32] = hdr_r.read_fixed_32()?
+        let ommers_hash: [u8; 32] = hdr_r.read_fixed_32()?
+        let beneficiary: [u8; 20] = hdr_r.read_fixed_20()?
+        let state_root: [u8; 32] = hdr_r.read_fixed_32()?
+        let tx_root: [u8; 32] = hdr_r.read_fixed_32()?
+        let receipts_root: [u8; 32] = hdr_r.read_fixed_32()?
+        let number: u64 = hdr_r.read_u64()?
+        let gas_limit: u64 = hdr_r.read_u64()?
+        let gas_used: u64 = hdr_r.read_u64()?
+        let timestamp: u64 = hdr_r.read_u64()?
+        let extra_len: u64 = hdr_r.read_bytes_view()?.len()
+        let extra_end: u64 = hdr_base + hdr_r.position()
+        let extra_start: u64 = extra_end - extra_len
+        let base_fee: eth_rlp.U128 = hdr_r.read_u128()?
+        hdr_r.finish()?
+
+        let extra_data: [u8] = data[extra_start..extra_end]
+        // Fold decoded header fields
+        h = fold_bytes(h, parent_hash)
+        h = fold_bytes(h, ommers_hash)
+        h = fold_bytes(h, beneficiary)
+        h = fold_bytes(h, state_root)
+        h = fold_bytes(h, tx_root)
+        h = fold_bytes(h, receipts_root)
+        h = mix(h, number)
+        h = mix(h, gas_limit)
+        h = mix(h, gas_used)
+        h = mix(h, timestamp)
+        h = mix(h, extra_data.len())
+        h = fold_bytes(h, extra_data)
+        h = mix_u128(h, base_fee)
+
+        // 2. Decode EIP-1559 Transactions list into stack array
+        let txs_r: eth_rlp.RlpReader = env_r.enter_list()?
+        let txs_end: u64 = env_base + env_r.position()
+        let txs_base: u64 = txs_end - txs_r.remaining_len()
+        env_r.finish()?
+
+        let n_txs: u64 = 0u64
+        while !txs_r.is_empty() {
+            if n_txs >= 4u64 {
+                return REJECTED
+            }
+            let tx_r: eth_rlp.RlpReader = txs_r.enter_list()?
+            let tx_end: u64 = txs_base + txs_r.position()
+            let tx_base: u64 = tx_end - tx_r.remaining_len()
+
+            let cid: u64 = tx_r.read_u64()?
+            let nonce: u64 = tx_r.read_u64()?
+            let prio: eth_rlp.U128 = tx_r.read_u128()?
+            let mfee: eth_rlp.U128 = tx_r.read_u128()?
+            let tglim: u64 = tx_r.read_u64()?
+            let to: [u8; 20] = tx_r.read_fixed_20()?
+            let val: eth_rlp.U128 = tx_r.read_u128()?
+            let inp_len: u64 = tx_r.read_bytes_view()?.len()
+            let inp_end: u64 = tx_base + tx_r.position()
+            let inp_start: u64 = inp_end - inp_len
+
+            let al_r: eth_rlp.RlpReader = tx_r.enter_list()?
+            tx_r.finish()?
+
+            let al_arr: [AccessItemView; 4] = [AccessItemView.empty(); 4]
+            let n_al: u64 = 0u64
+            while !al_r.is_empty() {
+                if n_al >= 4u64 {
+                    return REJECTED
+                }
+                let item_r: eth_rlp.RlpReader = al_r.enter_list()?
+                let al_addr: [u8; 20] = item_r.read_fixed_20()?
+                let keys_r: eth_rlp.RlpReader = item_r.enter_list()?
+                item_r.finish()?
+
+                let k_arr: [[u8; 32]; 4] = [[0u8; 32]; 4]
+                let n_k: u64 = 0u64
+                while !keys_r.is_empty() {
+                    if n_k >= 4u64 {
+                        return REJECTED
+                    }
+                    k_arr[n_k] = keys_r.read_fixed_32()?
+                    n_k += 1u64
+                }
+                al_arr[n_al] = AccessItemView {
+                    address: al_addr,
+                    keys_count: n_k,
+                    keys: k_arr,
+                }
+                n_al += 1u64
+            }
+
+            txs[n_txs] = TxView {
+                chain_id: cid,
+                nonce,
+                max_priority_fee: prio,
+                max_fee: mfee,
+                gas_limit: tglim,
+                to,
+                value: val,
+                input_start: inp_start,
+                input_end: inp_end,
+                al_count: n_al,
+                al: al_arr,
+            }
+            n_txs += 1u64
+        }
+
+        // Fold decoded txs
+        h = mix(h, n_txs)
+        let txs_plen: u64 = 0u64
+        let ti: u64 = 0u64
+        while ti < n_txs {
+            let tx: TxView = txs[ti]
+            let inp_slice: [u8] = data[tx.input_start..tx.input_end]
+            tx_count += 1u64
+            h = mix(h, tx.chain_id)
+            h = mix(h, tx.nonce)
+            h = mix_u128(h, tx.max_priority_fee)
+            h = mix_u128(h, tx.max_fee)
+            h = mix(h, tx.gas_limit)
+            h = fold_bytes(h, tx.to)
+            h = mix_u128(h, tx.value)
+            h = mix(h, inp_slice.len())
+            h = fold_bytes(h, inp_slice)
+            h = mix(h, tx.al_count)
+
+            let ai: u64 = 0u64
+            while ai < tx.al_count {
+                let item: AccessItemView = tx.al[ai]
+                al_item_count += 1u64
+                h = fold_bytes(h, item.address)
+                h = mix(h, item.keys_count)
+                let ki: u64 = 0u64
+                while ki < item.keys_count {
+                    slot_count += 1u64
+                    h = fold_bytes(h, item.keys[ki])
+                    ki += 1u64
+                }
+                ai += 1u64
+            }
+
+            let tpl: u64 = tx_payload_len(tx, data)
+            tx_plens[ti] = tpl
+            txs_plen += eth_rlp.encoded_len_list(tpl)
+            ti += 1u64
+        }
+
+        // 3. Re-encode entire EthBlockEnvelope via zero-alloc SliceRlpWriter
+        let hdr_plen: u64 = 186u64
+            + eth_rlp.encoded_len_u64(number)
+            + eth_rlp.encoded_len_u64(gas_limit)
+            + eth_rlp.encoded_len_u64(gas_used)
+            + eth_rlp.encoded_len_u64(timestamp)
+            + eth_rlp.encoded_len_bytes(extra_data)
+            + eth_rlp.encoded_len_u128(base_fee)
+        let env_plen: u64 = eth_rlp.encoded_len_list(hdr_plen) + eth_rlp.encoded_len_list(txs_plen)
+
+        let w: eth_rlp.SliceRlpWriter = eth_rlp.SliceRlpWriter.new()
+        w.write_list_header(mut out_buf, env_plen)?
+        w.write_list_header(mut out_buf, hdr_plen)?
+        w.write_fixed_32(mut out_buf, parent_hash)?
+        w.write_fixed_32(mut out_buf, ommers_hash)?
+        w.write_fixed_20(mut out_buf, beneficiary)?
+        w.write_fixed_32(mut out_buf, state_root)?
+        w.write_fixed_32(mut out_buf, tx_root)?
+        w.write_fixed_32(mut out_buf, receipts_root)?
+        w.write_u64(mut out_buf, number)?
+        w.write_u64(mut out_buf, gas_limit)?
+        w.write_u64(mut out_buf, gas_used)?
+        w.write_u64(mut out_buf, timestamp)?
+        w.write_bytes(mut out_buf, extra_data)?
+        w.write_u128(mut out_buf, base_fee)?
+        w.write_list_header(mut out_buf, txs_plen)?
+        let wti: u64 = 0u64
+        while wti < n_txs {
+            write_tx(mut w, mut out_buf, txs[wti], tx_plens[wti], data)?
+            wti += 1u64
+        }
+
+        // 4. Verify exact byte-for-byte round-trip equality and fold encoded bytes
+        let written: u64 = w.written_len()
+        let reencoded: [u8] = out_buf[0u64..written]
+        if !std.bytes.eq(reencoded, data[env_start..env_end]) {
+            return REJECTED
+        }
+        h = mix(h, written)
+        h = fold_bytes(h, reencoded)
+    }
+
+    if env_count == 0u64 {
+        return REJECTED
+    }
+    h = mix(h, env_count)
+    h = mix(h, tx_count)
+    h = mix(h, al_item_count)
+    h = mix(h, slot_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let r: Result<u64, eth_rlp.RlpError> = try { one_call_inner(data)? }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+pub fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_eth_rlp" {
+    let w: eth_rlp.RlpWriter = eth_rlp.RlpWriter.with_capacity(512u64)
+    let extra: [u8; 4] = [0x67u8, 0x65u8, 0x74u8, 0x68u8]
+    let bfee: eth_rlp.U128 = eth_rlp.U128.from_u64(25_000_000_000u64)
+    let hdr_plen: u64 = 186u64
+        + eth_rlp.encoded_len_u64(100u64)
+        + eth_rlp.encoded_len_u64(30_000_000u64)
+        + eth_rlp.encoded_len_u64(21_000u64)
+        + eth_rlp.encoded_len_u64(1_735_689_600u64)
+        + eth_rlp.encoded_len_bytes(extra)
+        + eth_rlp.encoded_len_u128(bfee)
+
+    let keys_plen: u64 = 33u64
+    let al_item_plen: u64 = 21u64 + eth_rlp.encoded_len_list(keys_plen)
+    let al_plen: u64 = eth_rlp.encoded_len_list(al_item_plen)
+    let inp: [u8; 4] = [0xA9u8, 0x05u8, 0x9Cu8, 0xBBu8]
+    let tx_plen: u64 = eth_rlp.encoded_len_u64(1u64)
+        + eth_rlp.encoded_len_u64(0u64)
+        + eth_rlp.encoded_len_u128(eth_rlp.U128.from_u64(1_000_000_000u64))
+        + eth_rlp.encoded_len_u128(eth_rlp.U128.from_u64(30_000_000_000u64))
+        + eth_rlp.encoded_len_u64(65_000u64)
+        + 21u64
+        + eth_rlp.encoded_len_u128(eth_rlp.U128.from_hi_lo(1u64, 0u64))
+        + eth_rlp.encoded_len_bytes(inp)
+        + eth_rlp.encoded_len_list(al_plen)
+    let txs_plen: u64 = eth_rlp.encoded_len_list(tx_plen)
+    let env_plen: u64 = eth_rlp.encoded_len_list(hdr_plen) + eth_rlp.encoded_len_list(txs_plen)
+
+    w.write_list_header(env_plen)
+    w.write_list_header(hdr_plen)
+    w.write_fixed_32([0x11u8; 32])
+    w.write_fixed_32([0x22u8; 32])
+    w.write_fixed_20([0x33u8; 20])
+    w.write_fixed_32([0x44u8; 32])
+    w.write_fixed_32([0x55u8; 32])
+    w.write_fixed_32([0x66u8; 32])
+    w.write_u64(100u64)
+    w.write_u64(30_000_000u64)
+    w.write_u64(21_000u64)
+    w.write_u64(1_735_689_600u64)
+    w.write_bytes(extra)
+    w.write_u128(bfee)
+    w.write_list_header(txs_plen)
+    w.write_list_header(tx_plen)
+    w.write_u64(1u64)
+    w.write_u64(0u64)
+    w.write_u128(eth_rlp.U128.from_u64(1_000_000_000u64))
+    w.write_u128(eth_rlp.U128.from_u64(30_000_000_000u64))
+    w.write_u64(65_000u64)
+    w.write_fixed_20([0xAAu8; 20])
+    w.write_u128(eth_rlp.U128.from_hi_lo(1u64, 0u64))
+    w.write_bytes(inp)
+    w.write_list_header(al_plen)
+    w.write_list_header(al_item_plen)
+    w.write_fixed_20([0xBBu8; 20])
+    w.write_list_header(keys_plen)
+    w.write_fixed_32([0xCCu8; 32])
+
+    let bytes: Vec<u8> = w.into_vec()
+    let cs: u64 = zero_alloc_one_call(bytes.view_of())
+    assert cs != REJECTED
+    assert run_kernel(bytes.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

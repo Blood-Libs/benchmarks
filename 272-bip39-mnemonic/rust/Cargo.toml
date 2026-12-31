@@ -1,0 +1,28 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official BIP-0039 Rust crate (`rust-bitcoin/rust-bip39`, CC0-1.0, 23M+ downloads).
+# `default-features = false` keeps `#![no_std]` with only `bitcoin_hashes` (no `rand`/
+# `getrandom`, no `unicode-normalization`), providing `Language::English`,
+# `Mnemonic::from_entropy`, `parse_in_normalized`, `to_entropy_array`, `checksum`,
+# `Display`, and `to_seed_normalized` on both Linux x86_64 and freestanding
+# `wasm32-unknown-unknown` with 0 host imports.
+bip39 = { version = "3.0.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

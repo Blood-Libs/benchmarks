@@ -1,0 +1,27 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Modern Ethereum RLP codec (`alloy-rs/rlp`, MIT OR Apache-2.0, 38.7M+ downloads).
+# `default-features = false, features = ["derive"]` enables `#![no_std]` + `alloc`
+# (`bytes` with `default-features = false`) and `alloy-rlp-derive` proc-macros,
+# compiling cleanly on both Linux x86_64 and freestanding `wasm32-unknown-unknown`
+# with 0 host imports.
+alloy-rlp = { version = "0.3.17", default-features = false, features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

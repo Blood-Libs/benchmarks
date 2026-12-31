@@ -1,0 +1,154 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+@inline(always)
+priv fn read_u16_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u16_le(data, at).to_u64()
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 16u64 {
+        return REJECTED
+    }
+    // Header magic "EML1"
+    if data[0u64] != 0x45u8 || data[1u64] != 0x4Du8 || data[2u64] != 0x4Cu8 || data[3u64] != 0x31u8 {
+        return REJECTED
+    }
+    let count: u64 = read_u32_le(data, 4u64)
+    let expected_ok_def: u64 = read_u32_le(data, 8u64)
+    let expected_ok_tld: u64 = read_u32_le(data, 12u64)
+    if count == 0u64 {
+        return REJECTED
+    }
+
+    let opts_def: email_address.Options = email_address.Options.default()
+    let opts_tld: email_address.Options = opts_def.with_minimum_sub_domains(2u64)
+
+    let pos: u64 = 16u64
+    let h: u64 = FNV_OFFSET
+    let ok_def: u64 = 0u64
+    let err_def: u64 = 0u64
+    let ok_tld: u64 = 0u64
+    let err_tld: u64 = 0u64
+
+    let idx: u64 = 0u64
+    while idx < count {
+        if pos + 2u64 > n {
+            return REJECTED
+        }
+        let rlen: u64 = read_u16_le(data, pos)
+        pos += 2u64
+        if pos + rlen > n {
+            return REJECTED
+        }
+        let rec: [u8] = data[pos..pos + rlen]
+        pos += rlen
+
+        // Pass 1: default Options
+        match try email_address.parse_bytes_with_options(rec, opts_def) {
+            .Ok(parts) => {
+                ok_def += 1u64
+                h = mix(h, 1u64)
+                h = mix(h, parts.local_len())
+                h = mix(h, parts.domain_len())
+            }
+            .Err(err) => {
+                err_def += 1u64
+                h = mix(h, 0u64)
+                h = mix(h, err.code())
+            }
+        }
+
+        // Pass 2: Options with minimum_sub_domains = 2 (required TLD)
+        match try email_address.parse_bytes_with_options(rec, opts_tld) {
+            .Ok(parts) => {
+                ok_tld += 1u64
+                h = mix(h, 1u64)
+                h = mix(h, parts.local_len())
+                h = mix(h, parts.domain_len())
+            }
+            .Err(err) => {
+                err_tld += 1u64
+                h = mix(h, 0u64)
+                h = mix(h, err.code())
+            }
+        }
+
+        idx += 1u64
+    }
+
+    if pos != n || ok_def != expected_ok_def || ok_tld != expected_ok_tld {
+        return REJECTED
+    }
+
+    h = mix(h, ok_def)
+    h = mix(h, err_def)
+    h = mix(h, ok_tld)
+    h = mix(h, err_tld)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+priv fn push_rec(mut out: std.bytes.Bytes, s: str) {
+    out.push_u16_le(s.len().to_u16())
+    out.push_str(s)
+}
+
+test "bench_kernel_smoke_zero_alloc_email_address" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("EML1")
+    b.push_u32_le(7u32) // count
+    b.push_u32_le(5u32) // expected_ok_default
+    b.push_u32_le(4u32) // expected_ok_tld
+
+    push_rec(mut b, "alice.smith+tag@example.com")
+    push_rec(mut b, "simon@localhost")
+    push_rec(mut b, "Jane Doe <jane@sub.example.org>")
+    push_rec(mut b, "jsmith@[IPv6:2001:db8::1]")
+    push_rec(mut b, "коля@пример.рф")
+    push_rec(mut b, "bad..dot@example.com")
+    push_rec(mut b, "email@[127.0.0.256]")
+
+    let cs: u64 = zero_alloc_one_call(b.view_of())
+    assert cs != REJECTED
+    assert run_kernel(b.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("BAD1") == REJECTED
+}

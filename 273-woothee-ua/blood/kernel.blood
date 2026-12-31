@@ -1,0 +1,186 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_str(h0: u64, s: str) -> u64 {
+    let b: [u8] = s
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_text_view(h0: u64, tv: woothee_ua.TextView, ua: [u8]) -> u64 {
+    let h: u64 = mix(h0, tv.len())
+    match tv {
+        .Static(st) => fold_bytes(h, st.as_bytes()),
+        .Span(sp) => fold_bytes(h, sp.slice(ua)),
+        .SpanDots(sp) => {
+            let src: [u8] = sp.slice(ua)
+            let n: u64 = src.len()
+            let i: u64 = 0u64
+            while i < n {
+                let c: u8 = src[i]
+                let norm: u8 = if c == 95u8 { 46u8 } else { c }
+                h = (h ^ norm.to_u64()) * FNV_PRIME
+                i += 1u64
+            }
+            h
+        },
+    }
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let total: u64 = data.len()
+    if total < 8u64 {
+        return REJECTED
+    }
+    if data[0u64] != 0x57u8
+        || data[1u64] != 0x54u8
+        || data[2u64] != 0x48u8
+        || data[3u64] != 0x31u8
+    {
+        return REJECTED
+    }
+    let count: u64 = std.bytes.load_u32_le(data, 4u64).to_u64()
+    if count == 0u64 {
+        return REJECTED
+    }
+
+    let parser: woothee_ua.Parser = woothee_ua.Parser.new()
+    let pos: u64 = 8u64
+    let h: u64 = FNV_OFFSET
+    let some_count: u64 = 0u64
+    let none_count: u64 = 0u64
+    let crawler_count: u64 = 0u64
+    let i: u64 = 0u64
+
+    while i < count {
+        if pos + 2u64 > total {
+            return REJECTED
+        }
+        let ua_len: u64 = std.bytes.load_u16_le(data, pos).to_u64()
+        pos += 2u64
+        if pos + ua_len > total {
+            return REJECTED
+        }
+        let ua: [u8] = data[pos..pos + ua_len]
+        pos += ua_len
+        if !std.bytes.is_valid_utf8(ua) {
+            return REJECTED
+        }
+
+        let crawl: u64 = if woothee_ua.is_crawler(ua) {
+            crawler_count += 1u64
+            1u64
+        } else {
+            0u64
+        }
+
+        match parser.parse_view(ua) {
+            .Some(r) => {
+                some_count += 1u64
+                h = mix(h, 1u64)
+                h = fold_str(h, r.name())
+                h = fold_str(h, r.category())
+                h = fold_str(h, r.os())
+                h = fold_text_view(h, r.version, ua)
+                h = fold_text_view(h, r.os_version, ua)
+                h = fold_str(h, r.vendor())
+            },
+            .None => {
+                none_count += 1u64
+                h = mix(h, 0u64)
+            },
+        }
+        h = mix(h, crawl)
+        i += 1u64
+    }
+
+    if pos != total {
+        return REJECTED
+    }
+
+    h = mix(h, count)
+    h = mix(h, some_count)
+    h = mix(h, none_count)
+    h = mix(h, crawler_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_woothee_ua" {
+    let sample: std.bytes.Bytes = std.bytes.Bytes.new()
+    sample.push_str("WTH1")
+    sample.push_u32_le(5u32)
+
+    let u1: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+    sample.push_u16_le(u1.len().to_u16())
+    sample.push_str(u1)
+
+    let u2: str = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
+    sample.push_u16_le(u2.len().to_u16())
+    sample.push_str(u2)
+
+    let u3: str = "curl/8.7.1"
+    sample.push_u16_le(u3.len().to_u16())
+    sample.push_str(u3)
+
+    let u4: str = "MyCustomApp/1.0"
+    sample.push_u16_le(u4.len().to_u16())
+    sample.push_str(u4)
+
+    let u5: str = "-"
+    sample.push_u16_le(u5.len().to_u16())
+    sample.push_str(u5)
+
+    let cs: u64 = zero_alloc_one_call(sample.view_of())
+    assert cs != REJECTED
+    assert run_kernel(sample.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("BAD1\x00\x00\x00\x00") == REJECTED
+}

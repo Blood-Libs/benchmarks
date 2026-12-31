@@ -269,3 +269,13 @@ repo	exit_code	elapsed_s	summary
 268-http-range	0	1.03	ok listed=0 picked=58 executed=58 passed=58 failed=0 skipped=0 refused=0 
 269-bytesize	0	0.96	ok listed=0 picked=55 executed=55 passed=55 failed=0 skipped=0 refused=0 
 270-scale-codec	0	0.96	ok listed=0 picked=50 executed=50 passed=50 failed=0 skipped=0 refused=0 
+271-eth-rlp	0	0.88	ok listed=0 picked=51 executed=51 passed=51 failed=0 skipped=0 refused=0 
+272-bip39-mnemonic	0	1.09	ok listed=0 picked=57 executed=57 passed=57 failed=0 skipped=0 refused=0 
+273-woothee-ua	0	0.80	ok listed=0 picked=50 executed=50 passed=50 failed=0 skipped=0 refused=0 
+274-http-cache-policy	0	1.07	ok listed=0 picked=60 executed=60 passed=60 failed=0 skipped=0 refused=0 
+275-heck-case	0	0.95	ok listed=0 picked=64 executed=64 passed=64 failed=0 skipped=0 refused=0 
+276-email-address	0	0.91	ok listed=0 picked=74 executed=74 passed=74 failed=0 skipped=0 refused=0 
+277-data-url	0	1.05	ok listed=0 picked=81 executed=81 passed=81 failed=0 skipped=0 refused=0 
+278-deunicode	0	0.99	ok listed=0 picked=60 executed=60 passed=60 failed=0 skipped=0 refused=0 
+279-snowball-stemmer	0	1.05	ok listed=0 picked=59 executed=59 passed=59 failed=0 skipped=0 refused=0 
+280-cvss-score	0	1.01	ok listed=0 picked=64 executed=64 passed=64 failed=0 skipped=0 refused=0 

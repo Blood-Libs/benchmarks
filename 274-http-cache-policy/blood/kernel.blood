@@ -1,0 +1,546 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, bytes: [u8]) -> u64 {
+    let n: u64 = bytes.len()
+    let h: u64 = mix(h0, n)
+    let i: u64 = 0u64
+    while i < n {
+        h = mix(h, bytes[i].to_u64())
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_header(
+    h0: u64,
+    buf: [u8],
+    spans: [http_cache_policy.HeaderSpan],
+    start: u64,
+    len: u64,
+    name_lower: [u8],
+) -> u64 {
+    match http_cache_policy.find_header_span(buf, spans, start, len, name_lower) {
+        .Some(sp) => fold_bytes(mix(h0, 1u64), sp.slice(buf)),
+        .None => mix(h0, 0u64),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_date_prefix25(
+    h0: u64,
+    buf: [u8],
+    spans: [http_cache_policy.HeaderSpan],
+    start: u64,
+    len: u64,
+) -> u64 {
+    match http_cache_policy.find_header_span(buf, spans, start, len, "date") {
+        .Some(sp) => {
+            let b: [u8] = sp.slice(buf)
+            if b.len() < 25u64 {
+                mix(h0, 0u64)
+            } else {
+                fold_bytes(mix(h0, 1u64), b[0u64..25u64])
+            }
+        },
+        .None => mix(h0, 0u64),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_warnings(
+    h0: u64,
+    buf: [u8],
+    spans: [http_cache_policy.HeaderSpan],
+    start: u64,
+    len: u64,
+) -> u64 {
+    let wcount: u64 = 0u64
+    let i: u64 = 0u64
+    while i < len {
+        if http_cache_policy.header_eq_lower(spans[start + i].name.slice(buf), "warning") {
+            wcount += 1u64
+        }
+        i += 1u64
+    }
+    let h: u64 = mix(h0, wcount)
+    let j: u64 = 0u64
+    while j < len {
+        if http_cache_policy.header_eq_lower(spans[start + j].name.slice(buf), "warning") {
+            h = fold_bytes(h, spans[start + j].value.slice(buf))
+        }
+        j += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn decode_method(code: u8) -> Option<http_cache_policy.Method> {
+    match code {
+        0u8 => .Some(.Get),
+        1u8 => .Some(.Head),
+        2u8 => .Some(.Post),
+        3u8 => .Some(.Put),
+        4u8 => .Some(.Delete),
+        5u8 => .Some(.Patch),
+        6u8 => .Some(.Options),
+        _ => .None,
+    }
+}
+
+@inline(always)
+priv fn decode_heuristic(code: u8) -> Option<f32> {
+    match code {
+        0u8 => .Some(0.1f32),
+        1u8 => .Some(0.25f32),
+        2u8 => .Some(0.0f32),
+        3u8 => .Some(0.05f32),
+        _ => .None,
+    }
+}
+
+priv fn read_headers_into(
+    data: [u8],
+    pos0: u64,
+    mut spans: [http_cache_policy.HeaderSpan],
+    sc0: u64,
+) -> Option<(u64, u64, u32)> {
+    let total: u64 = data.len()
+    if pos0 + 1u64 > total {
+        return .None
+    }
+    let hcount: u64 = data[pos0].to_u64()
+    let pos: u64 = pos0 + 1u64
+    if sc0 + hcount > spans.len() {
+        return .None
+    }
+    let sc: u64 = sc0
+    let i: u64 = 0u64
+    while i < hcount {
+        if pos + 3u64 > total {
+            return .None
+        }
+        let nlen: u64 = data[pos].to_u64()
+        let vlen: u64 = std.bytes.load_u16_le(data, pos + 1u64).to_u64()
+        pos += 3u64
+        if pos + nlen + vlen > total {
+            return .None
+        }
+        let nsp: http_cache_policy.ByteSpan = http_cache_policy.ByteSpan.new(pos.to_u32(), nlen.to_u32())
+        pos += nlen
+        let vsp: http_cache_policy.ByteSpan = http_cache_policy.ByteSpan.new(pos.to_u32(), vlen.to_u32())
+        pos += vlen
+        spans[sc] = http_cache_policy.HeaderSpan.new(nsp, vsp)
+        sc += 1u64
+        i += 1u64
+    }
+    .Some((pos, sc, hcount.to_u32()))
+}
+
+priv fn read_req_into(
+    data: [u8],
+    pos0: u64,
+    mut spans: [http_cache_policy.HeaderSpan],
+    sc0: u64,
+) -> Option<(http_cache_policy.RequestView, u64, u64)> {
+    let total: u64 = data.len()
+    if pos0 + 3u64 > total {
+        return .None
+    }
+    let method: http_cache_policy.Method = decode_method(data[pos0])?
+    let ulen: u64 = std.bytes.load_u16_le(data, pos0 + 1u64).to_u64()
+    let pos: u64 = pos0 + 3u64
+    if pos + ulen > total {
+        return .None
+    }
+    let uri: http_cache_policy.ByteSpan = http_cache_policy.ByteSpan.new(pos.to_u32(), ulen.to_u32())
+    pos += ulen
+    let hstart: u32 = sc0.to_u32()
+    let (pos2, sc2, hlen) = read_headers_into(data, pos, mut spans, sc0)?
+    .Some((
+        http_cache_policy.RequestView {
+            method: method,
+            uri: uri,
+            headers_start: hstart,
+            headers_len: hlen,
+        },
+        pos2,
+        sc2,
+    ))
+}
+
+priv fn read_res_into(
+    data: [u8],
+    pos0: u64,
+    mut spans: [http_cache_policy.HeaderSpan],
+    sc0: u64,
+) -> Option<(http_cache_policy.ResponseView, u64, u64)> {
+    let total: u64 = data.len()
+    if pos0 + 2u64 > total {
+        return .None
+    }
+    let status: u16 = std.bytes.load_u16_le(data, pos0)
+    let hstart: u32 = sc0.to_u32()
+    let (pos2, sc2, hlen) = read_headers_into(data, pos0 + 2u64, mut spans, sc0)?
+    .Some((
+        http_cache_policy.ResponseView {
+            status: status,
+            headers_start: hstart,
+            headers_len: hlen,
+        },
+        pos2,
+        sc2,
+    ))
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let total: u64 = data.len()
+    if total < 8u64 {
+        return REJECTED
+    }
+    if data[0u64] != 0x48u8
+        || data[1u64] != 0x43u8
+        || data[2u64] != 0x50u8
+        || data[3u64] != 0x31u8
+    {
+        return REJECTED
+    }
+    let count: u64 = std.bytes.load_u32_le(data, 4u64).to_u64()
+    if count == 0u64 {
+        return REJECTED
+    }
+
+    // Reusable stack scratch buffers — 0 heap allocations across the entire corpus!
+    let spans: [http_cache_policy.HeaderSpan; 96] = [http_cache_policy.HeaderSpan.empty(); 96]
+    let out_spans: [http_cache_policy.HeaderSpan; 64] = [http_cache_policy.HeaderSpan.empty(); 64]
+    let out_buf: [u8; 4096] = [0u8; 4096]
+
+    let pos: u64 = 8u64
+    let h: u64 = FNV_OFFSET
+    let fresh_count: u64 = 0u64
+    let stale_count: u64 = 0u64
+    let reval_not_mod: u64 = 0u64
+    let reval_mod: u64 = 0u64
+
+    let idx: u64 = 0u64
+    while idx < count {
+        if pos + 28u64 > total {
+            return REJECTED
+        }
+        let flags: u8 = data[pos]
+        let hcode: u8 = data[pos + 1u64]
+        let imm_hours: u64 = std.bytes.load_u16_le(data, pos + 2u64).to_u64()
+        let resp_time: u64 = std.bytes.load_u64_le(data, pos + 4u64)
+        let now: u64 = std.bytes.load_u64_le(data, pos + 12u64)
+        let reval_time: u64 = std.bytes.load_u64_le(data, pos + 20u64)
+        pos += 28u64
+
+        let .Some(heur) = decode_heuristic(hcode) else { return REJECTED }
+        let opts: http_cache_policy.CacheOptions = http_cache_policy.CacheOptions {
+            shared: (flags & 1u8) != 0u8,
+            cache_heuristic: heur,
+            immutable_min_time_to_live_secs: imm_hours * 3_600u64,
+            ignore_cargo_cult: (flags & 2u8) != 0u8,
+        }
+        let has_reval: bool = (flags & 4u8) != 0u8
+
+        let .Some((req1, p1, sc1)) = read_req_into(data, pos, mut spans, 0u64) else { return REJECTED }
+        let .Some((res1, p2, sc2)) = read_res_into(data, p1, mut spans, sc1) else { return REJECTED }
+        let .Some((req2, p3, sc3)) = read_req_into(data, p2, mut spans, sc2) else { return REJECTED }
+        pos = p3
+        let sc: u64 = sc3
+
+        let pv: http_cache_policy.PolicyView = http_cache_policy.PolicyView.new_options(
+            data,
+            spans,
+            req1,
+            res1,
+            resp_time,
+            opts,
+        )
+        h = mix(h, if pv.is_storable() { 1u64 } else { 0u64 })
+        h = mix(h, pv.age(now))
+        h = mix(h, pv.time_to_live(now))
+        h = mix(h, if pv.is_stale(now) { 1u64 } else { 0u64 })
+
+        match pv.before_request_decision(data, spans, req2, now) {
+            .Fresh => {
+                fresh_count += 1u64
+                h = mix(h, 0x11u64)
+                h = mix(h, pv.core.status.to_u64())
+                let .Some(oh) = pv.response_headers_into(data, spans, now, mut out_spans, mut out_buf) else {
+                    return REJECTED
+                }
+                h = fold_opt_header(h, out_buf, out_spans, 0u64, oh.count, "age")
+                h = fold_date_prefix25(h, out_buf, out_spans, 0u64, oh.count)
+                h = fold_warnings(h, out_buf, out_spans, 0u64, oh.count)
+                h = fold_opt_header(h, out_buf, out_spans, 0u64, oh.count, "etag")
+                h = fold_opt_header(h, out_buf, out_spans, 0u64, oh.count, "vary")
+                h = fold_opt_header(h, out_buf, out_spans, 0u64, oh.count, "x-keep")
+                let hop_mask: u64 = 0u64
+                if http_cache_policy.has_header_span(out_buf, out_spans, 0u64, oh.count, "connection") {
+                    hop_mask = hop_mask | 1u64
+                }
+                if http_cache_policy.has_header_span(out_buf, out_spans, 0u64, oh.count, "keep-alive") {
+                    hop_mask = hop_mask | 2u64
+                }
+                if http_cache_policy.has_header_span(out_buf, out_spans, 0u64, oh.count, "te") {
+                    hop_mask = hop_mask | 4u64
+                }
+                if http_cache_policy.has_header_span(out_buf, out_spans, 0u64, oh.count, "transfer-encoding") {
+                    hop_mask = hop_mask | 8u64
+                }
+                if http_cache_policy.has_header_span(out_buf, out_spans, 0u64, oh.count, "x-hop") {
+                    hop_mask = hop_mask | 16u64
+                }
+                h = mix(h, hop_mask)
+            },
+            .StaleRevalidate { matches } => {
+                stale_count += 1u64
+                h = mix(h, if matches { 0x22u64 } else { 0x20u64 })
+                let .Some(oh) = pv.revalidation_headers_into(
+                    data,
+                    spans,
+                    req2,
+                    mut out_spans,
+                    mut out_buf,
+                ) else {
+                    return REJECTED
+                }
+                h = fold_opt_header(h, out_buf, out_spans, 0u64, oh.count, "if-none-match")
+                h = fold_opt_header(h, out_buf, out_spans, 0u64, oh.count, "if-modified-since")
+                h = mix(
+                    h,
+                    if http_cache_policy.has_header_span(out_buf, out_spans, 0u64, oh.count, "if-range") {
+                        1u64
+                    } else {
+                        0u64
+                    },
+                )
+                h = mix(
+                    h,
+                    if http_cache_policy.has_header_span(out_buf, out_spans, 0u64, oh.count, "connection") {
+                        1u64
+                    } else {
+                        0u64
+                    },
+                )
+                h = mix(
+                    h,
+                    if http_cache_policy.has_header_span(out_buf, out_spans, 0u64, oh.count, "keep-alive") {
+                        1u64
+                    } else {
+                        0u64
+                    },
+                )
+                h = mix(
+                    h,
+                    if http_cache_policy.has_header_span(out_buf, out_spans, 0u64, oh.count, "x-hop") {
+                        1u64
+                    } else {
+                        0u64
+                    },
+                )
+                h = fold_opt_header(h, out_buf, out_spans, 0u64, oh.count, "x-client")
+            },
+            .StalePassthrough { matches } => {
+                stale_count += 1u64
+                h = mix(h, if matches { 0x22u64 } else { 0x20u64 })
+                let rs: u64 = req2.headers_start.to_u64()
+                let rl: u64 = req2.headers_len.to_u64()
+                h = fold_opt_header(h, data, spans, rs, rl, "if-none-match")
+                h = fold_opt_header(h, data, spans, rs, rl, "if-modified-since")
+                h = mix(
+                    h,
+                    if http_cache_policy.has_header_span(data, spans, rs, rl, "if-range") { 1u64 } else { 0u64 },
+                )
+                h = mix(
+                    h,
+                    if http_cache_policy.has_header_span(data, spans, rs, rl, "connection") { 1u64 } else { 0u64 },
+                )
+                h = mix(
+                    h,
+                    if http_cache_policy.has_header_span(data, spans, rs, rl, "keep-alive") { 1u64 } else { 0u64 },
+                )
+                h = mix(
+                    h,
+                    if http_cache_policy.has_header_span(data, spans, rs, rl, "x-hop") { 1u64 } else { 0u64 },
+                )
+                h = fold_opt_header(h, data, spans, rs, rl, "x-client")
+            },
+        }
+
+        if has_reval {
+            let .Some((res2, p4, _)) = read_res_into(data, pos, mut spans, sc) else { return REJECTED }
+            pos = p4
+            let .Some(ar) = pv.after_response_into(
+                data,
+                spans,
+                req2,
+                res2,
+                reval_time,
+                mut out_spans,
+                mut out_buf,
+            ) else {
+                return REJECTED
+            }
+            if ar.not_modified {
+                reval_not_mod += 1u64
+                h = mix(h, 0x31u64)
+            } else {
+                reval_mod += 1u64
+                h = mix(h, 0x30u64)
+            }
+            h = mix(h, ar.status.to_u64())
+            h = mix(h, if ar.policy.is_storable() { 1u64 } else { 0u64 })
+            let t_check: u64 = reval_time + 15u64
+            h = mix(h, ar.policy.age(t_check))
+            h = mix(h, ar.policy.time_to_live(t_check))
+            h = mix(h, if ar.policy.is_stale(t_check) { 1u64 } else { 0u64 })
+            h = fold_opt_header(h, out_buf, out_spans, 0u64, ar.headers.count, "age")
+            h = fold_date_prefix25(h, out_buf, out_spans, 0u64, ar.headers.count)
+            h = fold_opt_header(h, out_buf, out_spans, 0u64, ar.headers.count, "etag")
+            h = fold_opt_header(h, out_buf, out_spans, 0u64, ar.headers.count, "content-length")
+            h = fold_opt_header(h, out_buf, out_spans, 0u64, ar.headers.count, "content-encoding")
+            h = fold_opt_header(h, out_buf, out_spans, 0u64, ar.headers.count, "x-version")
+            h = fold_warnings(h, out_buf, out_spans, 0u64, ar.headers.count)
+        }
+
+        idx += 1u64
+    }
+
+    if pos != total {
+        return REJECTED
+    }
+
+    h = mix(h, count)
+    h = mix(h, fresh_count)
+    h = mix(h, stale_count)
+    h = mix(h, reval_not_mod)
+    h = mix(h, reval_mod)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@inline(always)
+pub fn bench_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+priv fn push_hdr(mut b: std.bytes.Bytes, name: str, val: str) {
+    b.push_byte(name.len().to_u8())
+    b.push_u16_le(val.len().to_u16())
+    b.push_str(name)
+    b.push_str(val)
+}
+
+test "bench_kernel_smoke_zero_alloc_http_cache_policy" {
+    let sample: std.bytes.Bytes = std.bytes.Bytes.new()
+    sample.push_str("HCP1")
+    sample.push_u32_le(2u32)
+
+    let t0: u64 = 1_700_000_000u64
+    // Scenario 1: Fresh shared CDN hit
+    sample.push_byte(1u8) // shared=true, ignore=false, has_reval=false
+    sample.push_byte(0u8) // 0.1
+    sample.push_u16_le(24u16)
+    sample.push_u64_le(t0)
+    sample.push_u64_le(t0 + 60u64)
+    sample.push_u64_le(0u64)
+    // req1
+    sample.push_byte(0u8) // GET
+    sample.push_u16_le(7u16)
+    sample.push_str("/app.js")
+    sample.push_byte(1u8)
+    push_hdr(mut sample, "host", "cdn.example.com")
+    // res1
+    sample.push_u16_le(200u16)
+    sample.push_byte(3u8)
+    push_hdr(mut sample, "cache-control", "public, max-age=300")
+    push_hdr(mut sample, "etag", "\"v1\"")
+    push_hdr(mut sample, "x-keep", "ok")
+    // req2
+    sample.push_byte(0u8)
+    sample.push_u16_le(7u16)
+    sample.push_str("/app.js")
+    sample.push_byte(1u8)
+    push_hdr(mut sample, "host", "cdn.example.com")
+
+    // Scenario 2: Stale + 304 Not Modified revalidation
+    sample.push_byte(5u8) // shared=true, has_reval=true
+    sample.push_byte(0u8)
+    sample.push_u16_le(24u16)
+    sample.push_u64_le(t0)
+    sample.push_u64_le(t0 + 500u64)
+    sample.push_u64_le(t0 + 502u64)
+    // req1
+    sample.push_byte(0u8)
+    sample.push_u16_le(9u16)
+    sample.push_str("/data.css")
+    sample.push_byte(1u8)
+    push_hdr(mut sample, "host", "cdn.example.com")
+    // res1
+    sample.push_u16_le(200u16)
+    sample.push_byte(4u8)
+    push_hdr(mut sample, "cache-control", "public, max-age=100")
+    push_hdr(mut sample, "etag", "\"c1\"")
+    push_hdr(mut sample, "content-length", "2048")
+    push_hdr(mut sample, "x-version", "1")
+    // req2
+    sample.push_byte(0u8)
+    sample.push_u16_le(9u16)
+    sample.push_str("/data.css")
+    sample.push_byte(1u8)
+    push_hdr(mut sample, "host", "cdn.example.com")
+    // res2 (304)
+    sample.push_u16_le(304u16)
+    sample.push_byte(4u8)
+    push_hdr(mut sample, "cache-control", "public, max-age=900")
+    push_hdr(mut sample, "etag", "\"c1\"")
+    push_hdr(mut sample, "content-length", "0")
+    push_hdr(mut sample, "x-version", "2")
+
+    let cs: u64 = zero_alloc_one_call(sample.view_of())
+    assert cs != REJECTED
+    assert bench_one_call(sample.view_of()) == cs
+    assert run_kernel(sample.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("BAD1\x00\x00\x00\x00") == REJECTED
+}

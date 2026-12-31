@@ -1,0 +1,28 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official upstream Rust `woothee 0.13.0` crate on crates.io
+# (Apache-2.0 License, 16.9M+ downloads, VCS SHA-1 2c839f5e75cd4130e5d60c0677c3e7b692e7be56).
+# `default-features = false` keeps optional `generate` build feature disabled;
+# runtime dependencies are pure-Rust `lazy_static 1.3+` and `regex 1` with zero
+# OS/FS/clock/RNG syscalls -> compiles freestanding to `wasm32-unknown-unknown`
+# with 0 host imports under `lto = "fat"`.
+woothee = { version = "0.13.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

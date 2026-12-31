@@ -1,0 +1,25 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Upstream `data-url 0.3.2` (`servo/rust-url`, MIT OR Apache-2.0, 94.9M+ downloads).
+# `#![no_std]` with `default-features = false, features = ["alloc"]` (zero external
+# dependencies), compiling 100% freestanding on `wasm32-unknown-unknown` with 0 host imports.
+data-url = { version = "=0.3.2", default-features = false, features = ["alloc"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

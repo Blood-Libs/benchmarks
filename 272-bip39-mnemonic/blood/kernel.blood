@@ -1,0 +1,197 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn read_u16_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64() | (data[off + 1u64].to_u64() << 8u64)
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64()
+        | (data[off + 1u64].to_u64() << 8u64)
+        | (data[off + 2u64].to_u64() << 16u64)
+        | (data[off + 3u64].to_u64() << 24u64)
+}
+
+@inline(always)
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    let n: u64 = a.len()
+    while i < n {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 12u64 { return REJECTED }
+    if data[0u64] != 0x42u8 || data[1u64] != 0x33u8 || data[2u64] != 0x39u8 || data[3u64] != 0x31u8 {
+        return REJECTED
+    }
+
+    let p1_count: u64 = read_u32_le(data, 4u64)
+    let p2_count: u64 = read_u32_le(data, 8u64)
+    let pos: u64 = 12u64
+    let h: u64 = FNV_OFFSET
+    let corrupt_rejected: u64 = 0u64
+
+    let phrase_buf: [u8; 256] = [0u8; 256]
+    let ent_buf: [u8; 32] = [0u8; 32]
+    let seed_buf: [u8; 64] = [0u8; 64]
+
+    // Phase 1: Entropy -> Mnemonic -> Format -> Parse -> Validate -> Entropy Round-Trip
+    let i: u64 = 0u64
+    while i < p1_count {
+        if pos + 2u64 > n { return REJECTED }
+        let ent_len: u64 = data[pos].to_u64()
+        let corrupt: u8 = data[pos + 1u64]
+        pos += 2u64
+        if pos + ent_len > n { return REJECTED }
+        let ent: [u8] = data[pos..pos + ent_len]
+        pos += ent_len
+
+        let .Ok(m) = try bip39_mnemonic.from_entropy(ent) else { return REJECTED }
+        let .Ok(plen) = try bip39_mnemonic.format_phrase_into(m, mut phrase_buf) else { return REJECTED }
+
+        h = mix(h, m.word_count().to_u64())
+        h = mix(h, m.checksum().to_u64())
+        h = mix(h, plen)
+        h = fold_bytes(h, phrase_buf[0u64..plen])
+
+        let .Ok(m2) = try bip39_mnemonic.parse(phrase_buf[0u64..plen]) else { return REJECTED }
+        let .Ok(elen) = try bip39_mnemonic.to_entropy_into(m2, mut ent_buf) else { return REJECTED }
+        if elen != ent_len || !bytes_eq(ent_buf[0u64..elen], ent) {
+            return REJECTED
+        }
+        h = mix(h, m2.checksum().to_u64())
+        h = fold_bytes(h, ent_buf[0u64..elen])
+
+        if corrupt == 1u8 {
+            if pos + 2u64 > n { return REJECTED }
+            let bad_len: u64 = read_u16_le(data, pos)
+            pos += 2u64
+            if pos + bad_len > n { return REJECTED }
+            let bad_bytes: [u8] = data[pos..pos + bad_len]
+            pos += bad_len
+
+            match try bip39_mnemonic.parse(bad_bytes) {
+                .Err(.InvalidChecksum) => {
+                    corrupt_rejected += 1u64
+                    h = mix(h, 0xc5e1u64)
+                    h = mix(h, bad_len)
+                },
+                _ => return REJECTED,
+            }
+        } else if corrupt != 0u8 {
+            return REJECTED
+        }
+        i += 1u64
+    }
+
+    // Phase 2: Full 2,048-round PBKDF2-HMAC-SHA512 Seed Derivation
+    let j: u64 = 0u64
+    while j < p2_count {
+        if pos + 2u64 > n { return REJECTED }
+        let plen: u64 = read_u16_le(data, pos)
+        pos += 2u64
+        if pos + plen > n { return REJECTED }
+        let pbytes: [u8] = data[pos..pos + plen]
+        pos += plen
+
+        if pos + 2u64 > n { return REJECTED }
+        let pass_len: u64 = read_u16_le(data, pos)
+        pos += 2u64
+        if pos + pass_len > n { return REJECTED }
+        let pass_bytes: [u8] = data[pos..pos + pass_len]
+        pos += pass_len
+
+        let .Ok(m) = try bip39_mnemonic.parse(pbytes) else { return REJECTED }
+        let .Ok(_) = try bip39_mnemonic.to_seed_into(m, pass_bytes, mut seed_buf) else { return REJECTED }
+
+        h = mix(h, m.word_count().to_u64())
+        h = mix(h, m.checksum().to_u64())
+        h = mix(h, pass_len)
+        h = fold_bytes(h, seed_buf)
+        j += 1u64
+    }
+
+    if pos != n { return REJECTED }
+    h = mix(h, p1_count)
+    h = mix(h, p2_count)
+    h = mix(h, corrupt_rejected)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED { return REJECTED }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn smoke_one_call_zero_alloc(sample: [u8]) -> u64 {
+    one_call(sample)
+}
+
+test "bench_kernel_smoke_zero_alloc" {
+    // Build a minimal valid "B391" bundle with 1 Phase-1 item (with corrupt check) and 1 Phase-2 item
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("B391")
+    b.push_u32_le(1u32)
+    b.push_u32_le(1u32)
+
+    // Phase 1 item: 16 zero bytes + corrupt flag 1 + corrupted phrase
+    b.push_byte(16u8)
+    b.push_byte(1u8)
+    let z16: [u8; 16] = [0u8; 16]
+    b.push_bytes(z16)
+    let bad: str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon able"
+    b.push_u16_le(bad.len().to_u16())
+    b.push_str(bad)
+
+    // Phase 2 item: Trezor vector 01 + "TREZOR"
+    let p2: str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+    b.push_u16_le(p2.len().to_u16())
+    b.push_str(p2)
+    let pass: str = "TREZOR"
+    b.push_u16_le(pass.len().to_u16())
+    b.push_str(pass)
+
+    let cs: u64 = smoke_one_call_zero_alloc(b.view_of())
+    assert cs != REJECTED
+    assert run_kernel(b.view_of(), 0u32, 1u32) == cs
+}
