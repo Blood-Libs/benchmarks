@@ -1,0 +1,261 @@
+/// Blood anti-cheat benchmark kernel for `339-xorf` (`Xor8`, `Xor16`, `BinaryFuse8`, `BinaryFuse16`).
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline
+fn fold_u8_slice(h: u64, fps: [u8]) -> u64 {
+    let acc: u64 = h
+    for i in 0u64..fps.len() {
+        acc = mix(acc, fps[i].to_u64())
+    }
+    acc
+}
+
+@inline
+fn fold_u16_slice(h: u64, fps: [u16]) -> u64 {
+    let acc: u64 = h
+    for i in 0u64..fps.len() {
+        acc = mix(acc, fps[i].to_u64())
+    }
+    acc
+}
+
+fn probe_and_fold<F: xorf.Filter>(
+    h_in: u64,
+    filter: F,
+    present: [u64],
+    absent: [u64],
+    rounds: u64,
+) -> (u64, bool) {
+    let h: u64 = h_in
+    let present_hits: u64 = 0u64
+    let absent_hits: u64 = 0u64
+    let word: u64 = 0u64
+    let bit: u64 = 0u64
+    let np: u64 = present.len()
+    let na: u64 = absent.len()
+
+    for _r in 0u64..rounds {
+        for i in 0u64..np {
+            let hit: bool = filter.contains_digest(present[i])
+            if !hit {
+                return (REJECTED, false)
+            }
+            present_hits += 1u64
+            word = word | (1u64 << bit)
+            bit += 1u64
+            if bit == 64u64 {
+                h = mix(h, word)
+                word = 0u64
+                bit = 0u64
+            }
+        }
+        for i in 0u64..na {
+            let hit: bool = filter.contains_digest(absent[i])
+            if hit {
+                absent_hits += 1u64
+                word = word | (1u64 << bit)
+            }
+            bit += 1u64
+            if bit == 64u64 {
+                h = mix(h, word)
+                word = 0u64
+                bit = 0u64
+            }
+        }
+    }
+
+    if bit > 0u64 {
+        h = mix(h, word)
+    }
+    h = mix(h, present_hits)
+    h = mix(h, absent_hits)
+    (h, true)
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 24u64 {
+        return REJECTED
+    }
+    // ASCII magic "XRFB"
+    if data[0u64] != 88u8 || data[1u64] != 82u8 || data[2u64] != 70u8 || data[3u64] != 66u8 {
+        return REJECTED
+    }
+
+    let n_small: u64 = std.bytes.load_u32_le(data, 4u64).to_u64()
+    let n_med: u64 = std.bytes.load_u32_le(data, 8u64).to_u64()
+    let n_large: u64 = std.bytes.load_u32_le(data, 12u64).to_u64()
+    let n_absent: u64 = std.bytes.load_u32_le(data, 16u64).to_u64()
+    let rounds: u64 = std.bytes.load_u32_le(data, 20u64).to_u64()
+
+    if n_small == 0u64 || n_small > n_med || n_med > n_large || n_absent < n_large || rounds == 0u64 {
+        return REJECTED
+    }
+    let expected: u64 = 24u64 + (n_large + n_absent) * 8u64
+    if n != expected {
+        return REJECTED
+    }
+
+    let keys: Vec<u64> = Vec.with_capacity<u64>(n_large)
+    let pos: u64 = 24u64
+    for _ in 0u64..n_large {
+        keys.push(std.bytes.load_u64_le(data, pos))
+        pos += 8u64
+    }
+    let absent: Vec<u64> = Vec.with_capacity<u64>(n_absent)
+    for _ in 0u64..n_absent {
+        absent.push(std.bytes.load_u64_le(data, pos))
+        pos += 8u64
+    }
+
+    let keys_view: [u64] = keys.view_of()
+    let absent_view: [u64] = absent.view_of()
+    let k_small: [u64] = keys_view[0u64..n_small]
+    let a_small: [u64] = absent_view[0u64..n_small]
+    let k_med: [u64] = keys_view[0u64..n_med]
+    let a_med: [u64] = absent_view[0u64..n_med]
+    let k_large: [u64] = keys_view[0u64..n_large]
+    let a_large: [u64] = absent_view[0u64..n_large]
+
+    let h: u64 = FNV_OFFSET
+
+    // 1. Xor8 on small set
+    let r_x8s: Result<xorf.Xor8, xorf.XorfError> = try xorf.Xor8.from_digests(k_small)
+    let .Ok(x8s) = r_x8s else { return REJECTED }
+    h = mix(h, x8s.seed())
+    h = mix(h, x8s.block_length())
+    h = mix(h, x8s.len())
+    h = fold_u8_slice(h, x8s.fingerprints())
+    let (h1, ok1) = probe_and_fold(h, x8s, k_small, a_small, rounds)
+    if !ok1 { return REJECTED }
+    h = h1
+
+    // 2. BinaryFuse8 on small set
+    let r_bf8s: Result<xorf.BinaryFuse8, xorf.XorfError> = try xorf.BinaryFuse8.try_from_digests(k_small)
+    let .Ok(bf8s) = r_bf8s else { return REJECTED }
+    h = mix(h, bf8s.seed())
+    h = mix(h, bf8s.segment_length().to_u64())
+    h = mix(h, bf8s.segment_length_mask().to_u64())
+    h = mix(h, bf8s.segment_count_length().to_u64())
+    h = mix(h, bf8s.len())
+    h = fold_u8_slice(h, bf8s.fingerprints())
+    let (h2, ok2) = probe_and_fold(h, bf8s, k_small, a_small, rounds)
+    if !ok2 { return REJECTED }
+    h = h2
+
+    // 3. Xor16 on medium set
+    let r_x16m: Result<xorf.Xor16, xorf.XorfError> = try xorf.Xor16.from_digests(k_med)
+    let .Ok(x16m) = r_x16m else { return REJECTED }
+    h = mix(h, x16m.seed())
+    h = mix(h, x16m.block_length())
+    h = mix(h, x16m.len())
+    h = fold_u16_slice(h, x16m.fingerprints())
+    let (h3, ok3) = probe_and_fold(h, x16m, k_med, a_med, rounds)
+    if !ok3 { return REJECTED }
+    h = h3
+
+    // 4. BinaryFuse16 on medium set
+    let r_bf16m: Result<xorf.BinaryFuse16, xorf.XorfError> = try xorf.BinaryFuse16.try_from_digests(k_med)
+    let .Ok(bf16m) = r_bf16m else { return REJECTED }
+    h = mix(h, bf16m.seed())
+    h = mix(h, bf16m.segment_length().to_u64())
+    h = mix(h, bf16m.segment_length_mask().to_u64())
+    h = mix(h, bf16m.segment_count_length().to_u64())
+    h = mix(h, bf16m.len())
+    h = fold_u16_slice(h, bf16m.fingerprints())
+    let (h4, ok4) = probe_and_fold(h, bf16m, k_med, a_med, rounds)
+    if !ok4 { return REJECTED }
+    h = h4
+
+    // 5. BinaryFuse8 on large set
+    let r_bf8l: Result<xorf.BinaryFuse8, xorf.XorfError> = try xorf.BinaryFuse8.try_from_digests(k_large)
+    let .Ok(bf8l) = r_bf8l else { return REJECTED }
+    h = mix(h, bf8l.seed())
+    h = mix(h, bf8l.segment_length().to_u64())
+    h = mix(h, bf8l.segment_length_mask().to_u64())
+    h = mix(h, bf8l.segment_count_length().to_u64())
+    h = mix(h, bf8l.len())
+    h = fold_u8_slice(h, bf8l.fingerprints())
+    let (h5, ok5) = probe_and_fold(h, bf8l, k_large, a_large, 1u64)
+    if !ok5 { return REJECTED }
+    h = h5
+
+    // 6. Xor8 on large set
+    let r_x8l: Result<xorf.Xor8, xorf.XorfError> = try xorf.Xor8.from_digests(k_large)
+    let .Ok(x8l) = r_x8l else { return REJECTED }
+    h = mix(h, x8l.seed())
+    h = mix(h, x8l.block_length())
+    h = mix(h, x8l.len())
+    h = fold_u8_slice(h, x8l.fingerprints())
+    let (h6, ok6) = probe_and_fold(h, x8l, k_large, a_large, 1u64)
+    if !ok6 { return REJECTED }
+    h = h6
+
+    if h == REJECTED {
+        h ^ 1u64
+    } else {
+        h
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let seed64: u64 = seed.to_u64()
+    for i in 0u64..iters.to_u64() {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let n_small: u32 = 16u32
+    let n_med: u32 = 32u32
+    let n_large: u32 = 64u32
+    let n_absent: u32 = 64u32
+    let rounds: u32 = 2u32
+
+    let sample: Vec<u8> = Vec.with_capacity<u8>(24u64 + 128u64 * 8u64)
+    sample.push(88u8)
+    sample.push(82u8)
+    sample.push(70u8)
+    sample.push(66u8)
+    sample.push_u32_le(n_small)
+    sample.push_u32_le(n_med)
+    sample.push_u32_le(n_large)
+    sample.push_u32_le(n_absent)
+    sample.push_u32_le(rounds)
+
+    let st_p: u64 = 0x3390_0001u64
+    for _ in 0u64..64u64 {
+        sample.push_u64_le(xorf.splitmix64(mut st_p))
+    }
+    let st_a: u64 = 0x3390_0002u64
+    for _ in 0u64..64u64 {
+        sample.push_u64_le(xorf.splitmix64(mut st_a))
+    }
+
+    let c1: u64 = one_call(sample.view_of())
+    assert c1 != REJECTED
+    assert c1 == 0xdf04_dc66_b230_5039u64
+    assert run_kernel(sample.view_of(), 0u32, 1u32) == c1
+    assert run_kernel(sample.view_of(), 7u32, 2u32) != REJECTED
+
+    // Invalid input rejected cleanly
+    let bad: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    assert one_call(bad) == REJECTED
+}

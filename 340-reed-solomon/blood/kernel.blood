@@ -1,0 +1,394 @@
+namespace bench_kernel
+
+priv const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+priv const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+priv const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+priv const HEADER_LEN: u64 = 16u64
+priv const STRIPE_STRIDE: u64 = 20u64
+priv const MAX_STRIPE_BYTES: u64 = 229376u64 // 14 * 16384 = 229376 >= 20 * 8192 = 163840
+priv const MAX_PARITY_BYTES: u64 = 65536u64  // 4 * 16384
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_words(h0: u64, data: [u8], off: u64, len: u64) -> u64
+requires off + len <= data.len()
+{
+    let h: u64 = h0
+    let full: u64 = len & ~7u64
+    let i: u64 = 0u64
+    while i < full {
+        h = mix(h, std.bytes.load_u64_le(data, off + i))
+        i += 8u64
+    }
+    while i < len {
+        h = mix(h, data[off + i].to_u64())
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+@inline
+priv fn copy_range(src: [u8], src_off: u64, mut dst: [u8], dst_off: u64, len: u64)
+requires src_off + len <= src.len() && dst_off + len <= dst.len()
+{
+    let i: u64 = 0u64
+    while i + 32u64 <= len {
+        std.simd.u8x32.store(std.simd.u8x32.load(src, src_off + i), mut dst, dst_off + i)
+        i += 32u64
+    }
+    while i + 8u64 <= len {
+        std.bytes.store_u64_le_slice(mut dst, dst_off + i, std.bytes.load_u64_le(src, src_off + i))
+        i += 8u64
+    }
+    while i < len {
+        dst[dst_off + i] = src[src_off + i]
+        i += 1u64
+    }
+}
+
+@inline
+priv fn fill_range(mut dst: [u8], off: u64, len: u64, val: u8)
+requires off + len <= dst.len()
+{
+    let v32: simd<u8, 32> = std.simd.u8x32.splat(val)
+    let i: u64 = 0u64
+    while i + 32u64 <= len {
+        std.simd.u8x32.store(v32, mut dst, off + i)
+        i += 32u64
+    }
+    while i < len {
+        dst[off + i] = val
+        i += 1u64
+    }
+}
+
+@inline
+priv fn ranges_eq(a: [u8], a_off: u64, b: [u8], b_off: u64, len: u64) -> bool
+requires a_off + len <= a.len() && b_off + len <= b.len()
+{
+    let i: u64 = 0u64
+    while i + 32u64 <= len {
+        let va: simd<u8, 32> = std.simd.u8x32.load(a, a_off + i)
+        let vb: simd<u8, 32> = std.simd.u8x32.load(b, b_off + i)
+        if !std.simd.boolx32.all(va == vb) {
+            return false
+        }
+        i += 32u64
+    }
+    while i + 8u64 <= len {
+        if std.bytes.load_u64_le(a, a_off + i) != std.bytes.load_u64_le(b, b_off + i) {
+            return false
+        }
+        i += 8u64
+    }
+    while i < len {
+        if a[a_off + i] != b[b_off + i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < HEADER_LEN + STRIPE_STRIDE + 64u64 {
+        return REJECTED
+    }
+    if data[0u64] != 0x52u8 || data[1u64] != 0x53u8 || data[2u64] != 0x30u8 || data[3u64] != 0x38u8 {
+        return REJECTED
+    }
+    let stripe_count: u64 = read_u32_le(data, 4u64)
+    let pool_len: u64 = read_u32_le(data, 8u64)
+    if stripe_count == 0u64 || pool_len < 64u64 {
+        return REJECTED
+    }
+    let pool_start: u64 = HEADER_LEN + stripe_count * STRIPE_STRIDE
+    if pool_start > n || n - pool_start != pool_len {
+        return REJECTED
+    }
+    let pool: [u8] = data[pool_start..n]
+
+    let rs_10_4: reed_solomon.ReedSolomon = match try reed_solomon.ReedSolomon.new(10u64, 4u64) {
+        .Ok(r) => move r
+        .Err(_) => return REJECTED
+    }
+    let rs_16_4: reed_solomon.ReedSolomon = match try reed_solomon.ReedSolomon.new(16u64, 4u64) {
+        .Ok(r) => move r
+        .Err(_) => return REJECTED
+    }
+    let rs_6_3: reed_solomon.ReedSolomon = match try reed_solomon.ReedSolomon.new(6u64, 3u64) {
+        .Ok(r) => move r
+        .Err(_) => return REJECTED
+    }
+
+    let sc_10_4: reed_solomon.ReconstructScratch = rs_10_4.make_scratch()
+    let sc_16_4: reed_solomon.ReconstructScratch = rs_16_4.make_scratch()
+    let sc_6_3: reed_solomon.ReconstructScratch = rs_6_3.make_scratch()
+
+    let stripe_vec: Vec<u8> = Vec.filled<u8>(MAX_STRIPE_BYTES, 0u8)
+    let parity_scratch_vec: Vec<u8> = Vec.filled<u8>(MAX_PARITY_BYTES, 0u8)
+    let master_parity_vec: Vec<u8> = Vec.filled<u8>(MAX_PARITY_BYTES, 0u8)
+
+    let h: u64 = FNV_OFFSET
+    for s in 0u64..stripe_count {
+        let off: u64 = HEADER_LEN + s * STRIPE_STRIDE
+        let profile: u64 = data[off].to_u64()
+        let k: u64 = data[off + 1u64].to_u64()
+        let m: u64 = data[off + 2u64].to_u64()
+        let ecount: u64 = data[off + 3u64].to_u64()
+        let slen: u64 = read_u32_le(data, off + 4u64)
+        let pool_off: u64 = read_u32_le(data, off + 8u64)
+        let e0: u64 = data[off + 12u64].to_u64()
+        let e1: u64 = data[off + 13u64].to_u64()
+        let e2: u64 = data[off + 14u64].to_u64()
+        let e3: u64 = data[off + 15u64].to_u64()
+        let corrupt_pos: u64 = read_u32_le(data, off + 16u64)
+
+        let total: u64 = k + m
+        let data_bytes: u64 = k * slen
+        let parity_bytes: u64 = m * slen
+        let total_bytes: u64 = total * slen
+        if slen == 0u64 || total_bytes > MAX_STRIPE_BYTES || parity_bytes > MAX_PARITY_BYTES {
+            return REJECTED
+        }
+        if pool_off + data_bytes > pool_len || corrupt_pos >= total_bytes {
+            return REJECTED
+        }
+
+        let stripe: [u8] = stripe_vec.slice_mut(0u64, total_bytes)
+        let pscratch: [u8] = parity_scratch_vec.slice_mut(0u64, parity_bytes)
+        let mparity: [u8] = master_parity_vec.slice_mut(0u64, parity_bytes)
+
+        copy_range(pool, pool_off, mut stripe, 0u64, data_bytes)
+
+        if profile == 0u64 {
+            if k != 10u64 || m != 4u64 || ecount != 4u64 {
+                return REJECTED
+            }
+            if (try rs_10_4.encode_flat(mut stripe, slen)).is_err() {
+                return REJECTED
+            }
+            copy_range(stripe, data_bytes, mut mparity, 0u64, parity_bytes)
+            h = fold_words(h, stripe, data_bytes, parity_bytes)
+
+            let ok1: bool = rs_10_4.verify_flat_with_scratch(stripe, slen, mut pscratch) ?? false
+            if !ok1 {
+                return REJECTED
+            }
+            h = mix(h, 1u64)
+
+            let pres: [bool; 14] = [true; 14]
+            let eidx: [u64; 4] = [e0, e1, e2, e3]
+            for e in 0u64..4u64 {
+                let idx: u64 = eidx[e]
+                if idx >= 14u64 { return REJECTED }
+                pres[idx] = false
+                fill_range(mut stripe, idx * slen, slen, 0xa5u8)
+            }
+            if (try rs_10_4.reconstruct_flat_with_scratch(mut stripe, slen, mut pres, mut sc_10_4)).is_err() {
+                return REJECTED
+            }
+            let ok2: bool = rs_10_4.verify_flat_with_scratch(stripe, slen, mut pscratch) ?? false
+            if !ok2 {
+                return REJECTED
+            }
+            if !ranges_eq(stripe, 0u64, pool, pool_off, data_bytes)
+                || !ranges_eq(stripe, data_bytes, mparity, 0u64, parity_bytes)
+            {
+                return REJECTED
+            }
+            for e in 0u64..4u64 {
+                h = fold_words(h, stripe, eidx[e] * slen, slen)
+            }
+        } else if profile == 1u64 {
+            if k != 16u64 || m != 4u64 || ecount != 4u64 {
+                return REJECTED
+            }
+            if (try rs_16_4.encode_flat(mut stripe, slen)).is_err() {
+                return REJECTED
+            }
+            copy_range(stripe, data_bytes, mut mparity, 0u64, parity_bytes)
+            h = fold_words(h, stripe, data_bytes, parity_bytes)
+
+            stripe[corrupt_pos] = stripe[corrupt_pos] ^ 1u8
+            let bad_ok: bool = rs_16_4.verify_flat_with_scratch(stripe, slen, mut pscratch) ?? true
+            if bad_ok {
+                return REJECTED
+            }
+            h = mix(h, 0xf0u64)
+            stripe[corrupt_pos] = stripe[corrupt_pos] ^ 1u8
+
+            let pres: [bool; 20] = [true; 20]
+            let eidx: [u64; 4] = [e0, e1, e2, e3]
+            for e in 0u64..4u64 {
+                let idx: u64 = eidx[e]
+                if idx >= 20u64 { return REJECTED }
+                pres[idx] = false
+                fill_range(mut stripe, idx * slen, slen, 0x5au8)
+            }
+            if (try rs_16_4.reconstruct_flat_with_scratch(mut stripe, slen, mut pres, mut sc_16_4)).is_err() {
+                return REJECTED
+            }
+            let ok2: bool = rs_16_4.verify_flat_with_scratch(stripe, slen, mut pscratch) ?? false
+            if !ok2 {
+                return REJECTED
+            }
+            if !ranges_eq(stripe, 0u64, pool, pool_off, data_bytes)
+                || !ranges_eq(stripe, data_bytes, mparity, 0u64, parity_bytes)
+            {
+                return REJECTED
+            }
+            for e in 0u64..4u64 {
+                h = fold_words(h, stripe, eidx[e] * slen, slen)
+            }
+        } else if profile == 2u64 {
+            if k != 6u64 || m != 3u64 || ecount != 3u64 {
+                return REJECTED
+            }
+            if (try rs_6_3.encode_flat(mut stripe, slen)).is_err() {
+                return REJECTED
+            }
+            copy_range(stripe, data_bytes, mut mparity, 0u64, parity_bytes)
+            h = fold_words(h, stripe, data_bytes, parity_bytes)
+
+            fill_range(mut stripe, data_bytes, parity_bytes, 0xccu8)
+            for d in 0u64..6u64 {
+                if (try rs_6_3.encode_single_flat(d, mut stripe, slen)).is_err() {
+                    return REJECTED
+                }
+            }
+            let ok1: bool = rs_6_3.verify_flat_with_scratch(stripe, slen, mut pscratch) ?? false
+            if !ok1 || !ranges_eq(stripe, data_bytes, mparity, 0u64, parity_bytes) {
+                return REJECTED
+            }
+            h = mix(h, 0x51u64)
+
+            let pres: [bool; 9] = [true; 9]
+            let eidx: [u64; 3] = [e0, e1, e2]
+            for e in 0u64..3u64 {
+                let idx: u64 = eidx[e]
+                if idx >= 9u64 { return REJECTED }
+                pres[idx] = false
+                fill_range(mut stripe, idx * slen, slen, 0x3cu8)
+            }
+            if (try rs_6_3.reconstruct_flat_with_scratch(mut stripe, slen, mut pres, mut sc_6_3)).is_err() {
+                return REJECTED
+            }
+            let ok2: bool = rs_6_3.verify_flat_with_scratch(stripe, slen, mut pscratch) ?? false
+            if !ok2 {
+                return REJECTED
+            }
+            if !ranges_eq(stripe, 0u64, pool, pool_off, data_bytes)
+                || !ranges_eq(stripe, data_bytes, mparity, 0u64, parity_bytes)
+            {
+                return REJECTED
+            }
+            for e in 0u64..3u64 {
+                h = fold_words(h, stripe, eidx[e] * slen, slen)
+            }
+        } else {
+            return REJECTED
+        }
+
+        h = mix(h, (profile << 24u64) | (k << 16u64) | (m << 8u64) | ecount)
+        h = mix(h, slen)
+    }
+
+    h = mix(h, stripe_count)
+    h = mix(h, pool_len)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s64: u64 = seed.to_u64()
+    for i in 0u64..n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s64 ^ i)
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn splitmix64_next(st: u64) -> (u64, u64) {
+    let ns: u64 = st + 0x9e37_79b9_7f4a_7c15u64
+    let z: u64 = ns
+    z = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    (ns, z ^ (z >> 31u64))
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 0xffu64).to_u8())
+    out.push(((v >> 8u64) & 0xffu64).to_u8())
+    out.push(((v >> 16u64) & 0xffu64).to_u8())
+    out.push(((v >> 24u64) & 0xffu64).to_u8())
+}
+
+test "bench_kernel_smoke_matches_js_oracle" {
+    // Rebuilds the exact 3-stripe smoke fixture from gen_fixture.mjs and asserts
+    // bit-for-bit equality with the independent JS GF(2^8) oracle checksum.
+    let pool_len: u64 = 1024u64
+    let buf: Vec<u8> = Vec.with_capacity<u8>(16u64 + 60u64 + pool_len)
+    buf.push(0x52u8); buf.push(0x53u8); buf.push(0x30u8); buf.push(0x38u8)
+    push_u32_le(mut buf, 3u64)
+    push_u32_le(mut buf, pool_len)
+    push_u32_le(mut buf, 0u64)
+
+    // Stripe 0: RS(10,4), slen=64, eidx=[0,3,10,13]
+    buf.push(0u8); buf.push(10u8); buf.push(4u8); buf.push(4u8)
+    push_u32_le(mut buf, 64u64)
+    push_u32_le(mut buf, 0u64)
+    buf.push(0u8); buf.push(3u8); buf.push(10u8); buf.push(13u8)
+    push_u32_le(mut buf, 137u64 % (14u64 * 64u64))
+
+    // Stripe 1: RS(16,4), slen=48, eidx=[0,5,10,15]
+    buf.push(1u8); buf.push(16u8); buf.push(4u8); buf.push(4u8)
+    push_u32_le(mut buf, 48u64)
+    push_u32_le(mut buf, (7919u64 + 1031u64) % (pool_len - 16u64 * 48u64))
+    buf.push(0u8); buf.push(5u8); buf.push(10u8); buf.push(15u8)
+    push_u32_le(mut buf, (4099u64 + 137u64) % (20u64 * 48u64))
+
+    // Stripe 2: RS(6,3), slen=64, eidx=[0,3,8]
+    buf.push(2u8); buf.push(6u8); buf.push(3u8); buf.push(3u8)
+    push_u32_le(mut buf, 64u64)
+    push_u32_le(mut buf, (2u64 * 7919u64 + 2u64 * 1031u64) % (pool_len - 6u64 * 64u64))
+    buf.push(0u8); buf.push(3u8); buf.push(8u8); buf.push(0u8)
+    push_u32_le(mut buf, (2u64 * 4099u64 + 137u64) % (9u64 * 64u64))
+
+    let st: u64 = 0x534e_4950_4552_0340u64
+    let pos: u64 = 0u64
+    while pos < pool_len {
+        let (ns, w) = splitmix64_next(st)
+        st = ns
+        for b in 0u64..8u64 {
+            if pos < pool_len {
+                buf.push(((w >> (b * 8u64)) & 0xffu64).to_u8())
+                pos += 1u64
+            }
+        }
+    }
+
+    let got: u64 = one_call(buf.view_of())
+    assert got != REJECTED
+    assert got == 10996413412784005839u64
+    assert run_kernel(buf.view_of(), 0u32, 1u32) == 10996413412784005839u64
+}

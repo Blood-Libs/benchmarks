@@ -1,0 +1,452 @@
+namespace bench_kernel
+
+priv const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+priv const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+priv const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+priv const HEADER_LEN: u64 = 16u64
+priv const RECORD_STRIDE: u64 = 16u64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, bytes: [u8]) -> u64 {
+    let h: u64 = h0
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        h = mix(h, bytes[i].to_u64())
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+@inline(always)
+priv fn run_sha3_256(mut hasher: sha3.Sha3_256, msg: [u8], chunks: u8, split_seed: u64) -> [u8; 32] {
+    let len: u64 = msg.len()
+    if chunks == 1u8 || len < 4u64 {
+        hasher.update(msg)
+    } else if chunks == 2u8 {
+        let cut: u64 = (split_seed % (len - 1u64)) + 1u64
+        hasher.update(msg[0u64..cut])
+        hasher.update(msg[cut..len])
+    } else if chunks == 3u8 {
+        let c1: u64 = (split_seed % (len / 2u64)) + 1u64
+        let c2: u64 = c1 + (((split_seed >> 8u64) % (len - c1 - 1u64)) + 1u64)
+        hasher.update(msg[0u64..c1])
+        hasher.update(msg[c1..c2])
+        hasher.update(msg[c2..len])
+    } else {
+        let step: u64 = (split_seed % 199u64) + 17u64
+        let pos: u64 = 0u64
+        while pos < len {
+            let end: u64 = if pos + step > len { len } else { pos + step }
+            hasher.update(msg[pos..end])
+            pos = end
+        }
+    }
+    hasher.finalize_reset()
+}
+
+@inline(always)
+priv fn run_sha3_512(mut hasher: sha3.Sha3_512, msg: [u8], chunks: u8, split_seed: u64) -> [u8; 64] {
+    let len: u64 = msg.len()
+    if chunks == 1u8 || len < 4u64 {
+        hasher.update(msg)
+    } else if chunks == 2u8 {
+        let cut: u64 = (split_seed % (len - 1u64)) + 1u64
+        hasher.update(msg[0u64..cut])
+        hasher.update(msg[cut..len])
+    } else if chunks == 3u8 {
+        let c1: u64 = (split_seed % (len / 2u64)) + 1u64
+        let c2: u64 = c1 + (((split_seed >> 8u64) % (len - c1 - 1u64)) + 1u64)
+        hasher.update(msg[0u64..c1])
+        hasher.update(msg[c1..c2])
+        hasher.update(msg[c2..len])
+    } else {
+        let step: u64 = (split_seed % 199u64) + 17u64
+        let pos: u64 = 0u64
+        while pos < len {
+            let end: u64 = if pos + step > len { len } else { pos + step }
+            hasher.update(msg[pos..end])
+            pos = end
+        }
+    }
+    hasher.finalize_reset()
+}
+
+@inline(always)
+priv fn run_keccak256(mut hasher: sha3.Keccak256, msg: [u8], chunks: u8, split_seed: u64) -> [u8; 32] {
+    let len: u64 = msg.len()
+    if chunks == 1u8 || len < 4u64 {
+        hasher.update(msg)
+    } else if chunks == 2u8 {
+        let cut: u64 = (split_seed % (len - 1u64)) + 1u64
+        hasher.update(msg[0u64..cut])
+        hasher.update(msg[cut..len])
+    } else if chunks == 3u8 {
+        let c1: u64 = (split_seed % (len / 2u64)) + 1u64
+        let c2: u64 = c1 + (((split_seed >> 8u64) % (len - c1 - 1u64)) + 1u64)
+        hasher.update(msg[0u64..c1])
+        hasher.update(msg[c1..c2])
+        hasher.update(msg[c2..len])
+    } else {
+        let step: u64 = (split_seed % 199u64) + 17u64
+        let pos: u64 = 0u64
+        while pos < len {
+            let end: u64 = if pos + step > len { len } else { pos + step }
+            hasher.update(msg[pos..end])
+            pos = end
+        }
+    }
+    hasher.finalize_reset()
+}
+
+@inline(always)
+priv fn run_sha3_224(mut hasher: sha3.Sha3_224, msg: [u8], chunks: u8, split_seed: u64) -> [u8; 28] {
+    let len: u64 = msg.len()
+    if chunks == 1u8 || len < 4u64 {
+        hasher.update(msg)
+    } else if chunks == 2u8 {
+        let cut: u64 = (split_seed % (len - 1u64)) + 1u64
+        hasher.update(msg[0u64..cut])
+        hasher.update(msg[cut..len])
+    } else if chunks == 3u8 {
+        let c1: u64 = (split_seed % (len / 2u64)) + 1u64
+        let c2: u64 = c1 + (((split_seed >> 8u64) % (len - c1 - 1u64)) + 1u64)
+        hasher.update(msg[0u64..c1])
+        hasher.update(msg[c1..c2])
+        hasher.update(msg[c2..len])
+    } else {
+        let step: u64 = (split_seed % 199u64) + 17u64
+        let pos: u64 = 0u64
+        while pos < len {
+            let end: u64 = if pos + step > len { len } else { pos + step }
+            hasher.update(msg[pos..end])
+            pos = end
+        }
+    }
+    hasher.finalize_reset()
+}
+
+@inline(always)
+priv fn run_sha3_384(mut hasher: sha3.Sha3_384, msg: [u8], chunks: u8, split_seed: u64) -> [u8; 48] {
+    let len: u64 = msg.len()
+    if chunks == 1u8 || len < 4u64 {
+        hasher.update(msg)
+    } else if chunks == 2u8 {
+        let cut: u64 = (split_seed % (len - 1u64)) + 1u64
+        hasher.update(msg[0u64..cut])
+        hasher.update(msg[cut..len])
+    } else if chunks == 3u8 {
+        let c1: u64 = (split_seed % (len / 2u64)) + 1u64
+        let c2: u64 = c1 + (((split_seed >> 8u64) % (len - c1 - 1u64)) + 1u64)
+        hasher.update(msg[0u64..c1])
+        hasher.update(msg[c1..c2])
+        hasher.update(msg[c2..len])
+    } else {
+        let step: u64 = (split_seed % 199u64) + 17u64
+        let pos: u64 = 0u64
+        while pos < len {
+            let end: u64 = if pos + step > len { len } else { pos + step }
+            hasher.update(msg[pos..end])
+            pos = end
+        }
+    }
+    hasher.finalize_reset()
+}
+
+@inline(always)
+priv fn run_keccak224(mut hasher: sha3.Keccak224, msg: [u8], chunks: u8, split_seed: u64) -> [u8; 28] {
+    let len: u64 = msg.len()
+    if chunks == 1u8 || len < 4u64 {
+        hasher.update(msg)
+    } else if chunks == 2u8 {
+        let cut: u64 = (split_seed % (len - 1u64)) + 1u64
+        hasher.update(msg[0u64..cut])
+        hasher.update(msg[cut..len])
+    } else if chunks == 3u8 {
+        let c1: u64 = (split_seed % (len / 2u64)) + 1u64
+        let c2: u64 = c1 + (((split_seed >> 8u64) % (len - c1 - 1u64)) + 1u64)
+        hasher.update(msg[0u64..c1])
+        hasher.update(msg[c1..c2])
+        hasher.update(msg[c2..len])
+    } else {
+        let step: u64 = (split_seed % 199u64) + 17u64
+        let pos: u64 = 0u64
+        while pos < len {
+            let end: u64 = if pos + step > len { len } else { pos + step }
+            hasher.update(msg[pos..end])
+            pos = end
+        }
+    }
+    hasher.finalize_reset()
+}
+
+@inline(always)
+priv fn run_keccak384(mut hasher: sha3.Keccak384, msg: [u8], chunks: u8, split_seed: u64) -> [u8; 48] {
+    let len: u64 = msg.len()
+    if chunks == 1u8 || len < 4u64 {
+        hasher.update(msg)
+    } else if chunks == 2u8 {
+        let cut: u64 = (split_seed % (len - 1u64)) + 1u64
+        hasher.update(msg[0u64..cut])
+        hasher.update(msg[cut..len])
+    } else if chunks == 3u8 {
+        let c1: u64 = (split_seed % (len / 2u64)) + 1u64
+        let c2: u64 = c1 + (((split_seed >> 8u64) % (len - c1 - 1u64)) + 1u64)
+        hasher.update(msg[0u64..c1])
+        hasher.update(msg[c1..c2])
+        hasher.update(msg[c2..len])
+    } else {
+        let step: u64 = (split_seed % 199u64) + 17u64
+        let pos: u64 = 0u64
+        while pos < len {
+            let end: u64 = if pos + step > len { len } else { pos + step }
+            hasher.update(msg[pos..end])
+            pos = end
+        }
+    }
+    hasher.finalize_reset()
+}
+
+@inline(always)
+priv fn run_keccak512(mut hasher: sha3.Keccak512, msg: [u8], chunks: u8, split_seed: u64) -> [u8; 64] {
+    let len: u64 = msg.len()
+    if chunks == 1u8 || len < 4u64 {
+        hasher.update(msg)
+    } else if chunks == 2u8 {
+        let cut: u64 = (split_seed % (len - 1u64)) + 1u64
+        hasher.update(msg[0u64..cut])
+        hasher.update(msg[cut..len])
+    } else if chunks == 3u8 {
+        let c1: u64 = (split_seed % (len / 2u64)) + 1u64
+        let c2: u64 = c1 + (((split_seed >> 8u64) % (len - c1 - 1u64)) + 1u64)
+        hasher.update(msg[0u64..c1])
+        hasher.update(msg[c1..c2])
+        hasher.update(msg[c2..len])
+    } else {
+        let step: u64 = (split_seed % 199u64) + 17u64
+        let pos: u64 = 0u64
+        while pos < len {
+            let end: u64 = if pos + step > len { len } else { pos + step }
+            hasher.update(msg[pos..end])
+            pos = end
+        }
+    }
+    hasher.finalize_reset()
+}
+
+@inline(always)
+priv fn run_keccak256_full(mut hasher: sha3.Keccak256Full, msg: [u8], chunks: u8, split_seed: u64) -> [u8; 200] {
+    let len: u64 = msg.len()
+    if chunks == 1u8 || len < 4u64 {
+        hasher.update(msg)
+    } else if chunks == 2u8 {
+        let cut: u64 = (split_seed % (len - 1u64)) + 1u64
+        hasher.update(msg[0u64..cut])
+        hasher.update(msg[cut..len])
+    } else if chunks == 3u8 {
+        let c1: u64 = (split_seed % (len / 2u64)) + 1u64
+        let c2: u64 = c1 + (((split_seed >> 8u64) % (len - c1 - 1u64)) + 1u64)
+        hasher.update(msg[0u64..c1])
+        hasher.update(msg[c1..c2])
+        hasher.update(msg[c2..len])
+    } else {
+        let step: u64 = (split_seed % 199u64) + 17u64
+        let pos: u64 = 0u64
+        while pos < len {
+            let end: u64 = if pos + step > len { len } else { pos + step }
+            hasher.update(msg[pos..end])
+            pos = end
+        }
+    }
+    hasher.finalize_reset()
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < HEADER_LEN + RECORD_STRIDE + 32u64 {
+        return REJECTED
+    }
+    // Header magic "SH3B"
+    if data[0u64] != 0x53u8 || data[1u64] != 0x48u8 || data[2u64] != 0x33u8 || data[3u64] != 0x42u8 {
+        return REJECTED
+    }
+    let record_count: u64 = read_u32_le(data, 4u64)
+    let pool_len: u64 = read_u32_le(data, 8u64)
+    if record_count == 0u64 || pool_len < 32u64 {
+        return REJECTED
+    }
+    let rec_start: u64 = HEADER_LEN
+    let pool_start: u64 = rec_start + record_count * RECORD_STRIDE
+    if pool_start > n || n - pool_start != pool_len {
+        return REJECTED
+    }
+
+    let pool: [u8] = data[pool_start..(pool_start + pool_len)]
+    let h_s224: sha3.Sha3_224 = sha3.Sha3_224.new()
+    let h_s256: sha3.Sha3_256 = sha3.Sha3_256.new()
+    let h_s384: sha3.Sha3_384 = sha3.Sha3_384.new()
+    let h_s512: sha3.Sha3_512 = sha3.Sha3_512.new()
+    let h_k224: sha3.Keccak224 = sha3.Keccak224.new()
+    let h_k256: sha3.Keccak256 = sha3.Keccak256.new()
+    let h_k384: sha3.Keccak384 = sha3.Keccak384.new()
+    let h_k512: sha3.Keccak512 = sha3.Keccak512.new()
+    let h_kfull: sha3.Keccak256Full = sha3.Keccak256Full.new()
+
+    let h: u64 = FNV_OFFSET
+    let r: u64 = 0u64
+    while r < record_count {
+        let off: u64 = rec_start + r * RECORD_STRIDE
+        let alg: u8 = data[off]
+        let chunks: u8 = data[off + 1u64]
+        let msg_off: u64 = read_u32_le(data, off + 4u64)
+        let msg_len: u64 = read_u32_le(data, off + 8u64)
+        let split_seed: u64 = read_u32_le(data, off + 12u64)
+        if alg > 8u8 || msg_off > pool_len || pool_len - msg_off < msg_len {
+            return REJECTED
+        }
+        let msg: [u8] = pool[msg_off..(msg_off + msg_len)]
+        if alg == 0u8 {
+            let d: [u8; 32] = run_sha3_256(mut h_s256, msg, chunks, split_seed)
+            h = fold_bytes(h, d)
+        } else if alg == 1u8 {
+            let d: [u8; 64] = run_sha3_512(mut h_s512, msg, chunks, split_seed)
+            h = fold_bytes(h, d)
+        } else if alg == 2u8 {
+            let d: [u8; 32] = run_keccak256(mut h_k256, msg, chunks, split_seed)
+            h = fold_bytes(h, d)
+        } else if alg == 3u8 {
+            let d: [u8; 28] = run_sha3_224(mut h_s224, msg, chunks, split_seed)
+            h = fold_bytes(h, d)
+        } else if alg == 4u8 {
+            let d: [u8; 48] = run_sha3_384(mut h_s384, msg, chunks, split_seed)
+            h = fold_bytes(h, d)
+        } else if alg == 5u8 {
+            let d: [u8; 28] = run_keccak224(mut h_k224, msg, chunks, split_seed)
+            h = fold_bytes(h, d)
+        } else if alg == 6u8 {
+            let d: [u8; 48] = run_keccak384(mut h_k384, msg, chunks, split_seed)
+            h = fold_bytes(h, d)
+        } else if alg == 7u8 {
+            let d: [u8; 64] = run_keccak512(mut h_k512, msg, chunks, split_seed)
+            h = fold_bytes(h, d)
+        } else {
+            let d: [u8; 200] = run_keccak256_full(mut h_kfull, msg, chunks, split_seed)
+            h = fold_bytes(h, d)
+        }
+        h = mix(h, alg.to_u64())
+        h = mix(h, msg_len)
+        r += 1u64
+    }
+
+    h = mix(h, record_count)
+    h = mix(h, pool_len)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let limit: u64 = iters.to_u64()
+    let s64: u64 = seed.to_u64()
+    while i < limit {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s64 ^ i)
+        i += 1u64
+    }
+    h
+}
+
+// ---------------------------------------------------------------------------
+// Smoke test matching `gen_fixture.mjs --oracle` 18-record OpenSSL oracle checksum
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn sm_fill(mut dst: [u8], seed0: u64) {
+    let st: u64 = seed0
+    let pos: u64 = 0u64
+    let n: u64 = dst.len()
+    while pos < n {
+        st = st + 0x9e37_79b9_7f4a_7c15u64
+        let z: u64 = st
+        z = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+        z = (z ^ (z >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+        let w: u64 = z ^ (z >> 31u64)
+        let b: u64 = 0u64
+        while b < 8u64 && pos < n {
+            dst[pos] = ((w >> (b * 8u64)) & 0xffu64).to_u8()
+            b += 1u64
+            pos += 1u64
+        }
+    }
+}
+
+test "bench_kernel_smoke" {
+    let lens: [u64; 18] = [
+        32u64, 64u64, 136u64, 256u64, 512u64, 32u64, 64u64, 136u64, 256u64,
+        512u64, 136u64, 64u64, 32u64, 256u64, 136u64, 512u64, 64u64, 256u64,
+    ]
+    let chunk_modes: [u8; 18] = [
+        1u8, 2u8, 3u8, 5u8, 1u8, 2u8, 3u8, 5u8, 1u8,
+        2u8, 3u8, 5u8, 1u8, 2u8, 3u8, 5u8, 2u8, 3u8,
+    ]
+    let rec_count: u64 = 18u64
+    let pool_len: u64 = 1024u64
+    let rec_start: u64 = 16u64
+    let pool_start: u64 = rec_start + rec_count * 16u64
+    let total_len: u64 = pool_start + pool_len
+
+    let sample: Vec<u8> = Vec.filled<u8>(total_len, 0u8)
+    sample[0u64] = 0x53u8
+    sample[1u64] = 0x48u8
+    sample[2u64] = 0x33u8
+    sample[3u64] = 0x42u8
+    let hdr: [u8] = sample.slice_mut(0u64, total_len)
+    std.bytes.store_u32_le_slice(mut hdr, 4u64, rec_count.to_u32())
+    std.bytes.store_u32_le_slice(mut hdr, 8u64, pool_len.to_u32())
+    std.bytes.store_u32_le_slice(mut hdr, 12u64, 0u32)
+
+    sm_fill(mut sample.slice_mut(pool_start, total_len), 0x534e_4950_4552_0332u64)
+
+    for i in 0..rec_count {
+        let alg: u64 = i % 9u64
+        let chunks: u64 = chunk_modes[i].to_u64()
+        let msg_len: u64 = lens[i]
+        let max_off: u64 = pool_len - msg_len
+        let msg_off: u64 = if max_off > 0u64 { (i * 4099u64 + alg * 733u64 + chunks * 131u64) % max_off } else { 0u64 }
+        let split_seed: u64 = (i * 2654435761u64 + alg * 97u64 + chunks * 31u64) & 0xffff_ffffu64
+        let off: u64 = rec_start + i * 16u64
+        let rv: [u8] = sample.slice_mut(off, off + 16u64)
+        rv[0u64] = alg.to_u8()
+        rv[1u64] = chunks.to_u8()
+        std.bytes.store_u32_le_slice(mut rv, 4u64, msg_off.to_u32())
+        std.bytes.store_u32_le_slice(mut rv, 8u64, msg_len.to_u32())
+        std.bytes.store_u32_le_slice(mut rv, 12u64, split_seed.to_u32())
+    }
+
+    let cs1: u64 = one_call(sample)
+    assert cs1 != REJECTED
+    // Independent OpenSSL node:crypto + reference Keccak oracle checksum
+    assert cs1 == 0x64c1_b7c4_52b9_52beu64
+    assert run_kernel(sample, 0u32, 1u32) == cs1
+    let cs2: u64 = run_kernel(sample, 7u32, 2u32)
+    assert cs2 != REJECTED
+    assert cs2 != cs1
+}

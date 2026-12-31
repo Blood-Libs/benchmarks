@@ -1,0 +1,339 @@
+/// Blood anti-cheat benchmark kernel for `335-spade` (`spade` 2D Delaunay + CDT + barycentric).
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline
+@overflow(wrap)
+fn add_wrap(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+@inline
+fn read_u32_le(data: [u8], pos: u64) -> u64 {
+    data[pos].to_u64()
+        | (data[pos + 1u64].to_u64() << 8u64)
+        | (data[pos + 2u64].to_u64() << 16u64)
+        | (data[pos + 3u64].to_u64() << 24u64)
+}
+
+@inline
+fn read_u64_le(data: [u8], pos: u64) -> u64 {
+    read_u32_le(data, pos) | (read_u32_le(data, pos + 4u64) << 32u64)
+}
+
+@inline
+fn read_f64_le(data: [u8], pos: u64) -> f64 {
+    std.f64.from_bits(read_u64_le(data, pos))
+}
+
+@inline
+fn read_point(data: [u8], pos: u64) -> spade.Point2 {
+    spade.Point2.new(read_f64_le(data, pos), read_f64_le(data, pos + 8u64))
+}
+
+@inline
+fn point_hash(p: spade.Point2) -> u64 {
+    mix(mix(FNV_OFFSET, p.x.to_bits()), p.y.to_bits())
+}
+
+@inline
+fn edge_hash(p0: spade.Point2, p1: spade.Point2) -> u64 {
+    let a: u64 = point_hash(p0)
+    let b: u64 = point_hash(p1)
+    if a <= b {
+        mix(mix(FNV_OFFSET, a), b)
+    } else {
+        mix(mix(FNV_OFFSET, b), a)
+    }
+}
+
+@inline
+fn height_fn(p: spade.Point2) -> f64 {
+    2.5 * p.x - 1.75 * p.y + (p.x * p.x - p.y * p.y) / 2048.0 + 500.0
+}
+
+@inline
+fn quant100(v: f64) -> u64 {
+    (v * 100.0).round().to_i64().cast_unsigned()
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len
+    if n < 24u64 {
+        return REJECTED
+    }
+    // ASCII magic "SPDE"
+    if data[0u64] != 83u8 || data[1u64] != 80u8 || data[2u64] != 68u8 || data[3u64] != 69u8 {
+        return REJECTED
+    }
+
+    let n_bulk: u64 = read_u32_le(data, 4u64)
+    let n_inc: u64 = read_u32_le(data, 8u64)
+    let n_queries: u64 = read_u32_le(data, 12u64)
+    let n_cdt_pts: u64 = read_u32_le(data, 16u64)
+    let n_cdt_cons: u64 = read_u32_le(data, 20u64)
+
+    if n_bulk == 0u64 {
+        return REJECTED
+    }
+    let expected: u64 = 24u64
+        + (n_bulk + n_inc + n_queries + n_cdt_pts) * 16u64
+        + n_cdt_cons * 8u64
+    if expected != n {
+        return REJECTED
+    }
+
+    let h: u64 = mix(FNV_OFFSET, n_bulk)
+    h = mix(h, n_inc)
+    h = mix(h, n_queries)
+    h = mix(h, n_cdt_pts)
+    h = mix(h, n_cdt_cons)
+
+    let pos: u64 = 24u64
+
+    // Phase 1: DelaunayTriangulation bulk_load + incremental insert
+    let bulk_pts: Vec<spade.Point2> = Vec.with_capacity<spade.Point2>(n_bulk)
+    for _ in 0u64..n_bulk {
+        bulk_pts.push(read_point(data, pos))
+        pos = pos + 16u64
+    }
+    let dt: spade.DelaunayTriangulation = try {
+        spade.DelaunayTriangulation.bulk_load(bulk_pts.view_of())?
+    } catch {
+        _ => return REJECTED,
+    }
+    for _ in 0u64..n_inc {
+        let p: spade.Point2 = read_point(data, pos)
+        pos = pos + 16u64
+        let _ = try {
+            dt.insert(p)?
+        } catch {
+            _ => return REJECTED,
+        }
+    }
+
+    h = mix(h, dt.num_vertices())
+    h = mix(h, dt.num_inner_faces())
+    h = mix(h, dt.num_undirected_edges())
+    h = mix(h, dt.convex_hull_size())
+
+    // Order-independent convex hull vertex fold
+    let hull_xor: u64 = 0u64
+    let hull_sum: u64 = 0u64
+    let hull_edges: Vec<spade.DirectedEdgeHandle> = dt.convex_hull()
+    for hi in 0u64..hull_edges.len() {
+        let p: spade.Point2 = dt.dcel.vertex_pos(dt.dcel.from(hull_edges[hi]))
+        let ph: u64 = point_hash(p)
+        hull_xor = hull_xor ^ ph
+        hull_sum = add_wrap(hull_sum, ph)
+    }
+    h = mix(h, hull_xor)
+    h = mix(h, hull_sum)
+
+    // Order-independent DT undirected edge fold
+    let edge_xor: u64 = 0u64
+    let edge_sum: u64 = 0u64
+    let dt_ne: u64 = dt.num_undirected_edges()
+    for ui in 0u64..dt_ne {
+        let e: spade.DirectedEdgeHandle = spade.UndirectedEdgeHandle.new(ui.to_u32()).as_directed()
+        let p0: spade.Point2 = dt.dcel.vertex_pos(dt.dcel.from(e))
+        let p1: spade.Point2 = dt.dcel.vertex_pos(dt.dcel.to(e))
+        let eh: u64 = edge_hash(p0, p1)
+        edge_xor = edge_xor ^ eh
+        edge_sum = add_wrap(edge_sum, eh)
+    }
+    h = mix(h, edge_xor)
+    h = mix(h, edge_sum)
+
+    // Phase 2: nearest_neighbor + locate + barycentric interpolation queries
+    for _ in 0u64..n_queries {
+        let q: spade.Point2 = read_point(data, pos)
+        pos = pos + 16u64
+
+        let nn_v: spade.VertexHandle = dt.nearest_neighbor(q) ?? return REJECTED
+        h = mix(h, point_hash(dt.vertex_pos(nn_v)))
+
+        match dt.locate(q) {
+            spade.PositionInTriangulation.OnVertex(v) => {
+                h = mix(h, 1u64)
+                h = mix(h, point_hash(dt.vertex_pos(v)))
+            }
+            spade.PositionInTriangulation.OnEdge(e) => {
+                h = mix(h, 2u64)
+                let p0: spade.Point2 = dt.dcel.vertex_pos(dt.dcel.from(e))
+                let p1: spade.Point2 = dt.dcel.vertex_pos(dt.dcel.to(e))
+                h = mix(h, edge_hash(p0, p1))
+            }
+            spade.PositionInTriangulation.OnFace(f) => {
+                h = mix(h, 3u64)
+                let fps: [spade.Point2; 3] = dt.face_positions(f)
+                let h0: u64 = point_hash(fps[0u64])
+                let h1: u64 = point_hash(fps[1u64])
+                let h2: u64 = point_hash(fps[2u64])
+                h = mix(h, h0 ^ h1 ^ h2)
+                h = mix(h, add_wrap(add_wrap(h0, h1), h2))
+            }
+            spade.PositionInTriangulation.OutsideOfConvexHull(_) => {
+                h = mix(h, 4u64)
+            }
+            spade.PositionInTriangulation.NoTriangulation => {
+                h = mix(h, 0u64)
+            }
+        }
+
+        let bval: Option<f64> = dt.barycentric_interpolation(q, { vh => height_fn(dt.vertex_pos(vh)) })
+        match bval {
+            .Some(v) => {
+                h = mix(h, 1u64)
+                h = mix(h, quant100(v))
+            }
+            .None => {
+                h = mix(h, 0u64)
+            }
+        }
+    }
+
+    // Phase 3: ConstrainedDelaunayTriangulation
+    let cdt: spade.ConstrainedDelaunayTriangulation = spade.ConstrainedDelaunayTriangulation.with_capacity(
+        n_cdt_pts,
+        n_cdt_pts * 3u64,
+        n_cdt_pts * 2u64,
+    )
+    let cdt_handles: Vec<spade.VertexHandle> = Vec.with_capacity<spade.VertexHandle>(n_cdt_pts)
+    for _ in 0u64..n_cdt_pts {
+        let p: spade.Point2 = read_point(data, pos)
+        pos = pos + 16u64
+        let vh: spade.VertexHandle = try {
+            cdt.insert(p)?
+        } catch {
+            _ => return REJECTED,
+        }
+        cdt_handles.push(vh)
+    }
+    for _ in 0u64..n_cdt_cons {
+        let a: u64 = read_u32_le(data, pos)
+        let b: u64 = read_u32_le(data, pos + 4u64)
+        pos = pos + 8u64
+        if a >= n_cdt_pts || b >= n_cdt_pts {
+            return REJECTED
+        }
+        let _ = try {
+            cdt.add_constraint(cdt_handles[a], cdt_handles[b])?
+        } catch {
+            _ => return REJECTED,
+        }
+    }
+
+    h = mix(h, cdt.num_vertices())
+    h = mix(h, cdt.num_constraints())
+    h = mix(h, cdt.num_inner_faces())
+    h = mix(h, cdt.num_undirected_edges())
+
+    let con_xor: u64 = 0u64
+    let con_sum: u64 = 0u64
+    let all_xor: u64 = 0u64
+    let all_sum: u64 = 0u64
+    let cdt_ne: u64 = cdt.num_undirected_edges()
+    for ui in 0u64..cdt_ne {
+        let u: spade.UndirectedEdgeHandle = spade.UndirectedEdgeHandle.new(ui.to_u32())
+        let e: spade.DirectedEdgeHandle = u.as_directed()
+        let p0: spade.Point2 = cdt.dcel.vertex_pos(cdt.dcel.from(e))
+        let p1: spade.Point2 = cdt.dcel.vertex_pos(cdt.dcel.to(e))
+        let eh: u64 = edge_hash(p0, p1)
+        all_xor = all_xor ^ eh
+        all_sum = add_wrap(all_sum, eh)
+        if cdt.is_constraint_edge(u) {
+            con_xor = con_xor ^ eh
+            con_sum = add_wrap(con_sum, eh)
+        }
+    }
+    h = mix(h, con_xor)
+    h = mix(h, con_sum)
+    h = mix(h, all_xor)
+    h = mix(h, all_sum)
+
+    mix(h, n_bulk + n_inc + n_queries + n_cdt_pts + n_cdt_cons)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1u64
+    }
+    h
+}
+
+fn push_u32_le(mut buf: Vec<u8>, v: u64) {
+    buf.push((v & 0xffu64).to_u8())
+    buf.push(((v >> 8u64) & 0xffu64).to_u8())
+    buf.push(((v >> 16u64) & 0xffu64).to_u8())
+    buf.push(((v >> 24u64) & 0xffu64).to_u8())
+}
+
+fn push_f64_le(mut buf: Vec<u8>, v: f64) {
+    let bits: u64 = v.to_bits()
+    push_u32_le(mut buf, bits & 0xffff_ffffu64)
+    push_u32_le(mut buf, bits >> 32u64)
+}
+
+fn push_pt(mut buf: Vec<u8>, x: f64, y: f64) {
+    push_f64_le(mut buf, x)
+    push_f64_le(mut buf, y)
+}
+
+test "bench_kernel_smoke" {
+    let buf: Vec<u8> = Vec.new<u8>()
+    buf.push(83u8)
+    buf.push(80u8)
+    buf.push(68u8)
+    buf.push(69u8)
+    push_u32_le(mut buf, 4u64)
+    push_u32_le(mut buf, 1u64)
+    push_u32_le(mut buf, 4u64)
+    push_u32_le(mut buf, 4u64)
+    push_u32_le(mut buf, 1u64)
+
+    // 4 bulk points
+    push_pt(mut buf, 0.0, 0.0)
+    push_pt(mut buf, 10.0, 0.0)
+    push_pt(mut buf, 10.0, 12.0)
+    push_pt(mut buf, 0.0, 10.0)
+    // 1 incremental point
+    push_pt(mut buf, 4.0, 5.0)
+    // 4 queries: vertex, edge quarter-point, face interior, outside
+    push_pt(mut buf, 0.0, 0.0)
+    push_pt(mut buf, 2.5, 0.0)
+    push_pt(mut buf, 5.0, 3.0)
+    push_pt(mut buf, 30.0, 30.0)
+    // 4 CDT points + 1 constraint
+    push_pt(mut buf, 0.0, 0.0)
+    push_pt(mut buf, 8.0, 8.0)
+    push_pt(mut buf, 4.0, 2.0)
+    push_pt(mut buf, 2.0, 4.0)
+    push_u32_le(mut buf, 0u64)
+    push_u32_le(mut buf, 1u64)
+
+    let p: u64 = one_call(buf.view_of())
+    assert p != REJECTED
+    assert run_kernel(buf.view_of(), 0u32, 1u32) == p
+    assert one_call([]) == REJECTED
+    assert one_call([83u8, 80u8, 68u8, 69u8]) == REJECTED
+}

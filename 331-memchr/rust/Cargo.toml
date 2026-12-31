@@ -1,0 +1,25 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Upstream `memchr 2.8.4` (`BurntSushi/memchr`, Unlicense OR MIT).
+# Pure `#![no_std]`, 0 external deps, full SSE2/AVX2/WASM SIMD128 enabled,
+# 0 host imports on `wasm32-unknown-unknown`.
+memchr = { version = "=2.8.4", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

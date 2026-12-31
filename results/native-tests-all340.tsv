@@ -329,3 +329,13 @@ repo	exit_code	elapsed_s	summary
 328-statrs	0	1.23	ok listed=0 picked=27 executed=27 passed=27 failed=0 skipped=0 refused=0
 329-rustfft	0	1.04	ok listed=0 picked=27 executed=27 passed=27 failed=0 skipped=0 refused=0
 330-multiaddr	0	0.73	ok listed=0 picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0
+331-memchr	0	2.00	ok listed=0 picked=17 executed=17 passed=17 failed=0 skipped=0 refused=0 
+332-sha3	0	0.52	ok listed=0 picked=25 executed=25 passed=25 failed=0 skipped=0 refused=0 
+333-blake2	0	2.63	ok listed=0 picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0 
+334-aes-gcm-siv	0	0.65	ok listed=0 picked=25 executed=25 passed=25 failed=0 skipped=0 refused=0
+335-spade	0	2.33	ok listed=0 picked=19 executed=19 passed=19 failed=0 skipped=0 refused=0 
+336-ammonia	0	1.10	ok listed=0 picked=20 executed=20 passed=20 failed=0 skipped=0 refused=0 
+337-phonenumber	0	1.20	ok listed=0 picked=17 executed=17 passed=17 failed=0 skipped=0 refused=0 
+338-linkify	0	0.57	ok listed=0 picked=28 executed=28 passed=28 failed=0 skipped=0 refused=0
+339-xorf	0	1.05	ok listed=0 picked=19 executed=19 passed=19 failed=0 skipped=0 refused=0 
+340-reed-solomon	0	2.19	ok listed=0 picked=19 executed=19 passed=19 failed=0 skipped=0 refused=0

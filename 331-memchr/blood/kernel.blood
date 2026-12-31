@@ -1,0 +1,316 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt(h: u64, o: Option<u64>) -> u64 {
+    match o {
+        .None => mix(h, 0u64),
+        .Some(v) => mix(h, v + 1u64),
+    }
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+@overflow(wrap)
+priv fn fold_find_iter(h0: u64, hay: [u8], needle: [u8]) -> u64 {
+    let f: memchr.Finder = memchr.Finder.new(needle)
+    let it: memchr.FindIter = f.find_iter(hay)
+    let cnt: u64 = 0u64
+    let ph: u64 = FNV_OFFSET
+    while it.next() is .Some(pos) {
+        cnt += 1u64
+        ph = mix(ph, pos)
+    }
+    mix(mix(h0, cnt), ph)
+}
+
+@overflow(wrap)
+priv fn fold_rfind_iter(h0: u64, hay: [u8], needle: [u8]) -> u64 {
+    let f: memchr.FinderRev = memchr.FinderRev.new(needle)
+    let it: memchr.FindRevIter = f.rfind_iter(hay)
+    let cnt: u64 = 0u64
+    let ph: u64 = FNV_OFFSET
+    while it.next() is .Some(pos) {
+        cnt += 1u64
+        ph = mix(ph, pos)
+    }
+    mix(mix(h0, cnt), ph)
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    if data.len() < 48u64 { return REJECTED }
+    if data[0u64] != 77u8 || data[1u64] != 67u8 || data[2u64] != 72u8 || data[3u64] != 82u8 {
+        return REJECTED
+    }
+    let n_segs: u64 = read_u32_le(data, 4u64)
+    if n_segs != 5u64 { return REJECTED }
+
+    let off0: u64 = read_u32_le(data, 8u64)
+    let len0: u64 = read_u32_le(data, 12u64)
+    let off1: u64 = read_u32_le(data, 16u64)
+    let len1: u64 = read_u32_le(data, 20u64)
+    let off2: u64 = read_u32_le(data, 24u64)
+    let len2: u64 = read_u32_le(data, 28u64)
+    let off3: u64 = read_u32_le(data, 32u64)
+    let len3: u64 = read_u32_le(data, 36u64)
+    let off4: u64 = read_u32_le(data, 40u64)
+    let len4: u64 = read_u32_le(data, 44u64)
+
+    let total: u64 = data.len()
+    if off0 + len0 > total || off1 + len1 > total || off2 + len2 > total || off3 + len3 > total || off4 + len4 > total {
+        return REJECTED
+    }
+
+    let http_logs: [u8] = data[off0..off0 + len0]
+    let json_html: [u8] = data[off1..off1 + len1]
+    let src_code: [u8] = data[off2..off2 + len2]
+    let dna_bin: [u8] = data[off3..off3 + len3]
+    let adv_buf: [u8] = data[off4..off4 + len4]
+
+    let h: u64 = FNV_OFFSET
+
+    // -----------------------------------------------------------------------
+    // 1. Forward byte search & iterators (`memchr`, `memchr2`, `memchr3`)
+    // -----------------------------------------------------------------------
+    let it_nl: memchr.Memchr = memchr.memchr_iter(10u8, http_logs)
+    let c_nl: u64 = 0u64
+    let h_nl: u64 = FNV_OFFSET
+    while it_nl.next() is .Some(pos) {
+        c_nl += 1u64
+        h_nl = mix(h_nl, pos)
+    }
+    h = mix(mix(h, c_nl), h_nl)
+
+    let it_dq: memchr.Memchr2 = memchr.memchr2_iter(34u8, 92u8, json_html)
+    let c_dq: u64 = 0u64
+    let h_dq: u64 = FNV_OFFSET
+    while it_dq.next() is .Some(pos) {
+        c_dq += 1u64
+        h_dq = mix(h_dq, pos)
+    }
+    h = mix(mix(h, c_dq), h_dq)
+
+    let it_html: memchr.Memchr3 = memchr.memchr3_iter(60u8, 62u8, 38u8, json_html)
+    let c_html: u64 = 0u64
+    let h_html: u64 = FNV_OFFSET
+    while it_html.next() is .Some(pos) {
+        c_html += 1u64
+        h_html = mix(h_html, pos)
+    }
+    h = mix(mix(h, c_html), h_html)
+
+    // Full-buffer absent scans (peak SIMD throughput)
+    h = fold_opt(h, memchr.memchr(0xffu8, http_logs))
+    h = fold_opt(h, memchr.memchr(0x00u8, json_html))
+    h = fold_opt(h, memchr.memchr(81u8, dna_bin))
+    h = fold_opt(h, memchr.memchr2(0xfeu8, 0xffu8, src_code))
+    h = fold_opt(h, memchr.memchr3(0x00u8, 0x01u8, 0x02u8, http_logs))
+
+    // -----------------------------------------------------------------------
+    // 2. Reverse byte search & multi-length window sweep
+    // -----------------------------------------------------------------------
+    let rit_nl: memchr.Memrchr = memchr.memrchr_iter(10u8, src_code)
+    let c_rnl: u64 = 0u64
+    let h_rnl: u64 = FNV_OFFSET
+    while rit_nl.next() is .Some(pos) {
+        c_rnl += 1u64
+        h_rnl = mix(h_rnl, pos)
+    }
+    h = mix(mix(h, c_rnl), h_rnl)
+
+    let wins: [u64; 17] = [
+        7u64, 11u64, 15u64, 16u64, 23u64, 31u64, 32u64, 47u64, 64u64,
+        95u64, 128u64, 255u64, 512u64, 1024u64, 4096u64, 16384u64, 65536u64,
+    ]
+    let wi: u64 = 0u64
+    while wi < 17u64 {
+        let w: u64 = wins[wi]
+        if w <= len0 {
+            let sub0: [u8] = http_logs[0u64..w]
+            h = fold_opt(h, memchr.memrchr(34u8, sub0))
+            h = fold_opt(h, memchr.memrchr2(58u8, 63u8, sub0))
+            h = fold_opt(h, memchr.memrchr3(47u8, 61u8, 38u8, sub0))
+            h = fold_opt(h, memchr.memchr(63u8, sub0))
+        }
+        if w <= len1 {
+            let sub1: [u8] = json_html[len1 - w..len1]
+            h = fold_opt(h, memchr.memrchr(60u8, sub1))
+            h = fold_opt(h, memchr.memrchr2(34u8, 92u8, sub1))
+            h = fold_opt(h, memchr.memrchr3(60u8, 62u8, 38u8, sub1))
+        }
+        if w <= len3 {
+            let sub3: [u8] = dna_bin[0u64..w]
+            h = fold_opt(h, memchr.memrchr(84u8, sub3))
+            h = fold_opt(h, memchr.memrchr2(71u8, 67u8, sub3))
+            h = fold_opt(h, memchr.memrchr3(0x00u8, 0x7fu8, 0xffu8, sub3))
+        }
+        wi += 1u64
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Forward `memmem::Finder` across short, medium, long, absent & adversarial
+    // -----------------------------------------------------------------------
+    let n_404: [u8; 4] = [52u8, 48u8, 52u8, 32u8] // "404 "
+    let n_lt: [u8; 4] = [38u8, 108u8, 116u8, 59u8] // "&lt;"
+    let n_fn: [u8; 3] = [102u8, 110u8, 32u8] // "fn "
+    let n_tacg: [u8; 4] = [84u8, 65u8, 67u8, 71u8] // "TACG"
+    let n_trace: [u8; 16] = [
+        88u8, 45u8, 84u8, 114u8, 97u8, 99u8, 101u8, 45u8,
+        70u8, 97u8, 105u8, 108u8, 45u8, 57u8, 57u8, 49u8,
+    ] // "X-Trace-Fail-991"
+    let n_hydr: [u8; 24] = [
+        100u8, 97u8, 116u8, 97u8, 45u8, 99u8, 111u8, 109u8,
+        112u8, 111u8, 110u8, 101u8, 110u8, 116u8, 45u8, 104u8,
+        121u8, 100u8, 114u8, 97u8, 116u8, 105u8, 111u8, 110u8,
+    ] // "data-component-hydration"
+    let n_chunk: [u8; 19] = [
+        112u8, 117u8, 98u8, 32u8, 102u8, 110u8, 32u8, 115u8,
+        101u8, 97u8, 114u8, 99u8, 104u8, 95u8, 99u8, 104u8,
+        117u8, 110u8, 107u8,
+    ] // "pub fn search_chunk"
+    let n_dna: [u8; 14] = [
+        71u8, 65u8, 84u8, 84u8, 65u8, 67u8, 65u8,
+        71u8, 65u8, 84u8, 84u8, 65u8, 67u8, 65u8,
+    ] // "GATTACAGATTACA"
+    let n_url48: [u8; 48] = [
+        104u8, 116u8, 116u8, 112u8, 115u8, 58u8, 47u8, 47u8,
+        99u8, 100u8, 110u8, 46u8, 101u8, 120u8, 97u8, 109u8,
+        112u8, 108u8, 101u8, 46u8, 110u8, 101u8, 116u8, 47u8,
+        118u8, 52u8, 47u8, 97u8, 115u8, 115u8, 101u8, 116u8,
+        115u8, 47u8, 98u8, 117u8, 110u8, 100u8, 108u8, 101u8,
+        45u8, 57u8, 102u8, 51u8, 97u8, 50u8, 99u8, 46u8,
+    ] // "https://cdn.example.net/v4/assets/bundle-9f3a2c." (48 B)
+    let n_abs3: [u8; 3] = [90u8, 90u8, 81u8] // "ZZQ"
+    let n_abs16: [u8; 16] = [
+        78u8, 79u8, 84u8, 95u8, 73u8, 78u8, 95u8, 76u8,
+        79u8, 71u8, 83u8, 95u8, 57u8, 57u8, 57u8, 57u8,
+    ] // "NOT_IN_LOGS_9999"
+    let n_abs48: [u8; 48] = [
+        81u8, 95u8, 65u8, 66u8, 83u8, 69u8, 78u8, 84u8,
+        95u8, 83u8, 73u8, 71u8, 78u8, 65u8, 84u8, 85u8,
+        82u8, 69u8, 95u8, 48u8, 49u8, 50u8, 51u8, 52u8,
+        53u8, 54u8, 55u8, 56u8, 57u8, 95u8, 65u8, 66u8,
+        67u8, 68u8, 69u8, 70u8, 95u8, 78u8, 79u8, 95u8,
+        77u8, 65u8, 84u8, 67u8, 72u8, 95u8, 90u8, 88u8,
+    ] // "Q_ABSENT_SIGNATURE_0123456789_ABCDEF_NO_MATCH_ZX" (48 B)
+    let n_adv30: [u8; 30] = [
+        97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8,
+        97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8,
+        97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 98u8, 97u8,
+    ] // "a"*28 + "ba"
+    let n_adv48: [u8; 48] = [
+        97u8, 98u8, 97u8, 98u8, 97u8, 98u8, 97u8, 98u8,
+        97u8, 98u8, 97u8, 98u8, 97u8, 98u8, 97u8, 98u8,
+        97u8, 98u8, 97u8, 98u8, 97u8, 98u8, 97u8, 98u8,
+        97u8, 98u8, 97u8, 98u8, 97u8, 98u8, 97u8, 98u8,
+        97u8, 98u8, 97u8, 98u8, 97u8, 98u8, 97u8, 98u8,
+        97u8, 98u8, 97u8, 98u8, 97u8, 98u8, 97u8, 97u8,
+    ] // "ab"*23 + "aa"
+
+    h = fold_find_iter(h, http_logs, n_404)
+    h = fold_find_iter(h, json_html, n_lt)
+    h = fold_find_iter(h, src_code, n_fn)
+    h = fold_find_iter(h, dna_bin, n_tacg)
+    h = fold_find_iter(h, http_logs, n_trace)
+    h = fold_find_iter(h, json_html, n_hydr)
+    h = fold_find_iter(h, src_code, n_chunk)
+    h = fold_find_iter(h, dna_bin, n_dna)
+    h = fold_find_iter(h, json_html, n_url48)
+
+    h = fold_opt(h, memchr.Finder.new(n_abs3).find(http_logs))
+    h = fold_opt(h, memchr.Finder.new(n_abs16).find(http_logs))
+    h = fold_opt(h, memchr.Finder.new(n_abs48).find(json_html))
+    h = fold_opt(h, memchr.memmem_find(src_code, n_abs48))
+
+    h = fold_find_iter(h, adv_buf, n_adv30)
+    h = fold_find_iter(h, adv_buf, n_adv48)
+
+    // -----------------------------------------------------------------------
+    // 4. Reverse `memmem::FinderRev` across short, medium, long, absent & adversarial
+    // -----------------------------------------------------------------------
+    h = fold_rfind_iter(h, http_logs, n_404)
+    h = fold_rfind_iter(h, http_logs, n_trace)
+    h = fold_rfind_iter(h, json_html, n_hydr)
+    h = fold_rfind_iter(h, src_code, n_chunk)
+    h = fold_rfind_iter(h, dna_bin, n_dna)
+    h = fold_rfind_iter(h, json_html, n_url48)
+    h = fold_opt(h, memchr.FinderRev.new(n_abs16).rfind(http_logs))
+    h = fold_opt(h, memchr.memmem_rfind(json_html, n_abs48))
+    h = fold_rfind_iter(h, adv_buf, n_adv30)
+    h = fold_rfind_iter(h, adv_buf, n_adv48)
+
+    h
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s64: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED { return REJECTED }
+        h = (h * FNV_PRIME) ^ (payload ^ s64 ^ i)
+        i += 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    // Build a compact valid 5-segment MCHR fixture in memory and verify deterministic non-REJECTED checksum.
+    let s0: [u8] = std.bytes.of_str("10.0.0.1 \"GET /api HTTP/1.1\" 404 128 trace=X-Trace-Fail-991\n10.0.0.2 \"POST /ok HTTP/1.1\" 200 512\n")
+    let s1: [u8] = std.bytes.of_str("{\"k\":\"a\\\"b\\\\c\",\"h\":\"<div data-component-hydration=\\\"v3\\\">&lt;a href=\\\"https://cdn.example.net/v4/assets/bundle-9f3a2c.js\\\"&gt;</div>\"}\n")
+    let s2: [u8] = std.bytes.of_str("pub fn search_chunk(b: [u8]) -> u64 {\n    let x: u64 = 1u64\n    x\n}\n")
+    let s3: [u8] = std.bytes.of_str("ACGTGATTACAGATTACATACGACGT")
+    let s4_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200u64)
+    let k: u64 = 0u64
+    while k < 30u64 { s4_b.push_str("ab"); k += 1u64 }
+    s4_b.push_str("abababababababababababababababababababababababaa")
+    s4_b.push_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaba")
+    let s4: [u8] = s4_b.view_of()
+
+    let fix: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    fix.push_str("MCHR")
+    fix.push_u32_le(5u32)
+    let o0: u32 = 48u32
+    let o1: u32 = o0 + s0.len().to_u32()
+    let o2: u32 = o1 + s1.len().to_u32()
+    let o3: u32 = o2 + s2.len().to_u32()
+    let o4: u32 = o3 + s3.len().to_u32()
+    fix.push_u32_le(o0)
+    fix.push_u32_le(s0.len().to_u32())
+    fix.push_u32_le(o1)
+    fix.push_u32_le(s1.len().to_u32())
+    fix.push_u32_le(o2)
+    fix.push_u32_le(s2.len().to_u32())
+    fix.push_u32_le(o3)
+    fix.push_u32_le(s3.len().to_u32())
+    fix.push_u32_le(o4)
+    fix.push_u32_le(s4.len().to_u32())
+    fix.push_bytes(s0)
+    fix.push_bytes(s1)
+    fix.push_bytes(s2)
+    fix.push_bytes(s3)
+    fix.push_bytes(s4)
+
+    let cs1: u64 = one_call(fix.view_of())
+    assert cs1 != REJECTED
+    assert run_kernel(fix.view_of(), 0u32, 1u32) == cs1
+    let cs3: u64 = run_kernel(fix.view_of(), 42u32, 3u32)
+    assert cs3 != REJECTED && cs3 != cs1
+}

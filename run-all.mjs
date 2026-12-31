@@ -351,7 +351,13 @@ const ALL_SLUGS = [
   '333-blake2',
   '334-aes-gcm-siv',
   '335-spade',
+  '336-ammonia',
+  '337-phonenumber',
   '338-linkify',
+  '339-xorf',
+  '340-reed-solomon',
+  '341-blake3',
+  '342-comfy-table',
 ];
 
 const P = 0x100000001b3n;

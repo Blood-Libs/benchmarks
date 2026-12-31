@@ -1,0 +1,326 @@
+namespace bench_kernel
+
+priv const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+priv const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+priv const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+priv const HEADER_LEN: u64 = 24u64
+priv const EXPECTED_SLOTS: u64 = 4u64
+priv const RECORD_STRIDE: u64 = 16u64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, bs: [u8]) -> u64 {
+    let h: u64 = h0
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    while i < n {
+        h = mix(h, bs[i].to_u64())
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn next_chunk_end(pos: u64, msg_len: u64, c: u64, chunks: u64, chunk_seed: u64) -> u64 {
+    if c + 1u64 == chunks {
+        return msg_len
+    }
+    let rem: u64 = msg_len - pos
+    let left: u64 = chunks - c
+    let base: u64 = rem / left
+    if base == 0u64 {
+        return pos
+    }
+    let delta: u64 = (chunk_seed + c * 31u64) % (base + 1u64)
+    let step: u64 = (base >> 1u64) + (delta >> 1u64)
+    pos + step
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < HEADER_LEN + 512u64 + RECORD_STRIDE + 32u64 {
+        return REJECTED
+    }
+    // Header magic "B211"
+    if data[0u64] != 0x42u8 || data[1u64] != 0x32u8 || data[2u64] != 0x31u8 || data[3u64] != 0x31u8 {
+        return REJECTED
+    }
+    let num_k64: u64 = read_u32_le(data, 4u64)
+    let num_k32: u64 = read_u32_le(data, 8u64)
+    let num_params: u64 = read_u32_le(data, 12u64)
+    let record_count: u64 = read_u32_le(data, 16u64)
+    let pool_len: u64 = read_u32_le(data, 20u64)
+    if num_k64 != EXPECTED_SLOTS
+        || num_k32 != EXPECTED_SLOTS
+        || num_params != EXPECTED_SLOTS
+        || record_count == 0u64
+        || pool_len < 32u64
+    {
+        return REJECTED
+    }
+
+    let k64_start: u64 = HEADER_LEN
+    let k32_start: u64 = k64_start + num_k64 * 64u64
+    let params_start: u64 = k32_start + num_k32 * 32u64
+    let rec_start: u64 = params_start + num_params * 32u64
+    let pool_start: u64 = rec_start + record_count * RECORD_STRIDE
+    if pool_start > n || n - pool_start != pool_len {
+        return REJECTED
+    }
+
+    let pool: [u8] = data[pool_start..pool_start + pool_len]
+    let empty: [u8; 0] = []
+    let out32: [u8; 32] = [0u8; 32]
+    let h: u64 = FNV_OFFSET
+
+    let r: u64 = 0u64
+    while r < record_count {
+        let off: u64 = rec_start + r * RECORD_STRIDE
+        let mode: u8 = data[off]
+        let key_idx: u64 = data[off + 1u64].to_u64()
+        let key_len_sel: u8 = data[off + 2u64]
+        let chunks: u64 = data[off + 3u64].to_u64()
+        let msg_len: u64 = read_u32_le(data, off + 4u64)
+        let msg_off: u64 = read_u32_le(data, off + 8u64)
+        let chunk_seed: u64 = read_u32_le(data, off + 12u64)
+
+        if mode > 4u8 || key_idx >= EXPECTED_SLOTS || key_len_sel > 1u8 || chunks == 0u64 {
+            return REJECTED
+        }
+        if msg_off > pool_len || pool_len - msg_off < msg_len {
+            return REJECTED
+        }
+
+        let msg: [u8] = pool[msg_off..msg_off + msg_len]
+
+        if mode == 0u8 {
+            if chunks == 1u64 {
+                let d: [u8; 64] = blake2.blake2b_512(msg)
+                h = fold_bytes(h, d)
+            } else {
+                let ctx: blake2.Blake2b512 = blake2.Blake2b512.new()
+                let pos: u64 = 0u64
+                let c: u64 = 0u64
+                while c < chunks {
+                    let end: u64 = next_chunk_end(pos, msg_len, c, chunks, chunk_seed)
+                    ctx.update(msg[pos..end])
+                    pos = end
+                    c += 1u64
+                }
+                let d: [u8; 64] = ctx.finalize()
+                h = fold_bytes(h, d)
+            }
+        } else if mode == 1u8 {
+            if chunks == 1u64 {
+                let d: [u8; 32] = blake2.blake2s_256(msg)
+                h = fold_bytes(h, d)
+            } else {
+                let ctx: blake2.Blake2s256 = blake2.Blake2s256.new()
+                let pos: u64 = 0u64
+                let c: u64 = 0u64
+                while c < chunks {
+                    let end: u64 = next_chunk_end(pos, msg_len, c, chunks, chunk_seed)
+                    ctx.update(msg[pos..end])
+                    pos = end
+                    c += 1u64
+                }
+                let d: [u8; 32] = ctx.finalize()
+                h = fold_bytes(h, d)
+            }
+        } else if mode == 2u8 {
+            let key: [u8] = if key_len_sel == 0u8 {
+                let ks: u64 = k32_start + key_idx * 32u64
+                data[ks..ks + 32u64]
+            } else {
+                let ks: u64 = k64_start + key_idx * 64u64
+                data[ks..ks + 64u64]
+            }
+            let mac: blake2.Blake2bMac512 = blake2.Blake2bMac512.new_from_slice(key) ?? {
+                return REJECTED
+            }
+            if chunks == 1u64 {
+                mac.update(msg)
+            } else {
+                let pos: u64 = 0u64
+                let c: u64 = 0u64
+                while c < chunks {
+                    let end: u64 = next_chunk_end(pos, msg_len, c, chunks, chunk_seed)
+                    mac.update(msg[pos..end])
+                    pos = end
+                    c += 1u64
+                }
+            }
+            let d: [u8; 64] = mac.finalize()
+            h = fold_bytes(h, d)
+        } else if mode == 3u8 {
+            let ks: u64 = k32_start + key_idx * 32u64
+            let key: [u8] = data[ks..ks + 32u64]
+            let mac: blake2.Blake2sMac256 = blake2.Blake2sMac256.new_from_slice(key) ?? {
+                return REJECTED
+            }
+            if chunks == 1u64 {
+                mac.update(msg)
+            } else {
+                let pos: u64 = 0u64
+                let c: u64 = 0u64
+                while c < chunks {
+                    let end: u64 = next_chunk_end(pos, msg_len, c, chunks, chunk_seed)
+                    mac.update(msg[pos..end])
+                    pos = end
+                    c += 1u64
+                }
+            }
+            let d: [u8; 32] = mac.finalize()
+            h = fold_bytes(h, d)
+        } else {
+            let ps: u64 = params_start + key_idx * 32u64
+            let salt: [u8] = data[ps..ps + 16u64]
+            let pers: [u8] = data[ps + 16u64..ps + 32u64]
+            let ctx: blake2.Blake2bVar = blake2.Blake2bVar.new_with_params(32u64, empty, salt, pers) ?? {
+                return REJECTED
+            }
+            if chunks == 1u64 {
+                ctx.update(msg)
+            } else {
+                let pos: u64 = 0u64
+                let c: u64 = 0u64
+                while c < chunks {
+                    let end: u64 = next_chunk_end(pos, msg_len, c, chunks, chunk_seed)
+                    ctx.update(msg[pos..end])
+                    pos = end
+                    c += 1u64
+                }
+            }
+            if (try ctx.finalize_into(mut out32)).is_err() {
+                return REJECTED
+            }
+            h = fold_bytes(h, out32)
+        }
+
+        let meta: u64 = (mode.to_u64() << 24u64) | (chunks << 16u64) | msg_len
+        h = mix(h, meta)
+        r += 1u64
+    }
+
+    h = mix(h, record_count)
+    h = mix(h, pool_len)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let limit: u64 = iters.to_u64()
+    let s64: u64 = seed.to_u64()
+    while i < limit {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s64 ^ i)
+        i += 1u64
+    }
+    h
+}
+
+// ---------------------------------------------------------------------------
+// Smoke test matching `gen_fixture.mjs` 10-record OpenSSL + RFC 7693 oracle
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn sm_fill(mut dst: [u8], seed0: u64) -> u64 {
+    let st: u64 = seed0
+    let pos: u64 = 0u64
+    let n: u64 = dst.len()
+    while pos < n {
+        st = st + 0x9e37_79b9_7f4a_7c15u64
+        let z: u64 = st
+        z = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+        z = (z ^ (z >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+        let w: u64 = z ^ (z >> 31u64)
+        let b: u64 = 0u64
+        while b < 8u64 && pos < n {
+            dst[pos] = ((w >> (b * 8u64)) & 0xffu64).to_u8()
+            b += 1u64
+            pos += 1u64
+        }
+    }
+    st
+}
+
+test "bench_kernel_smoke" {
+    let modes: [u8; 10] = [0u8, 1u8, 2u8, 2u8, 3u8, 4u8, 0u8, 1u8, 3u8, 4u8]
+    let lens: [u64; 10] = [32u64, 64u64, 128u64, 256u64, 128u64, 256u64, 1024u64, 1024u64, 32u64, 64u64]
+    let chunks_arr: [u8; 10] = [1u8, 3u8, 1u8, 5u8, 4u8, 3u8, 7u8, 5u8, 1u8, 2u8]
+
+    let rec_count: u64 = 10u64
+    let pool_len: u64 = 2048u64
+    let k64_start: u64 = 24u64
+    let rec_start: u64 = k64_start + 512u64
+    let pool_start: u64 = rec_start + rec_count * 16u64
+    let total_len: u64 = pool_start + pool_len
+
+    let sample: Vec<u8> = Vec.filled<u8>(total_len, 0u8)
+    sample[0u64] = 0x42u8
+    sample[1u64] = 0x32u8
+    sample[2u64] = 0x31u8
+    sample[3u64] = 0x31u8
+    let hdr_v: [u8] = sample.slice_mut(0u64, total_len)
+    std.bytes.store_u32_le_slice(mut hdr_v, 4u64, 4u32)
+    std.bytes.store_u32_le_slice(mut hdr_v, 8u64, 4u32)
+    std.bytes.store_u32_le_slice(mut hdr_v, 12u64, 4u32)
+    std.bytes.store_u32_le_slice(mut hdr_v, 16u64, rec_count.to_u32())
+    std.bytes.store_u32_le_slice(mut hdr_v, 20u64, pool_len.to_u32())
+
+    let st: u64 = sm_fill(mut sample.slice_mut(k64_start, rec_start), 0x534e_4950_4552_0333u64)
+    let _ = sm_fill(mut sample.slice_mut(pool_start, total_len), st)
+
+    let i: u64 = 0u64
+    while i < rec_count {
+        let off: u64 = rec_start + i * 16u64
+        let mode: u8 = modes[i]
+        let msg_len: u64 = lens[i]
+        let ch: u8 = chunks_arr[i]
+        let max_off: u64 = pool_len - msg_len
+        let msg_off: u64 = if max_off > 0u64 {
+            (i * 4099u64 + mode.to_u64() * 733u64 + ch.to_u64() * 131u64) % max_off
+        } else {
+            0u64
+        }
+        let chunk_seed: u32 = (i * 1009u64 + mode.to_u64() * 97u64 + 13u64).to_u32()
+
+        let rv: [u8] = sample.slice_mut(off, off + 16u64)
+        rv[0u64] = mode
+        rv[1u64] = (i % 4u64).to_u8()
+        rv[2u64] = if mode == 2u8 { (i & 1u64).to_u8() } else { 0u8 }
+        rv[3u64] = ch
+        std.bytes.store_u32_le_slice(mut rv, 4u64, msg_len.to_u32())
+        std.bytes.store_u32_le_slice(mut rv, 8u64, msg_off.to_u32())
+        std.bytes.store_u32_le_slice(mut rv, 12u64, chunk_seed)
+        i += 1u64
+    }
+
+    let cs1: u64 = one_call(sample)
+    assert cs1 != REJECTED
+    // Independent OpenSSL + RFC 7693 oracle checksum for this exact 10-record fixture
+    assert cs1 == 0x3120_47e5_6d97_22b8u64
+    assert run_kernel(sample, 0u32, 1u32) == cs1
+    let cs2: u64 = run_kernel(sample, 7u32, 2u32)
+    assert cs2 != REJECTED
+    assert cs2 != cs1
+}

@@ -1,0 +1,30 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+# Upstream `reed-solomon-erasure 6.0.0` (`darrenldl/reed-solomon-erasure`, MIT, 7.7M+ downloads).
+# - Native (`x86_64` / `aarch64`): enables default `std` + `simd-accel` (Haswell AVX2 C kernel via `cc`)
+#   so Rust runs with its fastest official SIMD acceleration and is never handicapped on native.
+# - Freestanding `wasm32-unknown-unknown`: `default-features = false` (`#![no_std]`, `spin::Mutex`,
+#   no `cc`/C FFI, no `parking_lot`), compiling with 0 host imports.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+reed-solomon-erasure = { version = "=6.0.0", features = ["simd-accel"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+reed-solomon-erasure = { version = "=6.0.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
