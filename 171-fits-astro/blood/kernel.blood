@@ -1,0 +1,451 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_fits_string(h0: u64, s: fits_astro.FitsStringView) -> u64 {
+    if !s.has_escaped_quotes {
+        return fold_bytes(h0, s.inner)
+    }
+    let h: u64 = h0
+    let n: u64 = s.inner.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.inner[i]
+        h = (h ^ b.to_u64()) * FNV_PRIME
+        if b == 39u8 && i + 1u64 < n && s.inner[i + 1u64] == 39u8 {
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_header_cards(h0: u64, hdr: fits_astro.HeaderView) -> u64 fails { fits_astro.FitsError } {
+    let h: u64 = h0
+    let cit: fits_astro.CardIter = hdr.cards()
+    let count: u64 = 0u64
+    loop {
+        let .Some(card) = cit.next()? else { break }
+        match card.kind {
+            .Value { keyword, value, .. } => {
+                h = mix(h, 1u64)
+                h = mix(h, keyword.len())
+                h = fold_bytes(h, keyword)
+                match value {
+                    .Logical(b) => {
+                        h = mix(h, 10u64)
+                        h = mix(h, if b { 1u64 } else { 0u64 })
+                    }
+                    .Int(iv) => {
+                        h = mix(h, 11u64)
+                        h = mix(h, iv.to_u64())
+                    }
+                    .Float(fv) => {
+                        h = mix(h, 12u64)
+                        h = mix(h, fv.to_bits())
+                    }
+                    .String(sv) => {
+                        h = mix(h, 13u64)
+                        h = mix(h, sv.decoded_len())
+                        h = fold_fits_string(h, sv)
+                    }
+                    .Undefined => {
+                        h = mix(h, 14u64)
+                    }
+                    .Complex { real, imag } => {
+                        h = mix(h, 15u64)
+                        h = mix(h, real.to_bits())
+                        h = mix(h, imag.to_bits())
+                    }
+                }
+            }
+            .Comment { text } => {
+                h = mix(h, 2u64)
+                h = mix(h, text.len())
+                h = fold_bytes(h, text)
+            }
+            .History { text } => {
+                h = mix(h, 3u64)
+                h = mix(h, text.len())
+                h = fold_bytes(h, text)
+            }
+            .Blank => {
+                h = mix(h, 4u64)
+            }
+            .End => {
+                h = mix(h, 5u64)
+            }
+            .Continue { value, .. } => {
+                h = mix(h, 6u64)
+                h = mix(h, value.decoded_len())
+                h = fold_fits_string(h, value)
+            }
+            .Undefined { raw } => {
+                h = mix(h, 7u64)
+                h = mix(h, raw.len())
+                h = fold_bytes(h, raw)
+            }
+        }
+        count += 1u64
+    }
+    mix(h, count)
+}
+
+@overflow(wrap)
+priv fn fold_image_hdu(h0: u64, hdu: fits_astro.HduView) -> u64 fails { fits_astro.FitsError } {
+    let img: fits_astro.ImageView = fits_astro.ImageView.from_hdu(hdu)?
+    let h: u64 = mix(h0, img.bitpix().raw().to_u64())
+    let naxis: u32 = img.naxis()
+    h = mix(h, naxis.to_u64())
+    let ai: u32 = 0u32
+    while ai < naxis {
+        h = mix(h, hdu.header.axis_len(ai)?)
+        ai += 1u32
+    }
+    let num_px: u64 = img.num_pixels()
+    h = mix(h, num_px)
+
+    let px_count: u64 = 0u64
+    match img.pixels() {
+        .U8(it0) => {
+            let it: fits_astro.ImageU8Iter = it0
+            loop {
+                let .Some(v) = it.next() else { break }
+                h = mix(h, v.to_u64())
+                px_count += 1u64
+            }
+        }
+        .I16(it0) => {
+            let it: fits_astro.ImageI16Iter = it0
+            loop {
+                let .Some(v) = it.next() else { break }
+                h = mix(h, v.to_u16().to_u64())
+                px_count += 1u64
+            }
+        }
+        .I32(it0) => {
+            let it: fits_astro.ImageI32Iter = it0
+            loop {
+                let .Some(v) = it.next() else { break }
+                h = mix(h, v.to_u32().to_u64())
+                px_count += 1u64
+            }
+        }
+        .I64(it0) => {
+            let it: fits_astro.ImageI64Iter = it0
+            loop {
+                let .Some(v) = it.next() else { break }
+                h = mix(h, v.to_u64())
+                px_count += 1u64
+            }
+        }
+        .F32(it0) => {
+            let it: fits_astro.ImageF32Iter = it0
+            loop {
+                let .Some(v) = it.next() else { break }
+                h = mix(h, v.to_bits().to_u64())
+                px_count += 1u64
+            }
+        }
+        .F64(it0) => {
+            let it: fits_astro.ImageF64Iter = it0
+            loop {
+                let .Some(v) = it.next() else { break }
+                h = mix(h, v.to_bits())
+                px_count += 1u64
+            }
+        }
+    }
+    if px_count != num_px {
+        fail fits_astro.FitsError.DataOutOfBounds { offset: hdu.data_offset, length: num_px, available: px_count }
+    }
+    mix(h, px_count)
+}
+
+@overflow(wrap)
+priv fn fold_bintable_hdu(h0: u64, hdu: fits_astro.HduView) -> u64 fails { fits_astro.FitsError } {
+    let bt: fits_astro.BinTableView = fits_astro.BinTableView.from_hdu(hdu)?
+    let sc: fits_astro.BinTableSchema = bt.parse_schema()?
+
+    let h: u64 = mix(h0, sc.col_count.to_u64())
+    h = mix(h, bt.num_rows)
+
+    let cell_count: u64 = 0u64
+    let rit: fits_astro.BinTableRowIter = bt.rows()
+    loop {
+        let .Some(row) = rit.next() else { break }
+        let ci: u32 = 0u32
+        while ci < sc.col_count {
+            let col: fits_astro.BinColSpec = sc.get(ci)?
+            let rep: u64 = col.repeat
+            match col.kind {
+                .Logical => {
+                    let k: u64 = 0u64
+                    while k < rep {
+                        let b: bool = row.read_logical(col, k)? is .Some(true)
+                        h = mix(h, 101u64)
+                        h = mix(h, if b { 1u64 } else { 0u64 })
+                        cell_count += 1u64
+                        k += 1u64
+                    }
+                }
+                .Byte => {
+                    let k: u64 = 0u64
+                    while k < rep {
+                        let v: u8 = row.read_u8(col, k)?
+                        h = mix(h, 102u64)
+                        h = mix(h, v.to_u64())
+                        cell_count += 1u64
+                        k += 1u64
+                    }
+                }
+                .I16 => {
+                    let k: u64 = 0u64
+                    while k < rep {
+                        let v: i16 = row.read_i16(col, k)?
+                        h = mix(h, 103u64)
+                        h = mix(h, v.to_u16().to_u64())
+                        cell_count += 1u64
+                        k += 1u64
+                    }
+                }
+                .I32 => {
+                    let k: u64 = 0u64
+                    while k < rep {
+                        let v: i32 = row.read_i32(col, k)?
+                        h = mix(h, 104u64)
+                        h = mix(h, v.to_u32().to_u64())
+                        cell_count += 1u64
+                        k += 1u64
+                    }
+                }
+                .I64 => {
+                    let k: u64 = 0u64
+                    while k < rep {
+                        let v: i64 = row.read_i64(col, k)?
+                        h = mix(h, 105u64)
+                        h = mix(h, v.to_u64())
+                        cell_count += 1u64
+                        k += 1u64
+                    }
+                }
+                .Char => {
+                    let cs: [u8] = row.read_chars(col)?
+                    let k: u64 = 0u64
+                    while k < cs.len() {
+                        h = mix(h, 106u64)
+                        h = mix(h, cs[k].to_u64())
+                        cell_count += 1u64
+                        k += 1u64
+                    }
+                }
+                .F32 => {
+                    let k: u64 = 0u64
+                    while k < rep {
+                        let v: f32 = row.read_f32(col, k)?
+                        h = mix(h, 107u64)
+                        h = mix(h, v.to_bits().to_u64())
+                        cell_count += 1u64
+                        k += 1u64
+                    }
+                }
+                .F64 => {
+                    let k: u64 = 0u64
+                    while k < rep {
+                        let v: f64 = row.read_f64(col, k)?
+                        h = mix(h, 108u64)
+                        h = mix(h, v.to_bits())
+                        cell_count += 1u64
+                        k += 1u64
+                    }
+                }
+                .ComplexF32 => {
+                    let k: u64 = 0u64
+                    while k < rep {
+                        let (re, im): (f32, f32) = row.read_complex_f32(col, k)?
+                        h = mix(h, 109u64)
+                        h = mix(h, re.to_bits().to_u64())
+                        h = mix(h, im.to_bits().to_u64())
+                        cell_count += 1u64
+                        k += 1u64
+                    }
+                }
+                .ComplexF64 => {
+                    let k: u64 = 0u64
+                    while k < rep {
+                        let (re, im): (f64, f64) = row.read_complex_f64(col, k)?
+                        h = mix(h, 110u64)
+                        h = mix(h, re.to_bits())
+                        h = mix(h, im.to_bits())
+                        cell_count += 1u64
+                        k += 1u64
+                    }
+                }
+                .Bit | .VarArray32 { .. } | .VarArray64 { .. } => {
+                    fail fits_astro.FitsError.InvalidTableHeader
+                }
+            }
+            ci += 1u32
+        }
+    }
+    mix(h, cell_count)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { fits_astro.FitsError } {
+    let fv: fits_astro.FitsView = fits_astro.FitsView.parse(data)?
+    let h: u64 = FNV_OFFSET
+    let hdu_count: u64 = 0u64
+
+    let hit: fits_astro.HduIter = fv.hdus()
+    loop {
+        let .Some(hdu) = hit.next()? else { break }
+        h = mix(h, hdu.header.kind.to_raw().to_u64())
+        h = mix(h, hdu.data_offset)
+        h = mix(h, hdu.header.data_byte_len)
+        h = fold_header_cards(h, hdu.header)?
+
+        match hdu.header.kind {
+            .Primary | .Image => {
+                h = fold_image_hdu(h, hdu)?
+            }
+            .BinTable => {
+                h = fold_bintable_hdu(h, hdu)?
+            }
+            .AsciiTable => {
+                h = mix(h, hdu.header.tfields.to_u64())
+                h = mix(h, hdu.header.naxes[1u64])
+                h = fold_bytes(h, hdu.data)
+                h = mix(h, hdu.data.len())
+            }
+        }
+        hdu_count += 1u64
+    }
+
+    if hdu_count == 0u64 {
+        fail fits_astro.FitsError.Truncated { needed: fits_astro.FITS_BLOCK_SIZE, available: 0u64 }
+    }
+    h = mix(h, hdu_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        fits_astro.FitsError.Truncated { .. }
+        | fits_astro.FitsError.IntegerOverflow
+        | fits_astro.FitsError.MissingSimple
+        | fits_astro.FitsError.InvalidSimpleValue
+        | fits_astro.FitsError.MissingXtension
+        | fits_astro.FitsError.UnsupportedXtension
+        | fits_astro.FitsError.MissingEndCard
+        | fits_astro.FitsError.MissingRequiredKeyword { .. }
+        | fits_astro.FitsError.InvalidBitpix { .. }
+        | fits_astro.FitsError.InvalidNaxis { .. }
+        | fits_astro.FitsError.InvalidCardSyntax { .. }
+        | fits_astro.FitsError.InvalidStringQuote { .. }
+        | fits_astro.FitsError.InvalidNumber { .. }
+        | fits_astro.FitsError.InvalidComplex { .. }
+        | fits_astro.FitsError.InvalidTableHeader
+        | fits_astro.FitsError.InvalidTForm { .. }
+        | fits_astro.FitsError.InvalidTbcol { .. }
+        | fits_astro.FitsError.DataOutOfBounds { .. }
+        | fits_astro.FitsError.HeapOutOfBounds { .. }
+        | fits_astro.FitsError.BitpixMismatch
+        | fits_astro.FitsError.OutputBufferTooSmall { .. }
+        | fits_astro.FitsError.IndexOutOfBounds { .. }
+        | fits_astro.FitsError.TooManyInlineCols { .. }
+        | fits_astro.FitsError.InvalidWriterInput => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_multi_hdu" {
+    let w: fits_astro.FitsWriter = fits_astro.FitsWriter.new()
+
+    let h0: fits_astro.FitsHeaderBuilder = fits_astro.FitsHeaderBuilder.primary(.F32, [2u64, 2u64])?
+    h0.card_logical("EXTEND", true, .None)?
+    h0.card_string("OBJECT", "M51", .None)?
+    h0.card_float("CRVAL1", 202.469575f64, .None)?
+    h0.card_comment("smoke primary")
+    h0.card_history("smoke history")
+    w.write_image_f32(move h0, [1.5f32, -2.25f32, 0.0f32, 42.0f32], true)?
+
+    let h1: fits_astro.FitsHeaderBuilder = fits_astro.FitsHeaderBuilder.image_ext(.I16, [2u64, 2u64])?
+    w.write_image_i16(move h1, [-100i16, 0i16, 50i16, 32767i16], true)?
+
+    // BINTABLE: K(8) + 8A(8) + D(8) + E(4) + I(2) + L(1) = 31 B/row x 2 rows
+    let bt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(62u64)
+    bt.push_u64_be(1001i64.to_u64())
+    bt.push_bytes("STAR0001")
+    bt.push_u64_be(12.5f64.to_bits())
+    bt.push_u32_be(14.25f32.to_bits())
+    bt.push_u16_be(7i16.to_u16())
+    bt.push_byte(84u8)
+    bt.push_u64_be(1002i64.to_u64())
+    bt.push_bytes("STAR0002")
+    bt.push_u64_be(24.75f64.to_bits())
+    bt.push_u32_be(11.5f32.to_bits())
+    bt.push_u16_be((-3i16).to_u16())
+    bt.push_byte(0u8)
+
+    let h2: fits_astro.FitsHeaderBuilder = fits_astro.FitsHeaderBuilder.bintable_ext(31u64, 2u64, 0u64, 6u32)?
+    h2.card_bintable_col(1u32, "K", .Some("ID"), .None)?
+    h2.card_bintable_col(2u32, "8A", .Some("NAME"), .None)?
+    h2.card_bintable_col(3u32, "D", .Some("RA"), .None)?
+    h2.card_bintable_col(4u32, "E", .Some("MAG"), .None)?
+    h2.card_bintable_col(5u32, "I", .Some("FLAGS"), .None)?
+    h2.card_bintable_col(6u32, "L", .Some("VALID"), .None)?
+    w.write_bintable(move h2, bt.view_of(), true)?
+
+    let raw: Vec<u8> = w.finish()?
+    let cs: u64 = zero_alloc_one_call(raw.view_of())
+    assert cs != REJECTED
+    assert run_kernel(raw.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

@@ -1,0 +1,25 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Tiled TMX/TSX parser (mapeditor/rs-tiled, MIT).
+# default-features = false disables zstd (C library) so only pure-Rust quick-xml +
+# base64 + flate2 (miniz_oxide) are compiled — 0 host imports on wasm32-unknown-unknown.
+tiled = { version = "0.16.1", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

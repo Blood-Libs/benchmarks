@@ -1,0 +1,303 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_tagged_bytes(h0: u64, tag: u64, b: [u8]) -> u64 {
+    let h: u64 = mix(h0, tag)
+    h = mix(h, b.len())
+    fold_bytes(h, b)
+}
+
+@overflow(wrap)
+priv fn fold_ipp_message(h0: u64, blob: [u8]) -> u64 fails { ipp_print.IppError } {
+    let view: ipp_print.IppMessageView = ipp_print.IppMessageView.parse(blob)?
+    let hdr: ipp_print.IppHeader = view.header()
+
+    let h: u64 = mix(h0, hdr.version_major.to_u64())
+    h = mix(h, hdr.version_minor.to_u64())
+    h = mix(h, hdr.operation_or_status.to_u64())
+    h = mix(h, hdr.request_id.to_u64())
+
+    let git: ipp_print.IppGroupIter = view.groups()
+    let group_count: u64 = 0u64
+    loop {
+        let .Some(grp) = git.next() else { break }
+        h = mix(h, 0xFF01u64)
+        h = mix(h, grp.tag.to_raw().to_u64())
+        let ait: ipp_print.IppAttrIter = grp.attrs()
+        loop {
+            let .Some(e) = ait.next()? else { break }
+            if e.raw_name.len() > 0u64 {
+                h = mix(h, 0xFF02u64)
+                h = mix(h, e.raw_name.len())
+                h = fold_bytes(h, e.raw_name)
+            }
+            match e.value {
+                .OutOfBand { tag } => {
+                    h = mix(h, tag.to_raw().to_u64())
+                    h = mix(h, 0u64)
+                }
+                .Integer { value } => {
+                    h = mix(h, 0x21u64)
+                    h = mix(h, ipp_print.i32_to_u32_bits(value).to_u64())
+                }
+                .Boolean { value } => {
+                    h = mix(h, 0x22u64)
+                    h = mix(h, if value { 1u64 } else { 0u64 })
+                }
+                .Enum { value } => {
+                    h = mix(h, 0x23u64)
+                    h = mix(h, ipp_print.i32_to_u32_bits(value).to_u64())
+                }
+                .OctetString { data } => {
+                    h = fold_tagged_bytes(h, 0x30u64, data)
+                }
+                .DateTime { value } => {
+                    h = mix(h, 0x31u64)
+                    h = mix(h, value.year.to_u64())
+                    h = mix(h, value.month.to_u64())
+                    h = mix(h, value.day.to_u64())
+                    h = mix(h, value.hour.to_u64())
+                    h = mix(h, value.minutes.to_u64())
+                    h = mix(h, value.seconds.to_u64())
+                    h = mix(h, value.deci_seconds.to_u64())
+                    h = mix(h, value.tz_dir.to_u64())
+                    h = mix(h, value.tz_hours.to_u64())
+                    h = mix(h, value.tz_minutes.to_u64())
+                }
+                .Resolution { value } => {
+                    h = mix(h, 0x32u64)
+                    h = mix(h, ipp_print.i32_to_u32_bits(value.cross_feed).to_u64())
+                    h = mix(h, ipp_print.i32_to_u32_bits(value.feed).to_u64())
+                    h = mix(h, value.units.to_raw().to_u64())
+                }
+                .RangeOfInteger { value } => {
+                    h = mix(h, 0x33u64)
+                    h = mix(h, ipp_print.i32_to_u32_bits(value.lower).to_u64())
+                    h = mix(h, ipp_print.i32_to_u32_bits(value.upper).to_u64())
+                }
+                .BegCollection => {
+                    h = mix(h, 0x34u64)
+                }
+                .EndCollection => {
+                    h = mix(h, 0x37u64)
+                }
+                .TextWithLanguage { language, text } => {
+                    h = mix(h, 0x35u64)
+                    h = mix(h, language.len())
+                    h = fold_bytes(h, language)
+                    h = mix(h, text.len())
+                    h = fold_bytes(h, text)
+                }
+                .NameWithLanguage { language, name } => {
+                    h = mix(h, 0x36u64)
+                    h = mix(h, language.len())
+                    h = fold_bytes(h, language)
+                    h = mix(h, name.len())
+                    h = fold_bytes(h, name)
+                }
+                .TextWithoutLanguage { text } => {
+                    h = fold_tagged_bytes(h, 0x41u64, text)
+                }
+                .NameWithoutLanguage { name } => {
+                    h = fold_tagged_bytes(h, 0x42u64, name)
+                }
+                .Keyword { value } => {
+                    h = fold_tagged_bytes(h, 0x44u64, value)
+                }
+                .Uri { value } => {
+                    h = fold_tagged_bytes(h, 0x45u64, value)
+                }
+                .UriScheme { value } => {
+                    h = fold_tagged_bytes(h, 0x46u64, value)
+                }
+                .Charset { value } => {
+                    h = fold_tagged_bytes(h, 0x47u64, value)
+                }
+                .NaturalLanguage { value } => {
+                    h = fold_tagged_bytes(h, 0x48u64, value)
+                }
+                .MimeMediaType { value } => {
+                    h = fold_tagged_bytes(h, 0x49u64, value)
+                }
+                .MemberAttrName { name } => {
+                    h = fold_tagged_bytes(h, 0x4Au64, name)
+                }
+            }
+        }
+        group_count += 1u64
+    }
+
+    let payload: [u8] = view.payload()
+    h = mix(h, 0xFF03u64)
+    h = mix(h, group_count)
+    h = mix(h, payload.len())
+    fold_bytes(h, payload)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { ipp_print.IppError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    let msg_count: u64 = 0u64
+
+    while pos < n {
+        if n - pos < 4u64 {
+            fail ipp_print.IppError.Truncated { needed: 4u64, available: n - pos }
+        }
+        let mlen: u64 = std.bytes.load_u32_be(data, pos).to_u64()
+        pos += 4u64
+        if mlen == 0u64 || mlen > n - pos {
+            fail ipp_print.IppError.Truncated { needed: mlen, available: n - pos }
+        }
+        let msg: [u8] = data[pos..pos + mlen]
+        pos += mlen
+
+        h = mix(h, mlen)
+        h = fold_ipp_message(h, msg)?
+        msg_count += 1u64
+    }
+
+    if msg_count == 0u64 {
+        fail ipp_print.IppError.Truncated { needed: 4u64, available: 0u64 }
+    }
+    h = mix(h, msg_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        ipp_print.IppError.Truncated { .. }
+        | ipp_print.IppError.MissingEndOfAttributes
+        | ipp_print.IppError.InvalidTag { .. }
+        | ipp_print.IppError.AttributeBeforeGroup { .. }
+        | ipp_print.IppError.InvalidValueLength { .. }
+        | ipp_print.IppError.InvalidBooleanValue { .. }
+        | ipp_print.IppError.InvalidResolutionUnits { .. }
+        | ipp_print.IppError.InvalidDateTime
+        | ipp_print.IppError.InvalidLanguageString { .. }
+        | ipp_print.IppError.StringTooLong { .. }
+        | ipp_print.IppError.InvalidUtf8 { .. }
+        | ipp_print.IppError.InvalidCollection { .. }
+        | ipp_print.IppError.CollectionDepthExceeded { .. }
+        | ipp_print.IppError.OrphanAdditionalValue { .. }
+        | ipp_print.IppError.BufferTooSmall { .. }
+        | ipp_print.IppError.InvalidWriterState => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_ipp_messages" {
+    // 1. Print-Job request with nested media-col and document payload
+    let w1: ipp_print.IppWriter = ipp_print.IppWriter.new_request(
+        ipp_print.IppVersion.v2_0(),
+        ipp_print.Operation.PrintJob,
+        101u32,
+    )
+    w1.begin_operation_group("utf-8", "en-us", "ipps://printer.local:631/ipp/print")?
+    w1.write_name_with_language("job-name", "en-us", "smoke.pdf")?
+    w1.begin_group(.JobAttributes)?
+    w1.write_integer("copies", 2i32)?
+    w1.begin_collection("media-col")?
+    w1.write_member_name("media-size")?
+    w1.begin_collection([])?
+    w1.write_member_name("x-dimension")?
+    w1.write_integer([], 21590i32)?
+    w1.write_member_name("y-dimension")?
+    w1.write_integer([], 27940i32)?
+    w1.end_collection()?
+    w1.write_member_name("media-type")?
+    w1.write_keyword([], "stationery")?
+    w1.end_collection()?
+    let m1: Vec<u8> = w1.finish_with_payload([0x25u8, 0x50u8, 0x44u8, 0x46u8])?
+
+    // 2. Get-Printer-Attributes response with multi-valued, Resolution, DateTime, Range, OOB
+    let w2: ipp_print.IppWriter = ipp_print.IppWriter.new_response(
+        ipp_print.IppVersion.v2_0(),
+        ipp_print.StatusCode.SuccessfulOk,
+        102u32,
+    )
+    w2.begin_operation_group("utf-8", "en-us", "")?
+    w2.write_text_with_language("status-message", "en-us", "successful-ok")?
+    w2.begin_group(.PrinterAttributes)?
+    w2.write_boolean("color-supported", true)?
+    w2.write_keyword("media-supported", "na_letter_8.5x11in")?
+    w2.write_keyword([], "iso_a4_210x297mm")?
+    w2.write_resolution(
+        "printer-resolution-default",
+        ipp_print.IppResolution {
+            cross_feed: 600i32,
+            feed: 600i32,
+            units: ipp_print.ResolutionUnits.DotsPerInch,
+        },
+    )?
+    w2.write_range_of_integer(
+        "copies-supported",
+        ipp_print.IppRangeOfInteger { lower: 1i32, upper: 999i32 },
+    )?
+    w2.write_datetime(
+        "printer-current-time",
+        ipp_print.IppDateTime {
+            year: 2026u16, month: 12u8, day: 31u8, hour: 6u8, minutes: 30u8,
+            seconds: 0u8, deci_seconds: 0u8, tz_dir: 0x2Bu8, tz_hours: 0u8, tz_minutes: 0u8,
+        },
+    )?
+    w2.write_out_of_band(.NoValue, "printer-alert")?
+    let m2: Vec<u8> = w2.finish()?
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_u32_be(m1.len().to_u32())
+    stream.push_bytes(m1.view_of())
+    stream.push_u32_be(m2.len().to_u32())
+    stream.push_bytes(m2.view_of())
+
+    let cs: u64 = zero_alloc_one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

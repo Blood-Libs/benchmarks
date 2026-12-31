@@ -163,3 +163,11 @@ repo	exit_code	elapsed_s	summary
 162-exr-hdr	0	0.91	ok listed=0 picked=24 executed=24 passed=24 failed=0 skipped=0 refused=0
 163-mpeg2ts-wire	0	1.01	ok listed=0 picked=24 executed=24 passed=24 failed=0 skipped=0 refused=0 
 164-radius-wire	0	0.67	ok listed=0 picked=21 executed=21 passed=21 failed=0 skipped=0 refused=0
+165-x11rb-wire	0	0.92	ok listed=0 picked=21 executed=21 passed=21 failed=0 skipped=0 refused=0
+166-psd-image	0	0.95	ok listed=0 picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0
+167-dot-vox	0	0.97	ok listed=0 picked=17 executed=17 passed=17 failed=0 skipped=0 refused=0
+168-tiled-tmx	0	1.01	ok listed=0 picked=23 executed=23 passed=23 failed=0 skipped=0 refused=0
+169-gerber-pcb	0	0.93	ok listed=0 picked=21 executed=21 passed=21 failed=0 skipped=0 refused=0
+170-ipp-print	0	0.91	ok listed=0 picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0
+171-fits-astro	0	0.87	ok listed=0 picked=19 executed=19 passed=19 failed=0 skipped=0 refused=0
+172-ntlm-wire	0	0.74	ok listed=0 picked=24 executed=24 passed=24 failed=0 skipped=0 refused=0

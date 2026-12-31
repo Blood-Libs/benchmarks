@@ -1,0 +1,558 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_str(h0: u64, s: str) -> u64 {
+    let bs: [u8] = s
+    let h: u64 = mix(h0, bs.len())
+    fold_bytes(h, bs)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_f32(h: u64, v: f32) -> u64 {
+    let bits: u64 = if v == 0.0f32 { 0u64 } else { std.f32.to_bits(v).to_u64() }
+    mix(h, bits)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_color_opt(h: u64, c: Option<tiled_tmx.Color>) -> u64 {
+    match c {
+        .None => mix(h, 0u64),
+        .Some(col) => mix(mix(h, 1u64), col.to_argb_u32().to_u64()),
+    }
+}
+
+priv fn str_less_utf8(a: str, b: str) -> bool {
+    let ba: [u8] = a
+    let bb: [u8] = b
+    let na: u64 = ba.len()
+    let nb: u64 = bb.len()
+    let lim: u64 = if na < nb { na } else { nb }
+    let i: u64 = 0u64
+    while i < lim {
+        if ba[i] != bb[i] {
+            return ba[i] < bb[i]
+        }
+        i += 1u64
+    }
+    na < nb
+}
+
+@overflow(wrap)
+priv fn fold_prop_val(h0: u64, v: tiled_tmx.PropertyValue) -> u64 {
+    match v {
+        .Bool(b) => mix(mix(h0, 1u64), if b { 1u64 } else { 0u64 }),
+        .Int(iv) => mix(mix(h0, 2u64), iv.to_u32().to_u64()),
+        .Float(fv) => fold_f32(mix(h0, 3u64), fv),
+        .Color(c) => mix(mix(h0, 4u64), c.to_argb_u32().to_u64()),
+        .String(s) => fold_str(mix(h0, 5u64), s),
+        .File(s) => fold_str(mix(h0, 6u64), s),
+        .Object(id) => mix(mix(h0, 7u64), id.to_u64()),
+        .Class { property_type, properties } => {
+            let h: u64 = fold_str(mix(h0, 8u64), property_type)
+            fold_properties(h, properties.view_of())
+        },
+        .List(items) => {
+            let h: u64 = mix(mix(h0, 9u64), items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                h = fold_prop_val(h, items[i])
+                i += 1u64
+            }
+            h
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn fold_properties(h0: u64, props: [tiled_tmx.Property]) -> u64 {
+    let n: u64 = props.len()
+    let h: u64 = mix(h0, n)
+    if n == 0u64 {
+        return h
+    }
+    // Sort property indices lexicographically by UTF-8 name for HashMap-independent parity.
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        order.push(i)
+        i += 1u64
+    }
+    let a: u64 = 1u64
+    while a < n {
+        let key_idx: u64 = order[a]
+        let key_name: str = props[key_idx].name
+        let j: u64 = a
+        while j > 0u64 && str_less_utf8(key_name, props[order[j - 1u64]].name) {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = key_idx
+        a += 1u64
+    }
+    let k: u64 = 0u64
+    while k < n {
+        let p_idx: u64 = order[k]
+        h = fold_str(h, props[p_idx].name)
+        h = fold_prop_val(h, props[p_idx].value)
+        k += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pack_tile(t: Option<tiled_tmx.LayerTile>) -> u64 {
+    match t {
+        .None => 0u64,
+        .Some(lt) => {
+            (1u64 << 63u64)
+                | (lt.tileset_index.to_u64() << 40u64)
+                | (lt.id.to_u64() << 4u64)
+                | (if lt.flip_h { 4u64 } else { 0u64 })
+                | (if lt.flip_v { 2u64 } else { 0u64 })
+                | (if lt.flip_d { 1u64 } else { 0u64 })
+        },
+    }
+}
+
+@derive(Copy)
+priv struct InfTileEntry {
+    pub x: i32
+    pub y: i32
+    pub packed: u64
+}
+
+priv fn entry_less(a: InfTileEntry, b: InfTileEntry) -> bool {
+    if a.y != b.y { a.y < b.y } else { a.x < b.x }
+}
+
+priv fn sort_inf_entries(mut arr: Vec<InfTileEntry>) {
+    let n: u64 = arr.len()
+    if n <= 1u64 {
+        return
+    }
+    // Bottom-up merge sort (O(n log n), zero recursion stack risk).
+    let tmp: Vec<InfTileEntry> = Vec.with_capacity<InfTileEntry>(n)
+    let zi: u64 = 0u64
+    while zi < n {
+        tmp.push(arr[zi])
+        zi += 1u64
+    }
+    let width: u64 = 1u64
+    while width < n {
+        let left: u64 = 0u64
+        while left < n {
+            let mid: u64 = left + width
+            if mid > n {
+                mid = n
+            }
+            let right: u64 = left + width * 2u64
+            if right > n {
+                right = n
+            }
+            let i: u64 = left
+            let j: u64 = mid
+            let k: u64 = left
+            while i < mid && j < right {
+                if !entry_less(arr[j], arr[i]) {
+                    tmp[k] = arr[i]
+                    i += 1u64
+                } else {
+                    tmp[k] = arr[j]
+                    j += 1u64
+                }
+                k += 1u64
+            }
+            while i < mid {
+                tmp[k] = arr[i]
+                i += 1u64
+                k += 1u64
+            }
+            while j < right {
+                tmp[k] = arr[j]
+                j += 1u64
+                k += 1u64
+            }
+            let c: u64 = left
+            while c < right {
+                arr[c] = tmp[c]
+                c += 1u64
+            }
+            left += width * 2u64
+        }
+        width *= 2u64
+    }
+}
+
+@overflow(wrap)
+priv fn fold_layers(h0: u64, layers: [tiled_tmx.Layer]) -> u64 {
+    let h: u64 = mix(h0, layers.len())
+    let li: u64 = 0u64
+    while li < layers.len() {
+        let l: view tiled_tmx.Layer = layers[li]
+        h = mix(h, l.id.to_u64())
+        h = fold_str(h, l.name)
+        h = mix(h, if l.visible { 1u64 } else { 0u64 })
+        h = fold_f32(h, l.opacity)
+        h = fold_f32(h, l.offset_x)
+        h = fold_f32(h, l.offset_y)
+        h = fold_properties(h, l.properties.view_of())
+
+        match l.kind {
+            .Tile(tl) => {
+                h = mix(h, 1u64)
+                match tl {
+                    .Finite(fl) => {
+                        h = mix(h, 1u64)
+                        h = mix(h, fl.width.to_u64())
+                        h = mix(h, fl.height.to_u64())
+                        let total: u64 = fl.width.to_u64() * fl.height.to_u64()
+                        let ti: u64 = 0u64
+                        while ti < total {
+                            h = mix(h, pack_tile(fl.tiles[ti]))
+                            ti += 1u64
+                        }
+                    },
+                    .Infinite(inf) => {
+                        h = mix(h, 2u64)
+                        let entries: Vec<InfTileEntry> = []
+                        let ci: u64 = 0u64
+                        while ci < inf.chunks.len() {
+                            let ch: view tiled_tmx.Chunk = inf.chunks[ci]
+                            let row: u32 = 0u32
+                            while row < ch.height {
+                                let col: u32 = 0u32
+                                while col < ch.width {
+                                    let idx: u64 = row.to_u64() * ch.width.to_u64() + col.to_u64()
+                                    if ch.tiles[idx] is .Some(t) {
+                                        entries.push(InfTileEntry {
+                                            x: ch.x + col.to_i32(),
+                                            y: ch.y + row.to_i32(),
+                                            packed: pack_tile(.Some(t)),
+                                        })
+                                    }
+                                    col += 1u32
+                                }
+                                row += 1u32
+                            }
+                            ci += 1u64
+                        }
+                        sort_inf_entries(mut entries)
+                        h = mix(h, entries.len())
+                        let ei: u64 = 0u64
+                        while ei < entries.len() {
+                            h = mix(h, entries[ei].x.to_u32().to_u64())
+                            h = mix(h, entries[ei].y.to_u32().to_u64())
+                            h = mix(h, entries[ei].packed)
+                            ei += 1u64
+                        }
+                    },
+                }
+            },
+            .ObjectGroup(og) => {
+                h = mix(h, 2u64)
+                h = fold_color_opt(h, og.color)
+                h = mix(h, if og.draw_order == .Index { 1u64 } else { 0u64 })
+                h = mix(h, og.objects.len())
+                let oi: u64 = 0u64
+                while oi < og.objects.len() {
+                    let obj: view tiled_tmx.Object = og.objects[oi]
+                    h = mix(h, obj.id.to_u64())
+                    h = fold_str(h, obj.name)
+                    h = fold_str(h, obj.user_type)
+                    h = fold_f32(h, obj.x)
+                    h = fold_f32(h, obj.y)
+                    h = fold_f32(h, obj.rotation)
+                    h = mix(h, if obj.visible { 1u64 } else { 0u64 })
+                    h = mix(h, pack_tile(obj.tile))
+                    match obj.shape {
+                        .Rect { width, height } => {
+                            h = fold_f32(fold_f32(mix(h, 1u64), width), height)
+                        },
+                        .Ellipse { width, height } => {
+                            h = fold_f32(fold_f32(mix(h, 2u64), width), height)
+                        },
+                        .Point => {
+                            h = mix(h, 3u64)
+                        },
+                        .Polygon { points } => {
+                            h = mix(mix(h, 4u64), points.len())
+                            let pi: u64 = 0u64
+                            while pi < points.len() {
+                                h = fold_f32(fold_f32(h, points[pi].x), points[pi].y)
+                                pi += 1u64
+                            }
+                        },
+                        .Polyline { points } => {
+                            h = mix(mix(h, 5u64), points.len())
+                            let pi: u64 = 0u64
+                            while pi < points.len() {
+                                h = fold_f32(fold_f32(h, points[pi].x), points[pi].y)
+                                pi += 1u64
+                            }
+                        },
+                        .Text { width, height, text } => {
+                            h = mix(h, 6u64)
+                            h = fold_f32(h, width)
+                            h = fold_f32(h, height)
+                            h = fold_str(h, text.font_family)
+                            h = mix(h, text.pixel_size.to_u64())
+                            h = fold_str(h, text.text)
+                        },
+                        .Capsule { width, height } => {
+                            h = fold_f32(fold_f32(mix(h, 7u64), width), height)
+                        },
+                    }
+                    h = fold_properties(h, obj.properties.view_of())
+                    oi += 1u64
+                }
+            },
+            .Image(im) => {
+                h = mix(h, 3u64)
+                h = mix(h, if im.repeat_x { 1u64 } else { 0u64 })
+                h = mix(h, if im.repeat_y { 1u64 } else { 0u64 })
+                match im.image {
+                    .None => { h = mix(h, 0u64) },
+                    .Some(img) => {
+                        h = mix(h, 1u64)
+                        h = fold_str(h, img.source)
+                        h = mix(h, img.width.to_u32().to_u64())
+                        h = mix(h, img.height.to_u32().to_u64())
+                    },
+                }
+            },
+            .Group(g) => {
+                h = mix(h, 4u64)
+                h = fold_layers(h, g.layers.view_of())
+            },
+        }
+        li += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_tmx_map(h0: u64, blob: [u8]) -> u64 fails { tiled_tmx.TmxError } {
+    let m: tiled_tmx.Map = tiled_tmx.parse_tmx(blob)?
+    let h: u64 = fold_str(h0, m.version)
+    h = mix(h, m.orientation.to_code().to_u64())
+    h = mix(h, m.renderorder.to_code().to_u64())
+    h = mix(h, m.width.to_u64())
+    h = mix(h, m.height.to_u64())
+    h = mix(h, m.tilewidth.to_u64())
+    h = mix(h, m.tileheight.to_u64())
+    h = mix(h, if m.infinite { 1u64 } else { 0u64 })
+    h = fold_color_opt(h, m.backgroundcolor)
+    h = fold_properties(h, m.properties.view_of())
+
+    h = mix(h, m.tilesets.len())
+    let tsi: u64 = 0u64
+    while tsi < m.tilesets.len() {
+        let ts: view tiled_tmx.Tileset = m.tilesets[tsi]
+        h = fold_str(h, ts.name)
+        h = mix(h, ts.tilewidth.to_u64())
+        h = mix(h, ts.tileheight.to_u64())
+        h = mix(h, ts.spacing.to_u64())
+        h = mix(h, ts.margin.to_u64())
+        h = mix(h, ts.tilecount.to_u64())
+        h = mix(h, ts.columns.to_u64())
+        match ts.image {
+            .None => { h = mix(h, 0u64) },
+            .Some(img) => {
+                h = mix(h, 1u64)
+                h = fold_str(h, img.source)
+                h = mix(h, img.width.to_u32().to_u64())
+                h = mix(h, img.height.to_u32().to_u64())
+            },
+        }
+        h = fold_properties(h, ts.properties.view_of())
+
+        // Fold explicit tile metadata (animation/collision/properties) in ascending id order
+        let t_order: Vec<u64> = []
+        let ti: u64 = 0u64
+        while ti < ts.tiles.len() {
+            let td: view tiled_tmx.TileDefinition = ts.tiles[ti]
+            if (td.animation is .Some(_)) || (td.collision is .Some(_)) || !td.properties.is_empty() {
+                t_order.push(ti)
+            }
+            ti += 1u64
+        }
+        // Insertion sort by tile id ascending
+        let a: u64 = 1u64
+        while a < t_order.len() {
+            let kidx: u64 = t_order[a]
+            let kid: u32 = ts.tiles[kidx].id
+            let j: u64 = a
+            while j > 0u64 && kid < ts.tiles[t_order[j - 1u64]].id {
+                t_order[j] = t_order[j - 1u64]
+                j -= 1u64
+            }
+            t_order[j] = kidx
+            a += 1u64
+        }
+        h = mix(h, t_order.len())
+        let k: u64 = 0u64
+        while k < t_order.len() {
+            let td: view tiled_tmx.TileDefinition = ts.tiles[t_order[k]]
+            h = mix(h, td.id.to_u64())
+            match td.animation {
+                .None => { h = mix(h, 0u64) },
+                .Some(frames) => {
+                    h = mix(mix(h, 1u64), frames.len())
+                    let fi: u64 = 0u64
+                    while fi < frames.len() {
+                        h = mix(mix(h, frames[fi].tile_id.to_u64()), frames[fi].duration.to_u64())
+                        fi += 1u64
+                    }
+                },
+            }
+            match td.collision {
+                .None => { h = mix(h, 0u64) },
+                .Some(col) => { h = mix(mix(h, 1u64), col.objects.len()) },
+            }
+            h = fold_properties(h, td.properties.view_of())
+            k += 1u64
+        }
+        tsi += 1u64
+    }
+
+    fold_layers(h, m.layers.view_of())
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { tiled_tmx.TmxError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    let map_count: u64 = 0u64
+
+    while pos < n {
+        if n - pos < 4u64 {
+            fail tiled_tmx.TmxError.UnexpectedEof { at: pos }
+        }
+        let blen: u64 = std.bytes.load_u32_be(data, pos).to_u64()
+        pos += 4u64
+        if blen == 0u64 || blen > n - pos {
+            fail tiled_tmx.TmxError.UnexpectedEof { at: pos }
+        }
+        let blob: [u8] = data[pos..pos + blen]
+        pos += blen
+
+        h = mix(h, blen)
+        h = fold_tmx_map(h, blob)?
+        map_count += 1u64
+    }
+
+    if map_count == 0u64 {
+        fail tiled_tmx.TmxError.EmptyInput
+    }
+    h = mix(h, map_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        tiled_tmx.TmxError.EmptyInput
+        | tiled_tmx.TmxError.InvalidUtf8 { .. }
+        | tiled_tmx.TmxError.UnexpectedEof { .. }
+        | tiled_tmx.TmxError.MalformedXml { .. }
+        | tiled_tmx.TmxError.MismatchedClosingTag { .. }
+        | tiled_tmx.TmxError.InvalidEntity { .. }
+        | tiled_tmx.TmxError.NestingLimitExceeded { .. }
+        | tiled_tmx.TmxError.UnexpectedRootTag { .. }
+        | tiled_tmx.TmxError.MissingAttribute { .. }
+        | tiled_tmx.TmxError.InvalidAttribute { .. }
+        | tiled_tmx.TmxError.InvalidNumber { .. }
+        | tiled_tmx.TmxError.InvalidColor { .. }
+        | tiled_tmx.TmxError.InvalidEncoding { .. }
+        | tiled_tmx.TmxError.InvalidCompression { .. }
+        | tiled_tmx.TmxError.InvalidBase64 { .. }
+        | tiled_tmx.TmxError.InvalidTileDataLength { .. }
+        | tiled_tmx.TmxError.InvalidZlibHeader { .. }
+        | tiled_tmx.TmxError.InvalidGzipHeader { .. }
+        | tiled_tmx.TmxError.InvalidDeflateStream { .. }
+        | tiled_tmx.TmxError.InvalidHuffmanTable
+        | tiled_tmx.TmxError.ChecksumMismatch { .. }
+        | tiled_tmx.TmxError.DecompressionLimitExceeded { .. }
+        | tiled_tmx.TmxError.InvalidPropertyType { .. }
+        | tiled_tmx.TmxError.InvalidPropertyValue { .. }
+        | tiled_tmx.TmxError.InvalidPoints { .. }
+        | tiled_tmx.TmxError.InvalidTileset { .. }
+        | tiled_tmx.TmxError.ChunkCoordinateOverflow { .. }
+        | tiled_tmx.TmxError.IntegerOverflow
+        | tiled_tmx.TmxError.InvalidWriterInput => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke_tmx_csv_zlib_objects_groups" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    b.push_str("<map version=\"1.10\" orientation=\"orthogonal\" renderorder=\"right-down\" width=\"2\" height=\"2\" tilewidth=\"16\" tileheight=\"16\" infinite=\"0\" backgroundcolor=\"#1e293b\">\n")
+    b.push_str(" <properties><property name=\"b\" type=\"int\" value=\"7\"/><property name=\"a\" value=\"ok\"/></properties>\n")
+    b.push_str(" <tileset firstgid=\"1\" name=\"ts\" tilewidth=\"16\" tileheight=\"16\" tilecount=\"4\" columns=\"2\">\n")
+    b.push_str("  <image source=\"ts.png\" width=\"32\" height=\"32\"/>\n")
+    b.push_str("  <tile id=\"1\"><animation><frame tileid=\"1\" duration=\"100\"/></animation></tile>\n")
+    b.push_str(" </tileset>\n")
+    b.push_str(" <layer id=\"1\" name=\"G\" width=\"2\" height=\"2\"><data encoding=\"csv\">1,0,2147483650,4</data></layer>\n")
+    b.push_str(" <objectgroup id=\"2\" name=\"O\"><object id=\"1\" name=\"p\" x=\"4\" y=\"8\"><point/></object></objectgroup>\n")
+    b.push_str(" <imagelayer id=\"3\" name=\"I\"><image source=\"bg.png\" width=\"64\" height=\"64\"/></imagelayer>\n")
+    b.push_str(" <group id=\"4\" name=\"Grp\"><objectgroup id=\"5\" name=\"Sub\"/></group>\n")
+    b.push_str("</map>\n")
+
+    let parsed: tiled_tmx.Map = tiled_tmx.parse_tmx(b.view_of())?
+    let zlib_tmx: Vec<u8> = tiled_tmx.TmxWriter.base64_zlib().write_map(parsed)?
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_u32_be(b.len().to_u32())
+    stream.push_bytes(b.view_of())
+    stream.push_u32_be(zlib_tmx.len().to_u32())
+    stream.push_bytes(zlib_tmx.view_of())
+
+    let cs: u64 = one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

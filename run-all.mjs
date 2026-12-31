@@ -180,6 +180,14 @@ const ALL_SLUGS = [
   '162-exr-hdr',
   '163-mpeg2ts-wire',
   '164-radius-wire',
+  '165-x11rb-wire',
+  '166-psd-image',
+  '167-dot-vox',
+  '168-tiled-tmx',
+  '169-gerber-pcb',
+  '170-ipp-print',
+  '171-fits-astro',
+  '172-ntlm-wire',
 ];
 
 const P = 0x100000001b3n;

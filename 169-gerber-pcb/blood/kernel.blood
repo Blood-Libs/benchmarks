@@ -1,0 +1,458 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_span(h0: u64, data: [u8], sp: gerber_pcb.Span) -> u64 {
+    let b: [u8] = sp.slice(data)
+    let h: u64 = mix(h0, b.len())
+    fold_bytes(h, b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_coord(h0: u64, v: Option<i64>) -> u64 {
+    match v {
+        .None => mix(h0, 0u64),
+        .Some(c) => mix(mix(h0, 1u64), c.to_u64()),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_f64(h0: u64, v: Option<f64>) -> u64 {
+    match v {
+        .None => mix(h0, 0u64),
+        .Some(x) => mix(mix(h0, 1u64), x.to_bits()),
+    }
+}
+
+@overflow(wrap)
+priv fn fold_file_attr(
+    h0: u64,
+    data: [u8],
+    av: gerber_pcb.AttrView,
+) -> u64 fails { gerber_pcb.GerberError } {
+    let h: u64 = mix(h0, 10u64)
+    let ait: gerber_pcb.AttrArgIter = gerber_pcb.AttrArgIter.new(data, av.args, av.has_args)
+    match gerber_pcb.classify_file_attr(data, av.name) {
+        .GenerationSoftware => {
+            h = mix(h, 1u64)
+            let .Some(vendor) = ait.next() else { fail .InvalidAttribute { offset: av.name.start, line: 0u32 } }
+            let .Some(app) = ait.next() else { fail .InvalidAttribute { offset: av.name.start, line: 0u32 } }
+            h = fold_span(h, data, vendor)
+            h = fold_span(h, data, app)
+            if ait.next() is .Some(ver) {
+                h = fold_span(h, data, ver)
+            }
+            h
+        }
+        .Part => {
+            h = mix(h, 2u64)
+            let .Some(p) = ait.next() else { fail .InvalidAttribute { offset: av.name.start, line: 0u32 } }
+            let code: u64 = if p.eq_str(data, "Single") { 1u64 }
+                else if p.eq_str(data, "Array") { 2u64 }
+                else if p.eq_str(data, "FabricationPanel") { 3u64 }
+                else if p.eq_str(data, "Coupon") { 4u64 }
+                else { 5u64 }
+            mix(h, code)
+        }
+        .FileFunction => {
+            h = mix(h, 3u64)
+            let .Some(kind) = ait.next() else { fail .InvalidAttribute { offset: av.name.start, line: 0u32 } }
+            if !kind.eq_str(data, "Copper") {
+                return fold_span(h, data, kind)
+            }
+            let .Some(layer_sp) = ait.next() else { fail .InvalidAttribute { offset: av.name.start, line: 0u32 } }
+            let .Some(pos_sp) = ait.next() else { fail .InvalidAttribute { offset: av.name.start, line: 0u32 } }
+            let lslice: [u8] = layer_sp.slice(data)
+            if lslice.len() < 2u64 || lslice[0u64] != 76u8 {
+                fail .InvalidAttribute { offset: layer_sp.start, line: 0u32 }
+            }
+            let layer_num: u64 = gerber_pcb.parse_u64_slice(
+                data,
+                gerber_pcb.Span { start: layer_sp.start + 1u64, end: layer_sp.end },
+                0u32,
+            )?
+            let pos_code: u64 = if pos_sp.eq_ascii_ci(data, "top") { 1u64 }
+                else if pos_sp.eq_ascii_ci(data, "inr") { 2u64 }
+                else if pos_sp.eq_ascii_ci(data, "bot") { 3u64 }
+                else { fail .InvalidAttribute { offset: pos_sp.start, line: 0u32 } }
+            let type_code: u64 = match ait.next() {
+                .None => 0u64,
+                .Some(ts) => if ts.eq_ascii_ci(data, "plane") { 1u64 }
+                    else if ts.eq_ascii_ci(data, "signal") { 2u64 }
+                    else if ts.eq_ascii_ci(data, "mixed") { 3u64 }
+                    else if ts.eq_ascii_ci(data, "hatched") { 4u64 }
+                    else { fail .InvalidAttribute { offset: ts.start, line: 0u32 } },
+            }
+            h = mix(h, layer_num)
+            h = mix(h, pos_code)
+            mix(h, type_code)
+        }
+        .FilePolarity => {
+            h = mix(h, 4u64)
+            let .Some(p) = ait.next() else { fail .InvalidAttribute { offset: av.name.start, line: 0u32 } }
+            let code: u64 = if p.eq_str(data, "Positive") { 1u64 }
+                else if p.eq_str(data, "Negative") { 2u64 }
+                else { fail .InvalidAttribute { offset: p.start, line: 0u32 } }
+            mix(h, code)
+        }
+        .Md5 => {
+            h = mix(h, 5u64)
+            let .Some(md) = ait.next() else { fail .InvalidAttribute { offset: av.name.start, line: 0u32 } }
+            fold_span(h, data, md)
+        }
+        _ => {
+            h = mix(h, 99u64)
+            fold_span(h, data, av.name)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn fold_aperture_attr(
+    h0: u64,
+    data: [u8],
+    av: gerber_pcb.AttrView,
+) -> u64 fails { gerber_pcb.GerberError } {
+    let h: u64 = mix(h0, 11u64)
+    let ait: gerber_pcb.AttrArgIter = gerber_pcb.AttrArgIter.new(data, av.args, av.has_args)
+    if gerber_pcb.classify_aperture_attr(data, av.name) == .AperFunction {
+        let .Some(fn_sp) = ait.next() else { fail .InvalidAttribute { offset: av.name.start, line: 0u32 } }
+        let code: u64 = if fn_sp.eq_str(data, "Conductor") {
+            1u64
+        } else if fn_sp.eq_str(data, "SMDPad") {
+            let .Some(sub) = ait.next() else { fail .InvalidAttribute { offset: fn_sp.start, line: 0u32 } }
+            if sub.eq_ascii_ci(data, "cudef") { 2u64 } else { 3u64 }
+        } else if fn_sp.eq_str(data, "ViaPad") {
+            4u64
+        } else if fn_sp.eq_str(data, "ComponentPad") {
+            5u64
+        } else if fn_sp.eq_str(data, "FiducialPad") {
+            let .Some(sc) = ait.next() else { fail .InvalidAttribute { offset: fn_sp.start, line: 0u32 } }
+            if sc.eq_str(data, "Local") { 6u64 }
+            else if sc.eq_str(data, "Global") { 7u64 }
+            else { 8u64 }
+        } else if fn_sp.eq_str(data, "Border") {
+            9u64
+        } else {
+            99u64
+        }
+        return mix(h, code)
+    }
+    mix(h, 99u64)
+}
+
+@overflow(wrap)
+priv fn fold_object_attr(
+    h0: u64,
+    data: [u8],
+    av: gerber_pcb.AttrView,
+) -> u64 fails { gerber_pcb.GerberError } {
+    let h: u64 = mix(h0, 12u64)
+    let ait: gerber_pcb.AttrArgIter = gerber_pcb.AttrArgIter.new(data, av.args, av.has_args)
+    match gerber_pcb.classify_object_attr(data, av.name) {
+        .Net => {
+            h = mix(h, 1u64)
+            // Count non-empty net names in a first pass (zero alloc), then fold each.
+            let cnt_it: gerber_pcb.AttrArgIter = ait
+            let cnt: u64 = 0u64
+            loop {
+                let .Some(_) = cnt_it.next() else { break }
+                cnt += 1u64
+            }
+            h = mix(h, cnt)
+            loop {
+                let .Some(ns) = ait.next() else { break }
+                h = fold_span(h, data, ns)
+            }
+            h
+        }
+        .Component => {
+            h = mix(h, 2u64)
+            let .Some(rd) = ait.next() else { fail .InvalidAttribute { offset: av.name.start, line: 0u32 } }
+            fold_span(h, data, rd)
+        }
+        .Pin => {
+            h = mix(h, 3u64)
+            let .Some(rd) = ait.next() else { fail .InvalidAttribute { offset: av.name.start, line: 0u32 } }
+            let .Some(pn) = ait.next() else { fail .InvalidAttribute { offset: av.name.start, line: 0u32 } }
+            h = fold_span(h, data, rd)
+            h = fold_span(h, data, pn)
+            match ait.next() {
+                .Some(pf) => {
+                    h = mix(h, 1u64)
+                    fold_span(h, data, pf)
+                }
+                .None => mix(h, 0u64),
+            }
+        }
+        _ => mix(h, 99u64),
+    }
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { gerber_pcb.GerberError } {
+    if data.is_empty() {
+        fail .MissingEndOfFile
+    }
+    let it: gerber_pcb.GerberCommandIter = gerber_pcb.GerberCommandIter.new(data)
+    let h: u64 = FNV_OFFSET
+    let cmd_count: u64 = 0u64
+    let aperture_count: u64 = 0u64
+    let op_count: u64 = 0u64
+
+    loop {
+        let .Some(ev) = it.next()? else { break }
+        cmd_count += 1u64
+        match ev {
+            .FormatSpec(cf) => {
+                h = mix(h, 1u64)
+                h = mix(h, match cf.zero_omission { .Leading => 0u64, .Trailing => 1u64 })
+                h = mix(h, match cf.mode { .Absolute => 0u64, .Incremental => 1u64 })
+                h = mix(h, cf.x_int.to_u64())
+                h = mix(h, cf.x_dec.to_u64())
+            }
+            .Units(u) => {
+                h = mix(h, 2u64)
+                h = mix(h, match u { .Millimeters => 0u64, .Inches => 1u64 })
+            }
+            .ApertureDef(av) => {
+                aperture_count += 1u64
+                h = mix(h, 3u64)
+                h = mix(h, av.code.to_i64().to_u64())
+                match av.shape {
+                    .Circle { diameter, hole_diameter } => {
+                        h = mix(h, 1u64)
+                        h = mix(h, diameter.to_bits())
+                        h = fold_opt_f64(h, hole_diameter)
+                    }
+                    .Rectangle { x, y, hole_diameter } => {
+                        h = mix(h, 2u64)
+                        h = mix(h, x.to_bits())
+                        h = mix(h, y.to_bits())
+                        h = fold_opt_f64(h, hole_diameter)
+                    }
+                    .Obround { x, y, hole_diameter } => {
+                        h = mix(h, 3u64)
+                        h = mix(h, x.to_bits())
+                        h = mix(h, y.to_bits())
+                        h = fold_opt_f64(h, hole_diameter)
+                    }
+                    .Polygon { diameter, vertices, rotation, hole_diameter } => {
+                        h = mix(h, 4u64)
+                        h = mix(h, diameter.to_bits())
+                        h = mix(h, vertices.to_u64())
+                        h = fold_opt_f64(h, rotation)
+                        h = fold_opt_f64(h, hole_diameter)
+                    }
+                    .Macro { name, .. } => {
+                        h = mix(h, 5u64)
+                        h = fold_span(h, data, name)
+                    }
+                }
+            }
+            .LoadPolarity(pol) => {
+                h = mix(h, 4u64)
+                h = mix(h, match pol { .Dark => 1u64, .Clear => 0u64 })
+            }
+            .LoadMirroring(mir) => {
+                h = mix(h, 5u64)
+                h = mix(h, match mir { .None => 0u64, .X => 1u64, .Y => 2u64, .XY => 3u64 })
+            }
+            .LoadRotation(deg) => {
+                h = mix(h, 6u64)
+                h = mix(h, deg.to_bits())
+            }
+            .LoadScaling(sc) => {
+                h = mix(h, 7u64)
+                h = mix(h, sc.to_bits())
+            }
+            .StepRepeatOpen { repeat_x, repeat_y, step_x, step_y } => {
+                h = mix(h, 8u64)
+                h = mix(h, 1u64)
+                h = mix(h, repeat_x.to_u64())
+                h = mix(h, repeat_y.to_u64())
+                h = mix(h, step_x.to_bits())
+                h = mix(h, step_y.to_bits())
+            }
+            .StepRepeatClose => {
+                h = mix(h, 8u64)
+                h = mix(h, 0u64)
+            }
+            .ApertureBlockOpen(code) => {
+                h = mix(h, 9u64)
+                h = mix(h, 1u64)
+                h = mix(h, code.to_i64().to_u64())
+            }
+            .ApertureBlockClose => {
+                h = mix(h, 9u64)
+                h = mix(h, 0u64)
+            }
+            .FileAttr(av) => { h = fold_file_attr(h, data, av)? }
+            .ApertureAttr(av) => { h = fold_aperture_attr(h, data, av)? }
+            .ObjectAttr(av) => { h = fold_object_attr(h, data, av)? }
+            .DeleteAttr(sp) => {
+                h = mix(h, 13u64)
+                if sp.is_empty() {
+                    h = mix(h, 0u64)
+                } else {
+                    h = mix(h, 1u64)
+                    h = fold_span(h, data, sp)
+                }
+            }
+            .Interpolate { x, y, i, j } => {
+                op_count += 1u64
+                h = mix(h, 20u64)
+                h = fold_opt_coord(h, x)
+                h = fold_opt_coord(h, y)
+                h = fold_opt_coord(h, i)
+                h = fold_opt_coord(h, j)
+            }
+            .Move { x, y } => {
+                op_count += 1u64
+                h = mix(h, 21u64)
+                h = fold_opt_coord(h, x)
+                h = fold_opt_coord(h, y)
+            }
+            .Flash { x, y } => {
+                op_count += 1u64
+                h = mix(h, 22u64)
+                h = fold_opt_coord(h, x)
+                h = fold_opt_coord(h, y)
+            }
+            .SelectAperture(code) => {
+                h = mix(h, 23u64)
+                h = mix(h, code.to_i64().to_u64())
+            }
+            .Interpolation(mode) => {
+                h = mix(h, 24u64)
+                h = mix(h, match mode {
+                    .Linear => 1u64,
+                    .ClockwiseCircular => 2u64,
+                    .CounterclockwiseCircular => 3u64,
+                })
+            }
+            .Comment { text, is_standard } => {
+                h = mix(h, 25u64)
+                h = mix(h, if is_standard { 1u64 } else { 0u64 })
+                h = fold_span(h, data, text)
+            }
+            .RegionBegin => {
+                h = mix(h, 26u64)
+                h = mix(h, 1u64)
+            }
+            .RegionEnd => {
+                h = mix(h, 26u64)
+                h = mix(h, 0u64)
+            }
+            .Quadrant(q) => {
+                h = mix(h, 27u64)
+                h = mix(h, match q { .Single => 1u64, .Multi => 2u64 })
+            }
+            .EndOfFile => {
+                h = mix(h, 28u64)
+            }
+            _ => {
+                h = mix(h, 255u64)
+            }
+        }
+    }
+
+    if !it.saw_eof() || cmd_count == 0u64 {
+        fail .MissingEndOfFile
+    }
+    h = mix(h, cmd_count)
+    h = mix(h, aperture_count)
+    h = mix(h, op_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        gerber_pcb.GerberError.UnexpectedEof { .. }
+        | gerber_pcb.GerberError.UnterminatedCommand { .. }
+        | gerber_pcb.GerberError.UnterminatedExtended { .. }
+        | gerber_pcb.GerberError.UnknownCommand { .. }
+        | gerber_pcb.GerberError.InvalidFormatSpec { .. }
+        | gerber_pcb.GerberError.DuplicateFormatSpec { .. }
+        | gerber_pcb.GerberError.OperationBeforeFormatSpec { .. }
+        | gerber_pcb.GerberError.InvalidUnit { .. }
+        | gerber_pcb.GerberError.DuplicateUnit { .. }
+        | gerber_pcb.GerberError.InvalidApertureCode { .. }
+        | gerber_pcb.GerberError.DuplicateAperture { .. }
+        | gerber_pcb.GerberError.InvalidApertureDef { .. }
+        | gerber_pcb.GerberError.InvalidMacroDef { .. }
+        | gerber_pcb.GerberError.InvalidMacroExpr { .. }
+        | gerber_pcb.GerberError.InvalidCoordinate { .. }
+        | gerber_pcb.GerberError.CoordinateOutOfRange { .. }
+        | gerber_pcb.GerberError.CoordinateWithoutOperation { .. }
+        | gerber_pcb.GerberError.InvalidPolarity { .. }
+        | gerber_pcb.GerberError.InvalidMirroring { .. }
+        | gerber_pcb.GerberError.InvalidRotation { .. }
+        | gerber_pcb.GerberError.InvalidScaling { .. }
+        | gerber_pcb.GerberError.InvalidStepRepeat { .. }
+        | gerber_pcb.GerberError.InvalidApertureBlock { .. }
+        | gerber_pcb.GerberError.InvalidAttribute { .. }
+        | gerber_pcb.GerberError.InvalidImageParam { .. }
+        | gerber_pcb.GerberError.InvalidNumber { .. }
+        | gerber_pcb.GerberError.InvalidUtf8 { .. }
+        | gerber_pcb.GerberError.MissingEndOfFile
+        | gerber_pcb.GerberError.IntegerOverflow
+        | gerber_pcb.GerberError.InvalidWriterInput => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_gerber_x2" {
+    let sample: str = "G04 Smoke Gerber X2*\n%TF.GenerationSoftware,BloodEDA,GerberPCB,0.1.0*%\n%TF.Part,Single*%\n%TF.FileFunction,Copper,L1,Top,Signal*%\n%TF.FilePolarity,Positive*%\n%FSLAX46Y46*%\n%MOMM*%\n%TA.AperFunction,Conductor*%\n%ADD10C,0.25*%\n%ADD11R,1.25X0.75*%\n%ADD12O,1.5X0.75X0.25*%\n%ADD13P,2.0X6X30.0X0.5*%\n%TD.AperFunction*%\n%LPD*%\n%LMN*%\n%LR0.0*%\n%LS1.0*%\n%TO.N,GND*%\n%TO.C,U1*%\n%TO.P,U1,14,VCC*%\nD10*\nG75*\nG01*\nX1000000Y2000000D02*\nX5000000Y2000000D01*\nG02*\nX5000000Y4000000I0J1000000D01*\nG01*\nD11*\nX10000000Y5000000D03*\nG36*\nX0Y0D02*\nX2000000Y0D01*\nX2000000Y2000000D01*\nX0Y0D01*\nG37*\n%LPC*%\n%SRX2Y2I10.0J10.0*%\nX1000000Y1000000D03*\n%SR*%\n%ABD100*%\nX0Y0D03*\n%AB*%\n%TD*%\nM02*\n"
+    let cs: u64 = zero_alloc_one_call(sample)
+    assert cs != REJECTED
+    assert run_kernel(sample, 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("%FSLAX46Y46*%\n") == REJECTED
+}

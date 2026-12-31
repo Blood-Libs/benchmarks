@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official RS-274X / Gerber X2 parser (MakerPnP/gerber-parser 0.5.0, MIT OR Apache-2.0).
+# Re-exports gerber-types 0.7.0 via `gerber_parser::gerber_types` (zero version conflict).
+# default-features = false omits optional `env_logger`; pure-Rust dependencies compile to
+# freestanding wasm32-unknown-unknown with 0 host imports.
+gerber_parser = { version = "0.5.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

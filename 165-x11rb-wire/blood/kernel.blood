@@ -1,0 +1,866 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn b2u(v: bool) -> u64 {
+    if v { 1u64 } else { 0u64 }
+}
+
+@overflow(wrap)
+priv fn fold_setup(h0: u64, blob: [u8]) -> u64 fails { x11rb_wire.WireError } {
+    let s: x11rb_wire.SetupView = x11rb_wire.SetupView.parse(blob, .LsbFirst)?
+    let h: u64 = mix(h0, s.status.to_u64())
+    h = mix(h, s.protocol_major_version.to_u64())
+    h = mix(h, s.protocol_minor_version.to_u64())
+    h = mix(h, s.release_number.to_u64())
+    h = mix(h, s.resource_id_base.to_u64())
+    h = mix(h, s.resource_id_mask.to_u64())
+    h = mix(h, s.motion_buffer_size.to_u64())
+    h = mix(h, s.maximum_request_length.to_u64())
+    h = mix(h, s.image_byte_order.to_u64())
+    h = mix(h, s.bitmap_format_bit_order.to_u64())
+    h = mix(h, s.bitmap_format_scanline_unit.to_u64())
+    h = mix(h, s.bitmap_format_scanline_pad.to_u64())
+    h = mix(h, s.min_keycode.to_u64())
+    h = mix(h, s.max_keycode.to_u64())
+    h = mix(h, s.vendor.len())
+    h = fold_bytes(h, s.vendor)
+
+    let fit: x11rb_wire.FormatIter = s.pixmap_formats()
+    let fcount: u64 = 0u64
+    loop {
+        let .Some(f) = fit.next() else { break }
+        h = mix(h, f.depth.to_u64())
+        h = mix(h, f.bits_per_pixel.to_u64())
+        h = mix(h, f.scanline_pad.to_u64())
+        fcount += 1u64
+    }
+    h = mix(h, fcount)
+
+    let sit: x11rb_wire.ScreenIter = s.roots()
+    let scount: u64 = 0u64
+    loop {
+        let .Some(scr) = sit.next() else { break }
+        h = mix(h, scr.root.to_u64())
+        h = mix(h, scr.default_colormap.to_u64())
+        h = mix(h, scr.white_pixel.to_u64())
+        h = mix(h, scr.black_pixel.to_u64())
+        h = mix(h, scr.current_input_masks.to_u64())
+        h = mix(h, scr.width_in_pixels.to_u64())
+        h = mix(h, scr.height_in_pixels.to_u64())
+        h = mix(h, scr.width_in_millimeters.to_u64())
+        h = mix(h, scr.height_in_millimeters.to_u64())
+        h = mix(h, scr.min_installed_maps.to_u64())
+        h = mix(h, scr.max_installed_maps.to_u64())
+        h = mix(h, scr.root_visual.to_u64())
+        h = mix(h, scr.backing_stores.to_u64())
+        h = mix(h, b2u(scr.save_unders))
+        h = mix(h, scr.root_depth.to_u64())
+
+        let dit: x11rb_wire.DepthIter = scr.depths()
+        let dcount: u64 = 0u64
+        loop {
+            let .Some(dep) = dit.next() else { break }
+            h = mix(h, dep.depth.to_u64())
+            let vit: x11rb_wire.VisualTypeIter = dep.visuals()
+            let vcount: u64 = 0u64
+            loop {
+                let .Some(vis) = vit.next() else { break }
+                h = mix(h, vis.visual_id.to_u64())
+                h = mix(h, vis.class.to_u64())
+                h = mix(h, vis.bits_per_rgb_value.to_u64())
+                h = mix(h, vis.colormap_entries.to_u64())
+                h = mix(h, vis.red_mask.to_u64())
+                h = mix(h, vis.green_mask.to_u64())
+                h = mix(h, vis.blue_mask.to_u64())
+                vcount += 1u64
+            }
+            h = mix(h, vcount)
+            dcount += 1u64
+        }
+        h = mix(h, dcount)
+        scount += 1u64
+    }
+    mix(h, scount)
+}
+
+@overflow(wrap)
+priv fn fold_event(h0: u64, blob: [u8]) -> u64 fails { x11rb_wire.WireError } {
+    let ev: x11rb_wire.EventView = x11rb_wire.EventView.parse(blob, .LsbFirst)?
+    let h: u64 = mix(h0, ev.raw_response_type().to_u64())
+    match ev {
+        .KeyPress(e) | .KeyRelease(e) => {
+            h = mix(h, e.detail.to_u64())
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.time.to_u64())
+            h = mix(h, e.root.to_u64())
+            h = mix(h, e.event.to_u64())
+            h = mix(h, e.child.to_u64())
+            h = mix(h, e.root_x.to_u16().to_u64())
+            h = mix(h, e.root_y.to_u16().to_u64())
+            h = mix(h, e.event_x.to_u16().to_u64())
+            h = mix(h, e.event_y.to_u16().to_u64())
+            h = mix(h, e.state.to_u64())
+            mix(h, b2u(e.same_screen))
+        },
+        .ButtonPress(e) | .ButtonRelease(e) => {
+            h = mix(h, e.detail.to_u64())
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.time.to_u64())
+            h = mix(h, e.root.to_u64())
+            h = mix(h, e.event.to_u64())
+            h = mix(h, e.child.to_u64())
+            h = mix(h, e.root_x.to_u16().to_u64())
+            h = mix(h, e.root_y.to_u16().to_u64())
+            h = mix(h, e.event_x.to_u16().to_u64())
+            h = mix(h, e.event_y.to_u16().to_u64())
+            h = mix(h, e.state.to_u64())
+            mix(h, b2u(e.same_screen))
+        },
+        .MotionNotify(e) => {
+            h = mix(h, e.detail.to_u64())
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.time.to_u64())
+            h = mix(h, e.root.to_u64())
+            h = mix(h, e.event.to_u64())
+            h = mix(h, e.child.to_u64())
+            h = mix(h, e.root_x.to_u16().to_u64())
+            h = mix(h, e.root_y.to_u16().to_u64())
+            h = mix(h, e.event_x.to_u16().to_u64())
+            h = mix(h, e.event_y.to_u16().to_u64())
+            h = mix(h, e.state.to_u64())
+            mix(h, b2u(e.same_screen))
+        },
+        .EnterNotify(e) | .LeaveNotify(e) => {
+            h = mix(h, e.detail.to_u64())
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.time.to_u64())
+            h = mix(h, e.root.to_u64())
+            h = mix(h, e.event.to_u64())
+            h = mix(h, e.child.to_u64())
+            h = mix(h, e.root_x.to_u16().to_u64())
+            h = mix(h, e.root_y.to_u16().to_u64())
+            h = mix(h, e.event_x.to_u16().to_u64())
+            h = mix(h, e.event_y.to_u16().to_u64())
+            h = mix(h, e.state.to_u64())
+            h = mix(h, e.mode.to_u64())
+            mix(h, e.same_screen_focus.to_u64())
+        },
+        .FocusIn(e) | .FocusOut(e) => {
+            h = mix(h, e.detail.to_u64())
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.event.to_u64())
+            mix(h, e.mode.to_u64())
+        },
+        .KeymapNotify(e) => fold_bytes(h, e.keys),
+        .Expose(e) => {
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.window.to_u64())
+            h = mix(h, e.x.to_u64())
+            h = mix(h, e.y.to_u64())
+            h = mix(h, e.width.to_u64())
+            h = mix(h, e.height.to_u64())
+            mix(h, e.count.to_u64())
+        },
+        .GraphicsExposure(e) => {
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.drawable.to_u64())
+            h = mix(h, e.x.to_u64())
+            h = mix(h, e.y.to_u64())
+            h = mix(h, e.width.to_u64())
+            h = mix(h, e.height.to_u64())
+            h = mix(h, e.minor_opcode.to_u64())
+            h = mix(h, e.count.to_u64())
+            mix(h, e.major_opcode.to_u64())
+        },
+        .NoExposure(e) => {
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.drawable.to_u64())
+            h = mix(h, e.minor_opcode.to_u64())
+            mix(h, e.major_opcode.to_u64())
+        },
+        .VisibilityNotify(e) => {
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.window.to_u64())
+            mix(h, e.state.to_u64())
+        },
+        .CreateNotify(e) => {
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.parent.to_u64())
+            h = mix(h, e.window.to_u64())
+            h = mix(h, e.x.to_u16().to_u64())
+            h = mix(h, e.y.to_u16().to_u64())
+            h = mix(h, e.width.to_u64())
+            h = mix(h, e.height.to_u64())
+            h = mix(h, e.border_width.to_u64())
+            mix(h, b2u(e.override_redirect))
+        },
+        .DestroyNotify(e) => {
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.event.to_u64())
+            mix(h, e.window.to_u64())
+        },
+        .UnmapNotify(e) => {
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.event.to_u64())
+            h = mix(h, e.window.to_u64())
+            mix(h, b2u(e.from_configure))
+        },
+        .MapNotify(e) => {
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.event.to_u64())
+            h = mix(h, e.window.to_u64())
+            mix(h, b2u(e.override_redirect))
+        },
+        .MapRequest(e) => {
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.parent.to_u64())
+            mix(h, e.window.to_u64())
+        },
+        .ReparentNotify(e) => {
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.event.to_u64())
+            h = mix(h, e.window.to_u64())
+            h = mix(h, e.parent.to_u64())
+            h = mix(h, e.x.to_u16().to_u64())
+            h = mix(h, e.y.to_u16().to_u64())
+            mix(h, b2u(e.override_redirect))
+        },
+        .ConfigureNotify(e) => {
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.event.to_u64())
+            h = mix(h, e.window.to_u64())
+            h = mix(h, e.above_sibling.to_u64())
+            h = mix(h, e.x.to_u16().to_u64())
+            h = mix(h, e.y.to_u16().to_u64())
+            h = mix(h, e.width.to_u64())
+            h = mix(h, e.height.to_u64())
+            h = mix(h, e.border_width.to_u64())
+            mix(h, b2u(e.override_redirect))
+        },
+        .ConfigureRequest(e) => {
+            h = mix(h, e.stack_mode.to_u64())
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.parent.to_u64())
+            h = mix(h, e.window.to_u64())
+            h = mix(h, e.sibling.to_u64())
+            h = mix(h, e.x.to_u16().to_u64())
+            h = mix(h, e.y.to_u16().to_u64())
+            h = mix(h, e.width.to_u64())
+            h = mix(h, e.height.to_u64())
+            h = mix(h, e.border_width.to_u64())
+            mix(h, e.value_mask.to_u64())
+        },
+        .GravityNotify(e) => {
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.event.to_u64())
+            h = mix(h, e.window.to_u64())
+            h = mix(h, e.x.to_u16().to_u64())
+            mix(h, e.y.to_u16().to_u64())
+        },
+        .ResizeRequest(e) => {
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.window.to_u64())
+            h = mix(h, e.width.to_u64())
+            mix(h, e.height.to_u64())
+        },
+        .CirculateNotify(e) | .CirculateRequest(e) => {
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.event.to_u64())
+            h = mix(h, e.window.to_u64())
+            mix(h, e.place.to_u64())
+        },
+        .PropertyNotify(e) => {
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.window.to_u64())
+            h = mix(h, e.atom.to_u64())
+            h = mix(h, e.time.to_u64())
+            mix(h, e.state.to_u64())
+        },
+        .SelectionClear(e) => {
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.time.to_u64())
+            h = mix(h, e.owner.to_u64())
+            mix(h, e.selection.to_u64())
+        },
+        .SelectionRequest(e) => {
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.time.to_u64())
+            h = mix(h, e.owner.to_u64())
+            h = mix(h, e.requestor.to_u64())
+            h = mix(h, e.selection.to_u64())
+            h = mix(h, e.target.to_u64())
+            mix(h, e.property.to_u64())
+        },
+        .SelectionNotify(e) => {
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.time.to_u64())
+            h = mix(h, e.requestor.to_u64())
+            h = mix(h, e.selection.to_u64())
+            h = mix(h, e.target.to_u64())
+            mix(h, e.property.to_u64())
+        },
+        .ColormapNotify(e) => {
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.window.to_u64())
+            h = mix(h, e.colormap.to_u64())
+            h = mix(h, b2u(e.is_new))
+            mix(h, e.state.to_u64())
+        },
+        .ClientMessage(e) => {
+            h = mix(h, e.format.to_u64())
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.window.to_u64())
+            h = mix(h, e.type_atom.to_u64())
+            match e.payload()? {
+                .Data8(d8) => fold_bytes(h, d8),
+                .Data16(d16) => {
+                    let i: u64 = 0u64
+                    while i < 10u64 {
+                        h = mix(h, d16[i].to_u64())
+                        i += 1u64
+                    }
+                    h
+                },
+                .Data32(d32) => {
+                    let i: u64 = 0u64
+                    while i < 5u64 {
+                        h = mix(h, d32[i].to_u64())
+                        i += 1u64
+                    }
+                    h
+                },
+            }
+        },
+        .MappingNotify(e) => {
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.request.to_u64())
+            h = mix(h, e.first_keycode.to_u64())
+            mix(h, e.count.to_u64())
+        },
+        .GeGeneric(e) => {
+            h = mix(h, e.extension.to_u64())
+            h = mix(h, e.sequence.to_u64())
+            h = mix(h, e.length_words.to_u64())
+            mix(h, e.event_type.to_u64())
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn fold_error(h0: u64, blob: [u8]) -> u64 fails { x11rb_wire.WireError } {
+    let e: x11rb_wire.ErrorView = x11rb_wire.ErrorView.parse(blob, .LsbFirst)?
+    let h: u64 = mix(h0, e.error_code.to_u64())
+    h = mix(h, e.sequence.to_u64())
+    h = mix(h, e.bad_value.to_u64())
+    h = mix(h, e.minor_opcode.to_u64())
+    mix(h, e.major_opcode.to_u64())
+}
+
+@overflow(wrap)
+priv fn fold_reply(h0: u64, sub: u8, blob: [u8]) -> u64 fails { x11rb_wire.WireError } {
+    let h: u64 = h0
+    match sub {
+        1u8 => {
+            let r: x11rb_wire.GetGeometryReply = x11rb_wire.GetGeometryReply.parse(blob, .LsbFirst)?
+            h = mix(h, r.depth.to_u64())
+            h = mix(h, r.sequence.to_u64())
+            h = mix(h, r.length_words.to_u64())
+            h = mix(h, r.root.to_u64())
+            h = mix(h, r.x.to_u16().to_u64())
+            h = mix(h, r.y.to_u16().to_u64())
+            h = mix(h, r.width.to_u64())
+            h = mix(h, r.height.to_u64())
+            mix(h, r.border_width.to_u64())
+        },
+        2u8 => {
+            let r: x11rb_wire.GetWindowAttributesReply =
+                x11rb_wire.GetWindowAttributesReply.parse(blob, .LsbFirst)?
+            h = mix(h, r.backing_store.to_u64())
+            h = mix(h, r.sequence.to_u64())
+            h = mix(h, r.length_words.to_u64())
+            h = mix(h, r.visual.to_u64())
+            h = mix(h, r.class.to_u64())
+            h = mix(h, r.bit_gravity.to_u64())
+            h = mix(h, r.win_gravity.to_u64())
+            h = mix(h, r.backing_planes.to_u64())
+            h = mix(h, r.backing_pixel.to_u64())
+            h = mix(h, b2u(r.save_under))
+            h = mix(h, b2u(r.map_is_installed))
+            h = mix(h, r.map_state.to_u64())
+            h = mix(h, b2u(r.override_redirect))
+            h = mix(h, r.colormap.to_u64())
+            h = mix(h, r.all_event_masks.to_u64())
+            h = mix(h, r.your_event_mask.to_u64())
+            mix(h, r.do_not_propagate_mask.to_u64())
+        },
+        3u8 => {
+            let r: x11rb_wire.QueryTreeReply = x11rb_wire.QueryTreeReply.parse(blob, .LsbFirst)?
+            h = mix(h, r.sequence.to_u64())
+            h = mix(h, r.length_words.to_u64())
+            h = mix(h, r.root.to_u64())
+            h = mix(h, r.parent.to_u64())
+            let it: x11rb_wire.U32Iter = r.children()
+            let cnt: u64 = 0u64
+            loop {
+                let .Some(c) = it.next() else { break }
+                h = mix(h, c.to_u64())
+                cnt += 1u64
+            }
+            mix(h, cnt)
+        },
+        4u8 => {
+            let r: x11rb_wire.GetPropertyReply = x11rb_wire.GetPropertyReply.parse(blob, .LsbFirst)?
+            h = mix(h, r.format.to_u64())
+            h = mix(h, r.sequence.to_u64())
+            h = mix(h, r.length_words.to_u64())
+            h = mix(h, r.type_atom.to_u64())
+            h = mix(h, r.bytes_after.to_u64())
+            h = mix(h, r.value_len.to_u64())
+            h = mix(h, r.value.len())
+            fold_bytes(h, r.value)
+        },
+        5u8 => {
+            let r: x11rb_wire.ListExtensionsReply =
+                x11rb_wire.ListExtensionsReply.parse(blob, .LsbFirst)?
+            h = mix(h, r.sequence.to_u64())
+            h = mix(h, r.length_words.to_u64())
+            let it: x11rb_wire.Str8Iter = r.names()
+            let cnt: u64 = 0u64
+            loop {
+                let .Some(nm) = it.next() else { break }
+                h = mix(h, nm.len())
+                h = fold_bytes(h, nm)
+                cnt += 1u64
+            }
+            mix(h, cnt)
+        },
+        6u8 => {
+            let r: x11rb_wire.QueryPointerReply = x11rb_wire.QueryPointerReply.parse(blob, .LsbFirst)?
+            h = mix(h, b2u(r.same_screen))
+            h = mix(h, r.sequence.to_u64())
+            h = mix(h, r.length_words.to_u64())
+            h = mix(h, r.root.to_u64())
+            h = mix(h, r.child.to_u64())
+            h = mix(h, r.root_x.to_u16().to_u64())
+            h = mix(h, r.root_y.to_u16().to_u64())
+            h = mix(h, r.win_x.to_u16().to_u64())
+            h = mix(h, r.win_y.to_u16().to_u64())
+            mix(h, r.mask.to_u64())
+        },
+        7u8 => {
+            let r: x11rb_wire.InternAtomReply = x11rb_wire.InternAtomReply.parse(blob, .LsbFirst)?
+            h = mix(h, r.sequence.to_u64())
+            h = mix(h, r.length_words.to_u64())
+            mix(h, r.atom.to_u64())
+        },
+        8u8 => {
+            let r: x11rb_wire.GetAtomNameReply = x11rb_wire.GetAtomNameReply.parse(blob, .LsbFirst)?
+            h = mix(h, r.sequence.to_u64())
+            h = mix(h, r.length_words.to_u64())
+            h = mix(h, r.name.len())
+            fold_bytes(h, r.name)
+        },
+        9u8 => {
+            let r: x11rb_wire.QueryExtensionReply =
+                x11rb_wire.QueryExtensionReply.parse(blob, .LsbFirst)?
+            h = mix(h, r.sequence.to_u64())
+            h = mix(h, r.length_words.to_u64())
+            h = mix(h, b2u(r.present))
+            h = mix(h, r.major_opcode.to_u64())
+            h = mix(h, r.first_event.to_u64())
+            mix(h, r.first_error.to_u64())
+        },
+        10u8 => {
+            let r: x11rb_wire.GetKeyboardMappingReply =
+                x11rb_wire.GetKeyboardMappingReply.parse(blob, .LsbFirst)?
+            h = mix(h, r.keysyms_per_keycode.to_u64())
+            h = mix(h, r.sequence.to_u64())
+            let it: x11rb_wire.U32Iter = r.keysyms()
+            let cnt: u64 = 0u64
+            loop {
+                let .Some(ks) = it.next() else { break }
+                h = mix(h, ks.to_u64())
+                cnt += 1u64
+            }
+            mix(h, cnt)
+        },
+        _ => fail x11rb_wire.WireError.InvalidResponseType { expected: 1u8, found: sub },
+    }
+}
+
+@overflow(wrap)
+priv fn fold_u32_iter(h0: u64, mut it: x11rb_wire.U32Iter) -> u64 {
+    let h: u64 = h0
+    let cnt: u64 = 0u64
+    loop {
+        let .Some(v) = it.next() else { break }
+        h = mix(h, v.to_u64())
+        cnt += 1u64
+    }
+    mix(h, cnt)
+}
+
+@overflow(wrap)
+priv fn fold_request(h0: u64, blob: [u8]) -> u64 fails { x11rb_wire.WireError } {
+    let req: x11rb_wire.RequestView = x11rb_wire.RequestView.parse(blob, .LsbFirst, false)?
+    if req.wire_len() != blob.len() {
+        fail x11rb_wire.WireError.Truncated { needed: req.wire_len(), available: blob.len() }
+    }
+    let h: u64 = h0
+    match req {
+        .CreateWindow(r) => {
+            h = mix(h, x11rb_wire.REQ_CREATE_WINDOW.to_u64())
+            h = mix(h, r.depth.to_u64())
+            h = mix(h, r.wid.to_u64())
+            h = mix(h, r.parent.to_u64())
+            h = mix(h, r.x.to_u16().to_u64())
+            h = mix(h, r.y.to_u16().to_u64())
+            h = mix(h, r.width.to_u64())
+            h = mix(h, r.height.to_u64())
+            h = mix(h, r.border_width.to_u64())
+            h = mix(h, r.class.to_u64())
+            h = mix(h, r.visual.to_u64())
+            h = mix(h, r.value_mask.to_u64())
+            let it: x11rb_wire.U32Iter = r.values()
+            fold_u32_iter(h, mut it)
+        },
+        .ChangeWindowAttributes(r) => {
+            h = mix(h, x11rb_wire.REQ_CHANGE_WINDOW_ATTRIBUTES.to_u64())
+            h = mix(h, r.window.to_u64())
+            h = mix(h, r.value_mask.to_u64())
+            let it: x11rb_wire.U32Iter = r.values()
+            fold_u32_iter(h, mut it)
+        },
+        .MapWindow(r) => {
+            h = mix(h, x11rb_wire.REQ_MAP_WINDOW.to_u64())
+            mix(h, r.window.to_u64())
+        },
+        .UnmapWindow(r) => {
+            h = mix(h, x11rb_wire.REQ_UNMAP_WINDOW.to_u64())
+            mix(h, r.window.to_u64())
+        },
+        .ConfigureWindow(r) => {
+            h = mix(h, x11rb_wire.REQ_CONFIGURE_WINDOW.to_u64())
+            h = mix(h, r.window.to_u64())
+            h = mix(h, r.value_mask.to_u64())
+            let it: x11rb_wire.U32Iter = r.values()
+            fold_u32_iter(h, mut it)
+        },
+        .GetGeometry(r) => {
+            h = mix(h, x11rb_wire.REQ_GET_GEOMETRY.to_u64())
+            mix(h, r.drawable.to_u64())
+        },
+        .QueryTree(r) => {
+            h = mix(h, x11rb_wire.REQ_QUERY_TREE.to_u64())
+            mix(h, r.window.to_u64())
+        },
+        .InternAtom(r) => {
+            h = mix(h, x11rb_wire.REQ_INTERN_ATOM.to_u64())
+            h = mix(h, b2u(r.only_if_exists))
+            h = mix(h, r.name.len())
+            fold_bytes(h, r.name)
+        },
+        .ChangeProperty(r) => {
+            h = mix(h, x11rb_wire.REQ_CHANGE_PROPERTY.to_u64())
+            h = mix(h, r.mode.to_u64())
+            h = mix(h, r.window.to_u64())
+            h = mix(h, r.property.to_u64())
+            h = mix(h, r.type_atom.to_u64())
+            h = mix(h, r.format.to_u64())
+            h = mix(h, r.data_len.to_u64())
+            h = mix(h, r.data.len())
+            fold_bytes(h, r.data)
+        },
+        .GetProperty(r) => {
+            h = mix(h, x11rb_wire.REQ_GET_PROPERTY.to_u64())
+            h = mix(h, b2u(r.delete))
+            h = mix(h, r.window.to_u64())
+            h = mix(h, r.property.to_u64())
+            h = mix(h, r.type_atom.to_u64())
+            h = mix(h, r.long_offset.to_u64())
+            mix(h, r.long_length.to_u64())
+        },
+        .SendEvent(r) => {
+            h = mix(h, x11rb_wire.REQ_SEND_EVENT.to_u64())
+            h = mix(h, b2u(r.propagate))
+            h = mix(h, r.destination.to_u64())
+            h = mix(h, r.event_mask.to_u64())
+            fold_bytes(h, r.event)
+        },
+        .CreateGc(r) => {
+            h = mix(h, x11rb_wire.REQ_CREATE_GC.to_u64())
+            h = mix(h, r.cid.to_u64())
+            h = mix(h, r.drawable.to_u64())
+            h = mix(h, r.value_mask.to_u64())
+            let it: x11rb_wire.U32Iter = r.values()
+            fold_u32_iter(h, mut it)
+        },
+        .FreeGc(r) => {
+            h = mix(h, x11rb_wire.REQ_FREE_GC.to_u64())
+            mix(h, r.gc.to_u64())
+        },
+        .PolyFillRectangle(r) => {
+            h = mix(h, x11rb_wire.REQ_POLY_FILL_RECTANGLE.to_u64())
+            h = mix(h, r.drawable.to_u64())
+            h = mix(h, r.gc.to_u64())
+            let it: x11rb_wire.RectangleIter = r.rectangles()
+            let cnt: u64 = 0u64
+            loop {
+                let .Some(rc) = it.next() else { break }
+                h = mix(h, rc.x.to_u16().to_u64())
+                h = mix(h, rc.y.to_u16().to_u64())
+                h = mix(h, rc.width.to_u64())
+                h = mix(h, rc.height.to_u64())
+                cnt += 1u64
+            }
+            mix(h, cnt)
+        },
+        .PutImage(r) => {
+            h = mix(h, x11rb_wire.REQ_PUT_IMAGE.to_u64())
+            h = mix(h, r.format.to_u64())
+            h = mix(h, r.drawable.to_u64())
+            h = mix(h, r.gc.to_u64())
+            h = mix(h, r.width.to_u64())
+            h = mix(h, r.height.to_u64())
+            h = mix(h, r.dst_x.to_u16().to_u64())
+            h = mix(h, r.dst_y.to_u16().to_u64())
+            h = mix(h, r.left_pad.to_u64())
+            h = mix(h, r.depth.to_u64())
+            h = mix(h, r.data.len())
+            fold_bytes(h, r.data)
+        },
+        .QueryExtension(r) => {
+            h = mix(h, x11rb_wire.REQ_QUERY_EXTENSION.to_u64())
+            h = mix(h, r.name.len())
+            fold_bytes(h, r.name)
+        },
+        .Generic(r) => fail x11rb_wire.WireError.InvalidRequestHeader {
+            major_opcode: r.header.major_opcode,
+            length: 0u16,
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { x11rb_wire.WireError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    let setup_cnt: u64 = 0u64
+    let event_cnt: u64 = 0u64
+    let error_cnt: u64 = 0u64
+    let reply_cnt: u64 = 0u64
+    let req_cnt: u64 = 0u64
+
+    while pos < n {
+        if n - pos < 6u64 {
+            fail x11rb_wire.WireError.Truncated { needed: 6u64, available: n - pos }
+        }
+        let kind: u8 = data[pos]
+        let sub: u8 = data[pos + 1u64]
+        let blen: u64 = std.bytes.load_u32_be(data, pos + 2u64).to_u64()
+        pos += 6u64
+        if blen == 0u64 || blen > n - pos {
+            fail x11rb_wire.WireError.Truncated { needed: blen, available: n - pos }
+        }
+        let blob: [u8] = data[pos..pos + blen]
+        pos += blen
+
+        h = mix(h, kind.to_u64())
+        h = mix(h, sub.to_u64())
+        h = mix(h, blen)
+
+        if kind == 0u8 {
+            h = fold_setup(h, blob)?
+            setup_cnt += 1u64
+        } else if kind == 1u8 {
+            h = fold_event(h, blob)?
+            event_cnt += 1u64
+        } else if kind == 2u8 {
+            h = fold_error(h, blob)?
+            error_cnt += 1u64
+        } else if kind == 3u8 {
+            h = fold_reply(h, sub, blob)?
+            reply_cnt += 1u64
+        } else if kind == 4u8 {
+            h = fold_request(h, blob)?
+            req_cnt += 1u64
+        } else {
+            fail x11rb_wire.WireError.InvalidResponseType { expected: 0u8, found: kind }
+        }
+    }
+
+    let total: u64 = setup_cnt + event_cnt + error_cnt + reply_cnt + req_cnt
+    if setup_cnt == 0u64 || total == 0u64 {
+        fail x11rb_wire.WireError.Truncated { needed: 6u64, available: 0u64 }
+    }
+    h = mix(h, setup_cnt)
+    h = mix(h, event_cnt)
+    h = mix(h, error_cnt)
+    h = mix(h, reply_cnt)
+    h = mix(h, req_cnt)
+    h = mix(h, total)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        x11rb_wire.WireError.Truncated { .. }
+        | x11rb_wire.WireError.IntegerOverflow
+        | x11rb_wire.WireError.InvalidByteOrder { .. }
+        | x11rb_wire.WireError.InvalidSetupStatus { .. }
+        | x11rb_wire.WireError.InvalidSetupLength { .. }
+        | x11rb_wire.WireError.InvalidResponseType { .. }
+        | x11rb_wire.WireError.InvalidEventCode { .. }
+        | x11rb_wire.WireError.InvalidReplyLength { .. }
+        | x11rb_wire.WireError.InvalidPropertyFormat { .. }
+        | x11rb_wire.WireError.InvalidClientMessageFormat { .. }
+        | x11rb_wire.WireError.InvalidRequestHeader { .. }
+        | x11rb_wire.WireError.InvalidBigRequestLength { .. }
+        | x11rb_wire.WireError.RequestTooLarge { .. }
+        | x11rb_wire.WireError.InvalidValueMask { .. }
+        | x11rb_wire.WireError.BufferTooSmall { .. }
+        | x11rb_wire.WireError.InvalidAlignment { .. }
+        | x11rb_wire.WireError.InvalidAuthEntry { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_x11_stream" {
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    // 1. Minimal valid Setup (status=1, 1 format, 1 screen, 1 depth, 1 visual)
+    let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+    sb.push_byte(1u8)
+    sb.push_byte(0u8)
+    sb.push_u16_le(11u16)
+    sb.push_u16_le(0u16)
+    sb.push_u16_le(30u16)
+    sb.push_u32_le(12000u32)
+    sb.push_u32_le(0x0400_0000u32)
+    sb.push_u32_le(0x001F_FFFFu32)
+    sb.push_u32_le(256u32)
+    sb.push_u16_le(4u16) // "XOrg"
+    sb.push_u16_le(65535u16)
+    sb.push_byte(1u8) // 1 screen
+    sb.push_byte(1u8) // 1 format
+    sb.push_byte(0u8)
+    sb.push_byte(0u8)
+    sb.push_byte(32u8)
+    sb.push_byte(32u8)
+    sb.push_byte(8u8)
+    sb.push_byte(255u8)
+    sb.push_bytes([0u8, 0u8, 0u8, 0u8])
+    sb.push_str("XOrg")
+    sb.push_bytes([24u8, 32u8, 32u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    // Screen (40B) + Depth (8B) + VisualType (24B)
+    sb.push_u32_le(1u32)
+    sb.push_u32_le(2u32)
+    sb.push_u32_le(0x00FF_FFFFu32)
+    sb.push_u32_le(0u32)
+    sb.push_u32_le(0u32)
+    sb.push_u16_le(1920u16)
+    sb.push_u16_le(1080u16)
+    sb.push_u16_le(508u16)
+    sb.push_u16_le(286u16)
+    sb.push_u16_le(1u16)
+    sb.push_u16_le(1u16)
+    sb.push_u32_le(0x21u32)
+    sb.push_bytes([0u8, 0u8, 24u8, 1u8])
+    sb.push_bytes([24u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    sb.push_u32_le(0x21u32)
+    sb.push_bytes([4u8, 8u8, 0u8, 1u8])
+    sb.push_u32_le(0x00FF_0000u32)
+    sb.push_u32_le(0x0000_FF00u32)
+    sb.push_u32_le(0x0000_00FFu32)
+    sb.push_bytes([0u8, 0u8, 0u8, 0u8])
+    stream.push_byte(0u8)
+    stream.push_byte(0u8)
+    stream.push_u32_be(sb.len().to_u32())
+    stream.push_bytes(sb.view_of())
+
+    // 2. Event (KeyPress)
+    let ev: [u8; 32] = [0u8; 32]
+    ev[0u64] = x11rb_wire.EVENT_KEY_PRESS
+    ev[1u64] = 38u8
+    stream.push_byte(1u8)
+    stream.push_byte(0u8)
+    stream.push_u32_be(32u32)
+    stream.push_bytes(ev)
+
+    // 3. Error (BadWindow)
+    let err: [u8; 32] = [0u8; 32]
+    err[1u64] = x11rb_wire.ERROR_WINDOW
+    stream.push_byte(2u8)
+    stream.push_byte(0u8)
+    stream.push_u32_be(32u32)
+    stream.push_bytes(err)
+
+    // 4. Reply (InternAtomReply)
+    let rep: [u8; 32] = [0u8; 32]
+    rep[0u64] = x11rb_wire.RESPONSE_REPLY
+    stream.push_byte(3u8)
+    stream.push_byte(7u8)
+    stream.push_u32_be(32u32)
+    stream.push_bytes(rep)
+
+    // 5. Request (CreateWindow via X11Writer)
+    let w: x11rb_wire.X11Writer = x11rb_wire.X11Writer.new(.LsbFirst)
+    let _ = w.write_create_window(
+        24u8, 10u32, 1u32, 0i16, 0i16, 640u16, 480u16, 0u16,
+        x11rb_wire.WINDOW_CLASS_INPUT_OUTPUT, 0x21u32, x11rb_wire.CW_BACK_PIXEL, [0u32],
+    )?
+    stream.push_byte(4u8)
+    stream.push_byte(0u8)
+    stream.push_u32_be(w.len().to_u32())
+    stream.push_bytes(w.as_bytes())
+
+    let cs: u64 = zero_alloc_one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

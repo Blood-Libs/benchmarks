@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# MagicaVoxel .vox parser (dust-engine/dot_vox, MIT).
+# Disable default "ahash" feature so freestanding wasm32-unknown-unknown has 0 host imports
+# (ahash enables runtime-rng/getrandom by default; without it dot_vox uses std::collections::HashMap,
+# lazy_static, log, and nom(alloc) -> memchr with 0 host imports on wasm32-unknown-unknown).
+dot_vox = { version = "5.2.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

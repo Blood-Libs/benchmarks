@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-31T06:07:51.206Z",
+  "generated_at": "2026-12-31T06:48:47.948Z",
   "node_version": "v22.24.0",
   "items": [
     {
@@ -12786,6 +12786,616 @@
           "max": 30.476800000004005,
           "per_call_ms": 0.47746984126985936,
           "ratio_5x": 4.998714584647452
+        },
+        "rust": null,
+        "ratio_rust_over_blood": null,
+        "ratio_blood_over_rust": null
+      }
+    },
+    {
+      "slug": "165-x11rb-wire",
+      "status": "ok",
+      "fixture_bytes": 206790,
+      "fixture_sha256": "48af8bbeddf93effe8696c9d3c8bcab0922862de7ebfe44ce8f286f9b7422a9e",
+      "payload_checksum": "1947562842190830182",
+      "build": {
+        "blood_native_bytes": 175056,
+        "rust_native_bytes": 383256,
+        "blood_native_build_ms": 2500.0636,
+        "rust_native_build_ms": 6652.8031999999985,
+        "blood_wasm_sizes": {
+          "speed_raw": 32645,
+          "speed_gzip": 9703,
+          "size_raw": 28119,
+          "size_gzip": 9610,
+          "size_opt_raw": 25611,
+          "size_opt_gzip": 9416
+        },
+        "rust_wasm_sizes": {
+          "speed_raw": 109073,
+          "speed_gzip": 32625,
+          "size_raw": 142569,
+          "size_gzip": 36379,
+          "size_opt_raw": 123805,
+          "size_opt_gzip": 35026
+        },
+        "rust_wasm_unsupported_reason": null
+      },
+      "native": {
+        "payload": "1947562842190830182",
+        "iters": 341,
+        "fixture_bytes": 206790,
+        "blood": {
+          "min": 36.3778,
+          "med": 36.74,
+          "p25": 36.6249,
+          "p75": 36.7671,
+          "max": 36.8537,
+          "per_call_ms": 0.10774193548387097,
+          "ratio_5x": 4.899446167301739,
+          "rss_kb": 1900
+        },
+        "rust": {
+          "min": 44.9943,
+          "med": 45.2382,
+          "p25": 45.127,
+          "p75": 45.4118,
+          "max": 45.7392,
+          "per_call_ms": 0.1326633431085044,
+          "ratio_5x": 4.973096597472031,
+          "rss_kb": 2156
+        },
+        "ratio_rust_over_blood": 1.2313064779531844,
+        "ratio_blood_over_rust": 0.8121454876630813
+      },
+      "wasm": {
+        "iters": 233,
+        "blood": {
+          "min": 26.04370000000199,
+          "med": 26.296699999998964,
+          "p25": 26.24239999999918,
+          "p75": 26.418699999998353,
+          "max": 30.789700000001176,
+          "per_call_ms": 0.1128613733905535,
+          "ratio_5x": 4.960575012513829
+        },
+        "rust": {
+          "min": 35.55779999999868,
+          "med": 35.98070000000007,
+          "p25": 35.741399999998976,
+          "p75": 36.12959999999657,
+          "max": 42.81880000000092,
+          "per_call_ms": 0.1544236051502149,
+          "ratio_5x": 4.953747316212414
+        },
+        "ratio_rust_over_blood": 1.3682591351767137,
+        "ratio_blood_over_rust": 0.7308557087549412
+      }
+    },
+    {
+      "slug": "166-psd-image",
+      "status": "ok",
+      "fixture_bytes": 206270,
+      "fixture_sha256": "d01c98c24de162335daf624525e3e8ae3fe1ad412abf5639fd9fece952958172",
+      "payload_checksum": "1900167984356811901",
+      "build": {
+        "blood_native_bytes": 181072,
+        "rust_native_bytes": 365296,
+        "blood_native_build_ms": 1833.6943,
+        "rust_native_build_ms": 4999.4319,
+        "blood_wasm_sizes": {
+          "speed_raw": 40012,
+          "speed_gzip": 15148,
+          "size_raw": 23420,
+          "size_gzip": 10891,
+          "size_opt_raw": 19698,
+          "size_opt_gzip": 9982
+        },
+        "rust_wasm_sizes": {
+          "speed_raw": 77475,
+          "speed_gzip": 29431,
+          "size_raw": 75175,
+          "size_gzip": 30212,
+          "size_opt_raw": 63330,
+          "size_opt_gzip": 29072
+        },
+        "rust_wasm_unsupported_reason": null
+      },
+      "native": {
+        "payload": "1900167984356811901",
+        "iters": 41,
+        "fixture_bytes": 206270,
+        "blood": {
+          "min": 35.3818,
+          "med": 35.9872,
+          "p25": 35.5536,
+          "p75": 36.3694,
+          "max": 36.717,
+          "per_call_ms": 0.8777365853658536,
+          "ratio_5x": 4.993768751442419,
+          "rss_kb": 1876
+        },
+        "rust": {
+          "min": 51.6154,
+          "med": 51.8935,
+          "p25": 51.6643,
+          "p75": 52.8384,
+          "max": 53.2214,
+          "per_call_ms": 1.2656951219512196,
+          "ratio_5x": 5.00588117809712,
+          "rss_kb": 2252
+        },
+        "ratio_rust_over_blood": 1.441998821803308,
+        "ratio_blood_over_rust": 0.6934818426199812
+      },
+      "wasm": {
+        "iters": 32,
+        "blood": {
+          "min": 30.044600000001083,
+          "med": 30.26589999999851,
+          "p25": 30.233499999998457,
+          "p75": 30.37540000000081,
+          "max": 33.446100000001024,
+          "per_call_ms": 0.9458093749999534,
+          "ratio_5x": 4.977079609016644
+        },
+        "rust": {
+          "min": 41.58600000000297,
+          "med": 42.32440000000133,
+          "p25": 41.9903000000013,
+          "p75": 42.52599999999802,
+          "max": 42.84360000000015,
+          "per_call_ms": 1.3226375000000417,
+          "ratio_5x": 4.9930583027219715
+        },
+        "ratio_rust_over_blood": 1.3984186824116718,
+        "ratio_blood_over_rust": 0.7150934212888442
+      }
+    },
+    {
+      "slug": "167-dot-vox",
+      "status": "ok",
+      "fixture_bytes": 268642,
+      "fixture_sha256": "92ee26571e217c9ec218222a2345ba2a08a3f95a3455a570e87f7ee4f822b44e",
+      "payload_checksum": "530807686260264794",
+      "build": {
+        "blood_native_bytes": 163792,
+        "rust_native_bytes": 347232,
+        "blood_native_build_ms": 1661.3092000000001,
+        "rust_native_build_ms": 5090.243600000001,
+        "blood_wasm_sizes": {
+          "speed_raw": 23097,
+          "speed_gzip": 8869,
+          "size_raw": 19110,
+          "size_gzip": 8728,
+          "size_opt_raw": 17656,
+          "size_opt_gzip": 8360
+        },
+        "rust_wasm_sizes": {
+          "speed_raw": 76836,
+          "speed_gzip": 28517,
+          "size_raw": 79320,
+          "size_gzip": 30530,
+          "size_opt_raw": 67222,
+          "size_opt_gzip": 29645
+        },
+        "rust_wasm_unsupported_reason": null
+      },
+      "native": {
+        "payload": "530807686260264794",
+        "iters": 176,
+        "fixture_bytes": 268642,
+        "blood": {
+          "min": 36.7036,
+          "med": 36.8156,
+          "p25": 36.774,
+          "p75": 36.9661,
+          "max": 37.1332,
+          "per_call_ms": 0.20917954545454548,
+          "ratio_5x": 5.028329473349823,
+          "rss_kb": 1908
+        },
+        "rust": {
+          "min": 59.1412,
+          "med": 61.6854,
+          "p25": 60.884,
+          "p75": 62.0888,
+          "max": 76.1854,
+          "per_call_ms": 0.3504852272727273,
+          "ratio_5x": 4.896295121720732,
+          "rss_kb": 2240
+        },
+        "ratio_rust_over_blood": 1.6755234194200284,
+        "ratio_blood_over_rust": 0.5968284229331414
+      },
+      "wasm": {
+        "iters": 238,
+        "blood": {
+          "min": 18.34389999999985,
+          "med": 18.503700000001118,
+          "p25": 18.45639999999912,
+          "p75": 18.5625,
+          "max": 22.187700000002224,
+          "per_call_ms": 0.07774663865546688,
+          "ratio_5x": 4.999408903326201
+        },
+        "rust": {
+          "min": 197.87019999999757,
+          "med": 199.19910000000164,
+          "p25": 198.3264999999992,
+          "p75": 200.33339999999953,
+          "max": 204.64120000000185,
+          "per_call_ms": 0.8369710084033682,
+          "ratio_5x": 4.9986623658081735
+        },
+        "ratio_rust_over_blood": 10.765365845749207,
+        "ratio_blood_over_rust": 0.092890479926872
+      }
+    },
+    {
+      "slug": "168-tiled-tmx",
+      "status": "ok",
+      "fixture_bytes": 167174,
+      "fixture_sha256": "750ec1b4bde61dfc02cc7f8c479c575b88193a98be4082f08ea3720c4c33f804",
+      "payload_checksum": "10834781982223852933",
+      "build": {
+        "blood_native_bytes": 345008,
+        "rust_native_bytes": 647704,
+        "blood_native_build_ms": 2827.8219,
+        "rust_native_build_ms": 7391.607499999998,
+        "blood_wasm_sizes": {
+          "speed_raw": 251044,
+          "speed_gzip": 89260,
+          "size_raw": 171448,
+          "size_gzip": 66519,
+          "size_opt_raw": 150233,
+          "size_opt_gzip": 65115
+        },
+        "rust_wasm_sizes": {
+          "speed_raw": 355099,
+          "speed_gzip": 150632,
+          "size_raw": 307252,
+          "size_gzip": 132353,
+          "size_opt_raw": 272644,
+          "size_opt_gzip": 132307
+        },
+        "rust_wasm_unsupported_reason": null
+      },
+      "native": {
+        "payload": "10834781982223852933",
+        "iters": 58,
+        "fixture_bytes": 167174,
+        "blood": {
+          "min": 32.0461,
+          "med": 32.2255,
+          "p25": 32.0985,
+          "p75": 32.2758,
+          "max": 32.7455,
+          "per_call_ms": 0.5556120689655172,
+          "ratio_5x": 4.9942612031429245,
+          "rss_kb": 2460
+        },
+        "rust": {
+          "min": 41.4513,
+          "med": 44.4534,
+          "p25": 42.9099,
+          "p75": 44.6258,
+          "max": 45.3166,
+          "per_call_ms": 0.7664379310344828,
+          "ratio_5x": 4.846824487001331,
+          "rss_kb": 2972
+        },
+        "ratio_rust_over_blood": 1.3794479527082593,
+        "ratio_blood_over_rust": 0.7249276770730697
+      },
+      "wasm": {
+        "iters": 35,
+        "blood": {
+          "min": 27.3666000000012,
+          "med": 27.691500000000815,
+          "p25": 27.409700000000157,
+          "p75": 27.811099999998987,
+          "max": 29.02179999999862,
+          "per_call_ms": 0.7911857142857376,
+          "ratio_5x": 5.0232430172687845
+        },
+        "rust": {
+          "min": 30.729699999999866,
+          "med": 31.159499999997934,
+          "p25": 31.02230000000054,
+          "p75": 31.34469999999783,
+          "max": 32.58320000000094,
+          "per_call_ms": 0.8902714285713695,
+          "ratio_5x": 4.949917328412517
+        },
+        "ratio_rust_over_blood": 1.1252369860786529,
+        "ratio_blood_over_rust": 0.8887016800655547
+      }
+    },
+    {
+      "slug": "169-gerber-pcb",
+      "status": "ok",
+      "fixture_bytes": 239206,
+      "fixture_sha256": "2d15e77ba0ddea67706329ff7e1c6aa8af28ba4dd1e67b3488c3b3a79be0728c",
+      "payload_checksum": "7310231333229316014",
+      "build": {
+        "blood_native_bytes": 226128,
+        "rust_native_bytes": 1929312,
+        "blood_native_build_ms": 2161.4822000000004,
+        "rust_native_build_ms": 14798.853200000001,
+        "blood_wasm_sizes": {
+          "speed_raw": 94173,
+          "speed_gzip": 37813,
+          "size_raw": 71271,
+          "size_gzip": 33663,
+          "size_opt_raw": 65034,
+          "size_opt_gzip": 33297
+        },
+        "rust_wasm_sizes": null,
+        "rust_wasm_unsupported_reason": "wasm32 module has 7 host import(s): __wbindgen_externref_xform__.__wbindgen_externref_statics_end, __wbindgen_placeholder__.__wbindgen_object_drop_ref, __wbindgen_placeholder__.__wbindgen_describe, __wbindgen_placeholder__.__wbg___wbindgen_jspi_spawn_poll_43e749171d957b2b, __wbindgen_placeholder__.__wbg___wbindgen_throw_5fdf39e2e70b75b3"
+      },
+      "native": {
+        "payload": "7310231333229316014",
+        "iters": 85,
+        "fixture_bytes": 239206,
+        "blood": {
+          "min": 34.9535,
+          "med": 35.6769,
+          "p25": 35.3883,
+          "p75": 36.3156,
+          "max": 40.0924,
+          "per_call_ms": 0.4197282352941177,
+          "ratio_5x": 4.93971379874787,
+          "rss_kb": 1968
+        },
+        "rust": {
+          "min": 253.723,
+          "med": 255.1239,
+          "p25": 254.6275,
+          "p75": 256.5012,
+          "max": 298.0355,
+          "per_call_ms": 3.0014576470588232,
+          "ratio_5x": 5.06627180478748,
+          "rss_kb": 5600
+        },
+        "ratio_rust_over_blood": 7.150954819505057,
+        "ratio_blood_over_rust": 0.13984146526452443
+      },
+      "wasm": {
+        "iters": 58,
+        "blood": {
+          "min": 33.19840000000113,
+          "med": 33.38789999999426,
+          "p25": 33.2838000000047,
+          "p75": 33.44050000000425,
+          "max": 38.68319999999949,
+          "per_call_ms": 0.5756534482757631,
+          "ratio_5x": 5.002834266066699
+        },
+        "rust": null,
+        "ratio_rust_over_blood": null,
+        "ratio_blood_over_rust": null
+      }
+    },
+    {
+      "slug": "170-ipp-print",
+      "status": "ok",
+      "fixture_bytes": 252256,
+      "fixture_sha256": "b07ab5cd719c8210552e461ea279528ce481cc057fb9159d6c87cc90cca2563d",
+      "payload_checksum": "1165935749165916537",
+      "build": {
+        "blood_native_bytes": 157264,
+        "rust_native_bytes": 338712,
+        "blood_native_build_ms": 1622.5604,
+        "rust_native_build_ms": 6175.342699999999,
+        "blood_wasm_sizes": {
+          "speed_raw": 14511,
+          "speed_gzip": 5305,
+          "size_raw": 9477,
+          "size_gzip": 4297,
+          "size_opt_raw": 8542,
+          "size_opt_gzip": 4047
+        },
+        "rust_wasm_sizes": {
+          "speed_raw": 52709,
+          "speed_gzip": 18485,
+          "size_raw": 71440,
+          "size_gzip": 27311,
+          "size_opt_raw": 61536,
+          "size_opt_gzip": 26267
+        },
+        "rust_wasm_unsupported_reason": null
+      },
+      "native": {
+        "payload": "1165935749165916537",
+        "iters": 135,
+        "fixture_bytes": 252256,
+        "blood": {
+          "min": 37.2454,
+          "med": 37.461,
+          "p25": 37.4011,
+          "p75": 37.846,
+          "max": 41.1724,
+          "per_call_ms": 0.2774888888888889,
+          "ratio_5x": 5.017799725913379,
+          "rss_kb": 1860
+        },
+        "rust": {
+          "min": 118.2838,
+          "med": 119.5516,
+          "p25": 118.6733,
+          "p75": 120.4252,
+          "max": 137.8653,
+          "per_call_ms": 0.8855674074074074,
+          "ratio_5x": 4.653279552967102,
+          "rss_kb": 2116
+        },
+        "ratio_rust_over_blood": 3.191361682816796,
+        "ratio_blood_over_rust": 0.3133458690640694
+      },
+      "wasm": {
+        "iters": 52,
+        "blood": {
+          "min": 19.12960000000021,
+          "med": 19.30749999999898,
+          "p25": 19.24590000000171,
+          "p75": 19.625899999999092,
+          "max": 19.951900000000023,
+          "per_call_ms": 0.37129807692305733,
+          "ratio_5x": 5.000800355713604
+        },
+        "rust": {
+          "min": 63.559799999999086,
+          "med": 65.1294999999991,
+          "p25": 63.86689999999726,
+          "p75": 65.96029999999882,
+          "max": 70.4974000000002,
+          "per_call_ms": 1.2524903846153672,
+          "ratio_5x": 5.009044156765279
+        },
+        "ratio_rust_over_blood": 3.3732746342096354,
+        "ratio_blood_over_rust": 0.29644784621406967
+      }
+    },
+    {
+      "slug": "171-fits-astro",
+      "status": "ok",
+      "fixture_bytes": 239040,
+      "fixture_sha256": "7e33074c29c36d2fdd78d126abee7a01aa699bde66096a06805de99cb3e2e3b7",
+      "payload_checksum": "10747517346480268349",
+      "build": {
+        "blood_native_bytes": 209296,
+        "rust_native_bytes": 436248,
+        "blood_native_build_ms": 2001.3472000000002,
+        "rust_native_build_ms": 8496.1339,
+        "blood_wasm_sizes": {
+          "speed_raw": 75844,
+          "speed_gzip": 32438,
+          "size_raw": 45716,
+          "size_gzip": 27643,
+          "size_opt_raw": 41544,
+          "size_opt_gzip": 26890
+        },
+        "rust_wasm_sizes": {
+          "speed_raw": 176200,
+          "speed_gzip": 71496,
+          "size_raw": 167082,
+          "size_gzip": 69167,
+          "size_opt_raw": 143734,
+          "size_opt_gzip": 67815
+        },
+        "rust_wasm_unsupported_reason": null
+      },
+      "native": {
+        "payload": "10747517346480268349",
+        "iters": 343,
+        "fixture_bytes": 239040,
+        "blood": {
+          "min": 36.3987,
+          "med": 36.524,
+          "p25": 36.4593,
+          "p75": 36.5982,
+          "max": 37.2511,
+          "per_call_ms": 0.10648396501457726,
+          "ratio_5x": 5.0791935114177065,
+          "rss_kb": 1944
+        },
+        "rust": {
+          "min": 84.6253,
+          "med": 84.964,
+          "p25": 84.7318,
+          "p75": 85.0651,
+          "max": 88.9408,
+          "per_call_ms": 0.2477084548104956,
+          "ratio_5x": 5.182029573098021,
+          "rss_kb": 2544
+        },
+        "ratio_rust_over_blood": 2.3262512320665865,
+        "ratio_blood_over_rust": 0.4298761828539146
+      },
+      "wasm": {
+        "iters": 191,
+        "blood": {
+          "min": 22.39560000000347,
+          "med": 22.459900000001653,
+          "p25": 22.412600000003295,
+          "p75": 22.504899999999907,
+          "max": 23.391300000002957,
+          "per_call_ms": 0.11759109947644844,
+          "ratio_5x": 4.914400345124997
+        },
+        "rust": {
+          "min": 69.1114000000016,
+          "med": 69.41849999999977,
+          "p25": 69.32229999999981,
+          "p75": 69.52139999999781,
+          "max": 72.77429999999731,
+          "per_call_ms": 0.3634476439790564,
+          "ratio_5x": 5.009542407344028
+        },
+        "ratio_rust_over_blood": 3.0907751147598455,
+        "ratio_blood_over_rust": 0.3235434358276501
+      }
+    },
+    {
+      "slug": "172-ntlm-wire",
+      "status": "ok",
+      "fixture_bytes": 207497,
+      "fixture_sha256": "fbfc918a20f20870958b7d5b4812dc1976dd5665f18afb4a6dc560ff4f6f05f1",
+      "payload_checksum": "3670963151724129890",
+      "build": {
+        "blood_native_bytes": 173904,
+        "rust_native_bytes": 347488,
+        "blood_native_build_ms": 1679.0507,
+        "rust_native_build_ms": 7041.121099999999,
+        "blood_wasm_sizes": {
+          "speed_raw": 31505,
+          "speed_gzip": 11335,
+          "size_raw": 19592,
+          "size_gzip": 8675,
+          "size_opt_raw": 17587,
+          "size_opt_gzip": 8257
+        },
+        "rust_wasm_sizes": null,
+        "rust_wasm_unsupported_reason": "cargo wasm32 build failed: error: the wasm*-unknown-unknown targets are not supported by default, you may need to enable the \"js\" feature. For more information see: https://docs.rs/getrandom/#webassembly-support | 346 | /         compile_error!(\"the wasm*-unknown-unknown targets are not supported by \\ | error: could not compile `getrandom` (lib) due to 1 previous error"
+      },
+      "native": {
+        "payload": "3670963151724129890",
+        "iters": 52,
+        "fixture_bytes": 207497,
+        "blood": {
+          "min": 36.76,
+          "med": 37.2196,
+          "p25": 37.079,
+          "p75": 37.4547,
+          "max": 39.4932,
+          "per_call_ms": 0.7157615384615384,
+          "ratio_5x": 5.178457520414223,
+          "rss_kb": 1828
+        },
+        "rust": {
+          "min": 56.9216,
+          "med": 57.5047,
+          "p25": 57.1475,
+          "p75": 57.9943,
+          "max": 61.4561,
+          "per_call_ms": 1.1058596153846154,
+          "ratio_5x": 4.949764724355645,
+          "rss_kb": 2116
+        },
+        "ratio_rust_over_blood": 1.54501123064192,
+        "ratio_blood_over_rust": 0.6472444861028751
+      },
+      "wasm": {
+        "iters": 35,
+        "blood": {
+          "min": 26.632900000000518,
+          "med": 26.84990000000107,
+          "p25": 26.764200000001438,
+          "p75": 26.96180000000095,
+          "max": 27.748999999999796,
+          "per_call_ms": 0.7671400000000306,
+          "ratio_5x": 5.017481625919211
         },
         "rust": null,
         "ratio_rust_over_blood": null,

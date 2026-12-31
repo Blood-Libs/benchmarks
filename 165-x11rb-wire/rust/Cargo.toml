@@ -1,0 +1,23 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# X11 Core Wire Protocol parser (psychon/x11rb, MIT OR Apache-2.0, #![no_std] + alloc, 0 dependencies, 0 host imports on wasm32).
+x11rb-protocol = { version = "0.14.0", default-features = false, features = ["request-parsing"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

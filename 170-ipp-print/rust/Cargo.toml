@@ -1,0 +1,25 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Internet Printing Protocol (IPP) binary wire codec (ancwrd1/ipp.rs, MIT/Apache-2.0).
+# default-features = false disables async/reqwest/ureq/tokio/TLS, leaving pure Rust
+# IppParser/IppReader/IppHeader/IppAttributes/IppValue (0 host imports on wasm32-unknown-unknown).
+ipp = { version = "8.0.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

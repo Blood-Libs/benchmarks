@@ -1,0 +1,301 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+/// Core zero-allocation inner loop over pre-allocated reusable buffers (`rgba`, `scratch`, `name_buf`).
+/// Proven `@budget(max_heap_allocs: 0)` for all Raw and PackBits RLE PSD/PSB files.
+@overflow(wrap)
+priv fn one_call_with_slices(
+    data: [u8],
+    mut rgba_buf: [u8],
+    mut scratch: [u8],
+    mut name_buf: [u8],
+) -> u64 fails { psd_image.PsdError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    let file_count: u64 = 0u64
+
+    while pos < n {
+        if n - pos < 4u64 {
+            fail psd_image.PsdError.Truncated { needed: 4u64, available: n - pos }
+        }
+        let blen: u64 = std.bytes.load_u32_be(data, pos).to_u64()
+        pos += 4u64
+        if blen == 0u64 || blen > n - pos {
+            fail psd_image.PsdError.Truncated { needed: blen, available: n - pos }
+        }
+        let blob: [u8] = data[pos..pos + blen]
+        pos += blen
+
+        h = mix(h, blen)
+
+        let view: psd_image.PsdView = psd_image.PsdView.parse(blob)?
+        let comp: psd_image.Compression = view.composite_compression()?
+        h = mix(h, view.width().to_u64())
+        h = mix(h, view.height().to_u64())
+        h = mix(h, view.depth().to_u16().to_u64())
+        h = mix(h, view.color_mode().to_u16().to_u64())
+        h = mix(h, comp.to_u16().to_u64())
+
+        // Decode composite RGBA into reusable buffer (0 heap allocs for Raw/RLE)
+        let rgba_len: u64 = view.rgba_byte_len()?
+        view.decode_rgba_raw_rle_into(mut rgba_buf[0u64..rgba_len], mut scratch)?
+        h = mix(h, rgba_len)
+        h = fold_bytes(h, rgba_buf[0u64..rgba_len])
+
+        // Stream all layers in file order (bottom-to-top) and decode each layer's full-canvas RGBA
+        let lit: psd_image.LayerIter = view.layers()?
+        let layer_count_seen: u64 = 0u64
+        loop {
+            let .Some(layer) = lit.next()? else { break }
+            let nlen: u64 = layer.name_utf8_into(mut name_buf)?
+            h = mix(h, nlen)
+            h = fold_bytes(h, name_buf[0u64..nlen])
+            h = mix(h, layer.top.to_u32().to_u64())
+            h = mix(h, layer.left.to_u32().to_u64())
+            h = mix(h, layer.width().to_u64())
+            h = mix(h, layer.height().to_u64())
+            h = mix(h, layer.opacity.to_u64())
+            h = mix(h, if layer.is_visible() { 1u64 } else { 0u64 })
+            h = mix(h, layer.blend_mode.to_index().to_u64())
+
+            psd_image.decode_layer_raw_rle_into(view, layer, true, mut rgba_buf[0u64..rgba_len], mut scratch)?
+            h = mix(h, rgba_len)
+            h = fold_bytes(h, rgba_buf[0u64..rgba_len])
+            layer_count_seen += 1u64
+        }
+        h = mix(h, layer_count_seen)
+        file_count += 1u64
+    }
+
+    if file_count == 0u64 {
+        fail psd_image.PsdError.Truncated { needed: 4u64, available: 0u64 }
+    }
+    h = mix(h, file_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+/// Scan frame headers to compute max required RGBA & scratch sizes so we allocate once per run.
+priv fn measure_max_buffers(data: [u8]) -> (u64, u64) fails { psd_image.PsdError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let max_rgba: u64 = 4u64
+    let max_scr: u64 = 64u64
+    while pos < n {
+        if n - pos < 4u64 {
+            fail psd_image.PsdError.Truncated { needed: 4u64, available: n - pos }
+        }
+        let blen: u64 = std.bytes.load_u32_be(data, pos).to_u64()
+        pos += 4u64
+        if blen == 0u64 || blen > n - pos {
+            fail psd_image.PsdError.Truncated { needed: blen, available: n - pos }
+        }
+        let hdr: psd_image.PsdHeader = psd_image.PsdHeader.parse(data[pos..pos + blen])?
+        pos += blen
+        let px: u64 = hdr.pixel_count()?
+        let rgba: u64 = psd_image.checked_mul_u64(px, 4u64)?
+        let rb: u64 = hdr.depth.row_bytes(hdr.width.to_u64())?
+        let scr: u64 = psd_image.checked_mul_u64(rb, 4u64)?
+        if rgba > max_rgba { max_rgba = rgba }
+        if scr > max_scr { max_scr = scr }
+    }
+    (max_rgba, max_scr)
+}
+
+priv fn catch_psd_error_to_rejected(
+    data: [u8],
+    mut rgba_buf: [u8],
+    mut scratch: [u8],
+    mut name_buf: [u8],
+) -> u64 {
+    one_call_with_slices(data, mut rgba_buf, mut scratch, mut name_buf) catch {
+        psd_image.PsdError.Truncated { .. }
+        | psd_image.PsdError.IntegerOverflow
+        | psd_image.PsdError.InvalidSignature { .. }
+        | psd_image.PsdError.InvalidVersion { .. }
+        | psd_image.PsdError.InvalidReserved
+        | psd_image.PsdError.InvalidChannelCount { .. }
+        | psd_image.PsdError.InvalidDimensions { .. }
+        | psd_image.PsdError.InvalidDepth { .. }
+        | psd_image.PsdError.InvalidColorMode { .. }
+        | psd_image.PsdError.SectionOutOfBounds { .. }
+        | psd_image.PsdError.InvalidResourceSignature { .. }
+        | psd_image.PsdError.InvalidResourceLength { .. }
+        | psd_image.PsdError.InvalidLayerInfo { .. }
+        | psd_image.PsdError.InvalidBlendSignature { .. }
+        | psd_image.PsdError.UnknownBlendMode { .. }
+        | psd_image.PsdError.InvalidAdditionalInfoSignature { .. }
+        | psd_image.PsdError.InvalidCompression { .. }
+        | psd_image.PsdError.UnsupportedDepth { .. }
+        | psd_image.PsdError.UnsupportedColorMode { .. }
+        | psd_image.PsdError.UnsupportedCompression { .. }
+        | psd_image.PsdError.MissingChannel { .. }
+        | psd_image.PsdError.BufferTooSmall { .. }
+        | psd_image.PsdError.ScratchTooSmall { .. }
+        | psd_image.PsdError.MalformedPackBits { .. }
+        | psd_image.PsdError.MalformedZip
+        | psd_image.PsdError.InvalidWriterInput
+        | psd_image.PsdError.LayerOutOfBounds { .. } => REJECTED,
+    }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let (max_rgba, max_scr) = measure_max_buffers(data) catch {
+        psd_image.PsdError.Truncated { .. }
+        | psd_image.PsdError.IntegerOverflow
+        | psd_image.PsdError.InvalidSignature { .. }
+        | psd_image.PsdError.InvalidVersion { .. }
+        | psd_image.PsdError.InvalidReserved
+        | psd_image.PsdError.InvalidChannelCount { .. }
+        | psd_image.PsdError.InvalidDimensions { .. }
+        | psd_image.PsdError.InvalidDepth { .. }
+        | psd_image.PsdError.InvalidColorMode { .. }
+        | psd_image.PsdError.SectionOutOfBounds { .. }
+        | psd_image.PsdError.InvalidResourceSignature { .. }
+        | psd_image.PsdError.InvalidResourceLength { .. }
+        | psd_image.PsdError.InvalidLayerInfo { .. }
+        | psd_image.PsdError.InvalidBlendSignature { .. }
+        | psd_image.PsdError.UnknownBlendMode { .. }
+        | psd_image.PsdError.InvalidAdditionalInfoSignature { .. }
+        | psd_image.PsdError.InvalidCompression { .. }
+        | psd_image.PsdError.UnsupportedDepth { .. }
+        | psd_image.PsdError.UnsupportedColorMode { .. }
+        | psd_image.PsdError.UnsupportedCompression { .. }
+        | psd_image.PsdError.MissingChannel { .. }
+        | psd_image.PsdError.BufferTooSmall { .. }
+        | psd_image.PsdError.ScratchTooSmall { .. }
+        | psd_image.PsdError.MalformedPackBits { .. }
+        | psd_image.PsdError.MalformedZip
+        | psd_image.PsdError.InvalidWriterInput
+        | psd_image.PsdError.LayerOutOfBounds { .. } => return REJECTED,
+    }
+    let rgba: Vec<u8> = Vec.filled<u8>(max_rgba, 0u8)
+    let scr: Vec<u8> = Vec.filled<u8>(max_scr, 0u8)
+    let nbuf: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+    let rs: [u8] = rgba.view_of_mut()
+    let ss: [u8] = scr.view_of_mut()
+    let ns: [u8] = nbuf.view_of_mut()
+    catch_psd_error_to_rejected(data, mut rs, mut ss, mut ns)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    if iters == 0u32 {
+        return 0u64
+    }
+    let (max_rgba, max_scr) = measure_max_buffers(data) catch {
+        psd_image.PsdError.Truncated { .. }
+        | psd_image.PsdError.IntegerOverflow
+        | psd_image.PsdError.InvalidSignature { .. }
+        | psd_image.PsdError.InvalidVersion { .. }
+        | psd_image.PsdError.InvalidReserved
+        | psd_image.PsdError.InvalidChannelCount { .. }
+        | psd_image.PsdError.InvalidDimensions { .. }
+        | psd_image.PsdError.InvalidDepth { .. }
+        | psd_image.PsdError.InvalidColorMode { .. }
+        | psd_image.PsdError.SectionOutOfBounds { .. }
+        | psd_image.PsdError.InvalidResourceSignature { .. }
+        | psd_image.PsdError.InvalidResourceLength { .. }
+        | psd_image.PsdError.InvalidLayerInfo { .. }
+        | psd_image.PsdError.InvalidBlendSignature { .. }
+        | psd_image.PsdError.UnknownBlendMode { .. }
+        | psd_image.PsdError.InvalidAdditionalInfoSignature { .. }
+        | psd_image.PsdError.InvalidCompression { .. }
+        | psd_image.PsdError.UnsupportedDepth { .. }
+        | psd_image.PsdError.UnsupportedColorMode { .. }
+        | psd_image.PsdError.UnsupportedCompression { .. }
+        | psd_image.PsdError.MissingChannel { .. }
+        | psd_image.PsdError.BufferTooSmall { .. }
+        | psd_image.PsdError.ScratchTooSmall { .. }
+        | psd_image.PsdError.MalformedPackBits { .. }
+        | psd_image.PsdError.MalformedZip
+        | psd_image.PsdError.InvalidWriterInput
+        | psd_image.PsdError.LayerOutOfBounds { .. } => return REJECTED,
+    }
+    // Allocate reusable buffers ONCE across all files, layers, and benchmark iterations!
+    let rgba: Vec<u8> = Vec.filled<u8>(max_rgba, 0u8)
+    let scr: Vec<u8> = Vec.filled<u8>(max_scr, 0u8)
+    let nbuf: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+    let rs: [u8] = rgba.view_of_mut()
+    let ss: [u8] = scr.view_of_mut()
+    let ns: [u8] = nbuf.view_of_mut()
+
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = catch_psd_error_to_rejected(data, mut rs, mut ss, mut ns)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call_slices(
+    data: [u8],
+    mut rgba_buf: [u8],
+    mut scratch: [u8],
+    mut name_buf: [u8],
+) -> u64 {
+    catch_psd_error_to_rejected(data, mut rgba_buf, mut scratch, mut name_buf)
+}
+
+test "bench_kernel_smoke_zero_alloc_psd_stream" {
+    let w1: psd_image.PsdWriter = psd_image.PsdWriter.new(8u32, 6u32, 4u16, .Eight, .Rgb)?
+    w1.add_resolution_info(72u16, 72u16)?
+    let bg: Vec<u8> = Vec.filled<u8>(8u64 * 6u64 * 4u64, 0x44u8)
+    let fg: Vec<u8> = Vec.filled<u8>(4u64 * 4u64 * 4u64, 0xCCu8)
+    w1.add_layer_rgba("Base", 0i32, 0i32, 8u32, 6u32, bg.view_of(), psd_image.LayerWriteOpts.normal(.Raw))?
+    w1.add_layer_rgba("Top", 1i32, 2i32, 4u32, 4u32, fg.view_of(), psd_image.LayerWriteOpts {
+        blend_mode: .Screen, opacity: 200u8, visible: true, clipped: false, compression: .Rle, include_luni: true,
+    })?
+    w1.add_layer_rgba("Hidden", 0i32, 0i32, 4u32, 4u32, fg.view_of(), psd_image.LayerWriteOpts {
+        blend_mode: .Multiply, opacity: 128u8, visible: false, clipped: false, compression: .Rle, include_luni: false,
+    })?
+    w1.set_composite_rgba(bg.view_of(), .Rle)?
+    let psd1: Vec<u8> = w1.finish()?
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_u32_be(psd1.len().to_u32())
+    stream.push_bytes(psd1.view_of())
+
+    let rgba: Vec<u8> = Vec.filled<u8>(8u64 * 6u64 * 4u64, 0u8)
+    let scr: Vec<u8> = Vec.filled<u8>(8u64 * 4u64, 0u8)
+    let nbuf: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+    let rs: [u8] = rgba.view_of_mut()
+    let ss: [u8] = scr.view_of_mut()
+    let ns: [u8] = nbuf.view_of_mut()
+
+    let cs: u64 = zero_alloc_one_call_slices(stream.view_of(), mut rs, mut ss, mut ns)
+    assert cs != REJECTED
+    assert one_call(stream.view_of()) == cs
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

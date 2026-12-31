@@ -1,0 +1,33 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official upstream Rust NTLM client crate (`RavuAlHemio/ntlmclient`, CC0-1.0, 131K+ downloads).
+# Note: `ntlmclient 0.2.0` exposes no Cargo feature flags and unconditionally depends on
+# `rand = "0.8"` (`getrandom 0.2`, no freestanding wasm32-unknown-unknown backend without JS
+# imports) and `chrono = "0.4"` (default clock features), so freestanding 0-import wasm32 is
+# unsupported on the Rust side (`wasm_rust_unsupported: true`), while native x86_64 benchmarks
+# both Blood and Rust head-to-head identically.
+ntlmclient = "0.2.0"
+# Same exact transitive versions already pulled by `ntlmclient 0.2.0`, used for deterministic
+# caller-supplied `client_challenge` NTLMv2 proof/LMv2/SessionBaseKey (since upstream
+# `respond_challenge_ntlm_v2` hardcodes `OsRng.fill` internally).
+hmac = "0.12"
+md-5 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
