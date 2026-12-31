@@ -1,0 +1,28 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official Rust OOXML WordprocessingML codec (`bokuweb/docx-rs`, MIT license, 4.41M+ downloads).
+# `default-features = false` disables the optional `image` crate (not needed for text/table
+# documents) and omits the optional `wasm` (`wasm-bindgen`, `ts-rs`) feature so the core
+# crate compiles cleanly to both native x86_64 and freestanding `wasm32-unknown-unknown`
+# (pure-Rust `zip 8.6.0` deflate + `quick-xml 0.41` + `serde 1.0`, 0 host imports).
+docx-rs = { version = "0.4.22", default-features = false }
+serde = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

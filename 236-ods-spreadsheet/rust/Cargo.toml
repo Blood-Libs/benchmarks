@@ -1,0 +1,29 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official Rust OASIS OpenDocument Spreadsheet (`.ods`) codec (`thscharler/spreadsheet-ods`,
+# MIT OR Apache-2.0, 132K+ crates.io downloads).
+# `default-features = false` disables optional `rust_decimal` (which would transitively pull
+# `rand` / `getrandom`) and `all_locales`, keeping all dependencies (`zip 6.0.0` deflate+time,
+# `quick-xml 0.38` encoding, `chrono 0.4` without `wasmbind`, `nom 7.1`, `kparse 3.0`,
+# `icu_locale_core 2.0`, `string_cache 0.9`, `base64 0.22`, `color-rs2 0.9.0`, `get-size2 0.7`)
+# pure Rust for both native x86_64 and freestanding `wasm32-unknown-unknown` (0 host imports).
+spreadsheet-ods = { version = "1.0.4", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

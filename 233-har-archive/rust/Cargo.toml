@@ -1,0 +1,28 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# W3C HTTP Archive (HAR) serialization & deserialization library
+# (`mandrean/har-rs`, MIT, 1.23M+ downloads on crates.io).
+# Default features are empty (`yaml` is opt-in), leaving only `serde`, `serde_json`,
+# `serde_with`, and `thiserror`. In-memory `har::from_slice` makes zero OS/FS/clock/RNG
+# calls, so freestanding `wasm32-unknown-unknown` compiles with 0 host imports once
+# `lto = "fat"` eliminates unused `from_path`/`from_reader`.
+har = { version = "0.9.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

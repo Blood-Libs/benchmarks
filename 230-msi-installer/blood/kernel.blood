@@ -1,0 +1,334 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_bytes(h0: u64, present: bool, b: [u8]) -> u64 {
+    if !present {
+        mix(h0, 0u64)
+    } else {
+        let h: u64 = mix(h0, 1u64)
+        h = mix(h, b.len())
+        fold_bytes(h, b)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_i32(h0: u64, opt: Option<i32>) -> u64 {
+    if opt is .Some(v) {
+        let h: u64 = mix(h0, 1u64)
+        mix(h, v.to_u32().to_u64())
+    } else {
+        mix(h0, 0u64)
+    }
+}
+
+@overflow(wrap)
+priv fn fold_summary_lpstr(
+    h0: u64,
+    view: msi_installer.MsiPackageView,
+    pid: u32,
+    mut buf: [u8],
+) -> u64 fails { msi_installer.MsiError } {
+    if view.summary.read_lpstr_into(view.cfb, pid, mut buf)? is .Some(n) {
+        fold_opt_bytes(h0, true, buf[0u64..n])
+    } else {
+        fold_opt_bytes(h0, false, buf[0u64..0u64])
+    }
+}
+
+@overflow(wrap)
+priv fn fold_all_tables(
+    h0: u64,
+    view: msi_installer.MsiPackageView,
+    offsets: [u32],
+    lens: [u32],
+    mut sbuf: [u8],
+) -> (u64, u64) fails { msi_installer.MsiError } {
+    let tslots: [msi_installer.TableNameSlot; 32] = [msi_installer.TableNameSlot.empty(); 32]
+    let ntables: u64 = view.list_tables_sorted_into(offsets, lens, mut tslots)?
+    let h: u64 = mix(h0, ntables)
+
+    let cspecs: [msi_installer.ColumnSpec; 32] = [msi_installer.ColumnSpec.empty(); 32]
+    let total_rows: u64 = 0u64
+
+    let ti: u64 = 0u64
+    while ti < ntables {
+        let tname: [u8] = tslots[ti].name_utf8[0u64..tslots[ti].name_len]
+        h = mix(h, tname.len())
+        h = fold_bytes(h, tname)
+
+        let cur: msi_installer.MsiTableCursor = view.open_table_cursor_into(
+            tname,
+            offsets,
+            lens,
+            mut cspecs,
+        )?
+        h = mix(h, cur.col_count)
+        let ci: u64 = 0u64
+        while ci < cur.col_count {
+            let cs: msi_installer.ColumnSpec = cspecs[ci]
+            let cname: [u8] = cs.name_utf8[0u64..cs.name_len]
+            h = mix(h, cname.len())
+            h = fold_bytes(h, cname)
+            match cs.col_type {
+                .Int16 => h = mix(h, 1u64),
+                .Int32 => h = mix(h, 2u64),
+                .Str { max_len } => {
+                    h = mix(h, 3u64)
+                    h = mix(h, max_len.to_u64())
+                }
+                .Binary => h = mix(h, 4u64),
+            }
+            let fl: u64 = (if cs.is_nullable { 1u64 } else { 0u64 })
+                | (if cs.is_localizable { 2u64 } else { 0u64 })
+                | (if cs.is_primary_key { 4u64 } else { 0u64 })
+            h = mix(h, fl)
+            ci += 1u64
+        }
+
+        h = mix(h, cur.num_rows)
+        total_rows += cur.num_rows
+        let ri: u64 = 0u64
+        while ri < cur.num_rows {
+            let c2: u64 = 0u64
+            while c2 < cur.col_count {
+                let cell: msi_installer.MsiValueRef = cur.read_cell(view.cfb, ri, c2)?
+                match cell {
+                    .Null => h = mix(h, 0u64),
+                    .Int { value } => {
+                        h = mix(h, 1u64)
+                        h = mix(h, value.to_u32().to_u64())
+                    }
+                    .StrRef { id } => {
+                        let sl: u64 = view.string_pool.decode_indexed_into(
+                            view.cfb,
+                            id,
+                            offsets,
+                            lens,
+                            mut sbuf,
+                        )?
+                        h = mix(h, 2u64)
+                        h = mix(h, sl)
+                        h = fold_bytes(h, sbuf[0u64..sl])
+                    }
+                    .Binary => h = mix(h, 3u64),
+                }
+                c2 += 1u64
+            }
+            ri += 1u64
+        }
+        ti += 1u64
+    }
+    h = mix(h, total_rows)
+    (h, total_rows)
+}
+
+@overflow(wrap)
+priv fn fold_all_binary_streams(
+    h0: u64,
+    view: msi_installer.MsiPackageView,
+    mut scratch: [u8],
+) -> (u64, u64) fails { msi_installer.MsiError } {
+    let bslots: [msi_installer.BinaryStreamSlot; 16] = [msi_installer.BinaryStreamSlot.empty(); 16]
+    let nbins: u64 = view.list_binary_streams_sorted_into(mut bslots)?
+    let h: u64 = mix(h0, nbins)
+    let total_bytes: u64 = 0u64
+
+    let bi: u64 = 0u64
+    while bi < nbins {
+        let sname: [u8] = bslots[bi].name_utf8[0u64..bslots[bi].name_len]
+        h = mix(h, sname.len())
+        h = fold_bytes(h, sname)
+
+        let smap: msi_installer.CfbStreamMap = msi_installer.CfbStreamMap.from_entry(
+            view.cfb,
+            bslots[bi].entry,
+        )?
+        let slen: u64 = smap.stream_len
+        let pos: u64 = 0u64
+        let cap: u64 = scratch.len()
+        while pos < slen {
+            let rem: u64 = slen - pos
+            let take: u64 = if rem < cap { rem } else { cap }
+            smap.read_exact_at(view.cfb, pos, mut scratch[0u64..take])?
+            h = fold_bytes(h, scratch[0u64..take])
+            pos += take
+        }
+        h = mix(h, slen)
+        total_bytes += slen
+        bi += 1u64
+    }
+    h = mix(h, total_bytes)
+    (h, nbins)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { msi_installer.MsiError } {
+    let view: msi_installer.MsiPackageView = msi_installer.MsiPackageView.open(data)?
+    let h: u64 = FNV_OFFSET
+
+    let ptag: u64 = match view.package_type {
+        .Installer => 1u64,
+        .Patch => 2u64,
+        .Transform => 3u64,
+    }
+    h = mix(h, ptag)
+    h = mix(h, view.codepage().id().to_u64())
+
+    let sbuf: [u8; 1024] = [0u8; 1024]
+    h = fold_summary_lpstr(h, view, msi_installer.PID_TITLE, mut sbuf)?
+    h = fold_summary_lpstr(h, view, msi_installer.PID_SUBJECT, mut sbuf)?
+    h = fold_summary_lpstr(h, view, msi_installer.PID_AUTHOR, mut sbuf)?
+    h = fold_summary_lpstr(h, view, msi_installer.PID_COMMENTS, mut sbuf)?
+    h = fold_summary_lpstr(h, view, msi_installer.PID_CREATING_APP, mut sbuf)?
+    if view.summary.read_arch_into(view.cfb, mut sbuf)? is .Some(alen) {
+        h = fold_opt_bytes(h, true, sbuf[0u64..alen])
+    } else {
+        h = fold_opt_bytes(h, false, sbuf[0u64..0u64])
+    }
+    h = fold_opt_i32(h, view.summary.read_i4(view.cfb, msi_installer.PID_PAGE_COUNT)?)
+    h = fold_opt_i32(h, view.summary.read_i4(view.cfb, msi_installer.PID_WORD_COUNT)?)
+
+    let offsets: [u32; 3072] = [0u32; 3072]
+    let lens: [u32; 3072] = [0u32; 3072]
+    let _ = view.string_pool.build_index_into(view.cfb, mut offsets, mut lens)?
+
+    let tbl_res: (u64, u64) = fold_all_tables(h, view, offsets, lens, mut sbuf)?
+    h = tbl_res.0
+    let total_rows: u64 = tbl_res.1
+
+    let bin_res: (u64, u64) = fold_all_binary_streams(h, view, mut sbuf)?
+    h = bin_res.0
+    let nbins: u64 = bin_res.1
+
+    if total_rows == 0u64 || nbins == 0u64 {
+        fail msi_installer.MsiError.TableNotFound
+    }
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        msi_installer.MsiError.Truncated { .. }
+        | msi_installer.MsiError.IntegerOverflow
+        | msi_installer.MsiError.InvalidCfbMagic
+        | msi_installer.MsiError.UnsupportedCfbVersion { .. }
+        | msi_installer.MsiError.InvalidByteOrder { .. }
+        | msi_installer.MsiError.InvalidSectorShift { .. }
+        | msi_installer.MsiError.InvalidMiniSectorShift { .. }
+        | msi_installer.MsiError.InvalidMiniStreamCutoff { .. }
+        | msi_installer.MsiError.InvalidSector { .. }
+        | msi_installer.MsiError.FatCycle { .. }
+        | msi_installer.MsiError.InvalidDirEntry { .. }
+        | msi_installer.MsiError.DirCycle { .. }
+        | msi_installer.MsiError.InvalidStreamName
+        | msi_installer.MsiError.UnrecognizedPackageClsid
+        | msi_installer.MsiError.MissingSummaryInfo
+        | msi_installer.MsiError.InvalidPropertySet
+        | msi_installer.MsiError.UnsupportedPropertyType { .. }
+        | msi_installer.MsiError.InvalidSummaryFormatId
+        | msi_installer.MsiError.MissingStringPool
+        | msi_installer.MsiError.MissingStringData
+        | msi_installer.MsiError.UnknownCodePage { .. }
+        | msi_installer.MsiError.InvalidStringRef { .. }
+        | msi_installer.MsiError.CorruptStringPool
+        | msi_installer.MsiError.InvalidColumnBitfield { .. }
+        | msi_installer.MsiError.DuplicateTable
+        | msi_installer.MsiError.DuplicateColumn
+        | msi_installer.MsiError.UnknownTableInColumns
+        | msi_installer.MsiError.IncompleteColumns
+        | msi_installer.MsiError.TooManyRows { .. }
+        | msi_installer.MsiError.RowDataTruncated { .. }
+        | msi_installer.MsiError.InvalidTableName
+        | msi_installer.MsiError.InvalidColumnName
+        | msi_installer.MsiError.InvalidValueType { .. }
+        | msi_installer.MsiError.InvalidIntRange { .. }
+        | msi_installer.MsiError.DuplicatePrimaryKey
+        | msi_installer.MsiError.BufferTooSmall { .. }
+        | msi_installer.MsiError.StreamNotFound
+        | msi_installer.MsiError.TableNotFound
+        | msi_installer.MsiError.InvalidUtf8
+        | msi_installer.MsiError.InvalidWriterInput
+        | msi_installer.MsiError.LimitsExceeded => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_msi" {
+    let w: msi_installer.MsiWriter = msi_installer.MsiWriter.new(.Installer)
+    w.summary.title = .Some("Installation Database")
+    w.summary.subject = .Some("Smoke App")
+    w.summary.author = .Some("Blood-Libs")
+    w.summary.comments = .Some("Bench smoke test")
+    w.summary.creating_application = .Some("Blood-Libs MSI Builder 1.0")
+    w.summary.set_arch_and_languages("x64", [1033u16])?
+    w.summary.page_count = .Some(500i32)
+    w.summary.word_count = .Some(2i32)
+
+    w.create_table("Property", [
+        msi_installer.Column.with_flags("Property", .Str { max_len: 72u16 }, msi_installer.ColumnFlags.pk()),
+        msi_installer.Column.with_flags("Value", .Str { max_len: 0u16 }, msi_installer.ColumnFlags.localizable()),
+    ])?
+    w.insert_row("Property", [.Str { value: "ProductName" }, .Str { value: "Smoke App" }])?
+
+    w.create_table("Registry", [
+        msi_installer.Column.with_flags("Registry", .Str { max_len: 72u16 }, msi_installer.ColumnFlags.pk()),
+        msi_installer.Column.with_flags("Root", .Int16, msi_installer.ColumnFlags.none()),
+        msi_installer.Column.with_flags("Value", .Int32, msi_installer.ColumnFlags.nullable()),
+    ])?
+    w.insert_row("Registry", [.Str { value: "R1" }, .Int { value: -1i32 }, .Int { value: 42_000i32 }])?
+    w.insert_row("Registry", [.Str { value: "R2" }, .Int { value: 2i32 }, .Null])?
+
+    w.add_stream("Icon.App.ico", [1u8, 2u8, 3u8, 4u8, 5u8])?
+    let img: Vec<u8> = w.build()?
+
+    let cs: u64 = zero_alloc_one_call(img.view_of())
+    assert cs != REJECTED
+    assert run_kernel(img.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

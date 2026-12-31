@@ -1,0 +1,177 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, bs: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = bs.len()
+    while i < n {
+        h = (h ^ bs[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { fstab_table.FstabError } {
+    if data.is_empty() || !std.bytes.is_valid_utf8(data) {
+        return REJECTED
+    }
+
+    let opts: fstab_table.ParseOptions = fstab_table.ParseOptions {
+        allow_optional_freq_passno: true,
+        allow_optional_options: true,
+        require_absolute_mountpoint: true,
+        reject_trailing_fields: false,
+        strict_options: true,
+        validate_utf8: false,
+    }
+    let it: fstab_table.FstabLineIter = fstab_table.FstabLineIter.with_options(opts)
+    let scratch: [u8; 512] = [0u8; 512]
+
+    let h: u64 = FNV_OFFSET
+    let entry_count: u64 = 0u64
+
+    loop {
+        let .Some(entry) = it.next_entry(data)? else { break }
+        entry_count += 1u64
+
+        // 1. fs_spec
+        if !entry.spec_has_escape {
+            let s: [u8] = entry.spec_slice(data)
+            h = mix(h, s.len())
+            h = fold_bytes(h, s)
+        } else {
+            let sn: u64 = fstab_table.unescape_field_into(entry.spec_slice(data), mut scratch)?
+            h = mix(h, sn)
+            h = fold_bytes(h, scratch[0u64..sn])
+        }
+
+        // 2. fs_file / mountpoint
+        if !entry.mountpoint_has_escape {
+            let mp: [u8] = entry.mountpoint_slice(data)
+            h = mix(h, mp.len())
+            h = fold_bytes(h, mp)
+        } else {
+            let mn: u64 = fstab_table.unescape_field_into(entry.mountpoint_slice(data), mut scratch)?
+            h = mix(h, mn)
+            h = fold_bytes(h, scratch[0u64..mn])
+        }
+
+        // 3. fs_vfstype
+        let vt: [u8] = entry.vfs_type_slice(data)
+        h = mix(h, vt.len())
+        h = fold_bytes(h, vt)
+
+        // 4. fs_mntops
+        let oit: fstab_table.MountOptionIter = entry.options_iter()
+        let opt_count: u64 = 0u64
+        loop {
+            let .Some(opt) = oit.next(data) else { break }
+            opt_count += 1u64
+            if !opt.has_escape {
+                let kb: [u8] = opt.key_slice(data)
+                h = mix(h, kb.len())
+                h = fold_bytes(h, kb)
+                if opt.has_value {
+                    let vb: [u8] = opt.value_slice(data)
+                    h = mix(h, 1u64)
+                    h = mix(h, vb.len())
+                    h = fold_bytes(h, vb)
+                } else {
+                    h = mix(h, 0u64)
+                }
+            } else {
+                let dn: u64 = fstab_table.unescape_field_into(opt.raw_slice(data), mut scratch)?
+                let eq: u64 = std.bytes.find_byte(scratch, 0u64, dn, 0x3Du8)
+                if eq < dn {
+                    h = mix(h, eq)
+                    h = fold_bytes(h, scratch[0u64..eq])
+                    let vs: u64 = eq + 1u64
+                    let ve: u64 = dn
+                    if ve >= vs + 2u64 {
+                        let c0: u8 = scratch[vs]
+                        let c1: u8 = scratch[ve - 1u64]
+                        if (c0 == 0x22u8 && c1 == 0x22u8) || (c0 == 0x27u8 && c1 == 0x27u8) {
+                            vs += 1u64
+                            ve -= 1u64
+                        }
+                    }
+                    let vlen: u64 = ve - vs
+                    h = mix(h, 1u64)
+                    h = mix(h, vlen)
+                    h = fold_bytes(h, scratch[vs..ve])
+                } else {
+                    h = mix(h, dn)
+                    h = fold_bytes(h, scratch[0u64..dn])
+                    h = mix(h, 0u64)
+                }
+            }
+        }
+        h = mix(h, opt_count)
+
+        // 5. fs_freq & 6. fs_passno
+        h = mix(h, entry.dump_freq.to_u64())
+        h = mix(h, entry.passno.to_u64())
+    }
+
+    h = mix(h, entry_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        fstab_table.FstabError.MissingSpec { .. }
+        | fstab_table.FstabError.MissingMountPoint { .. }
+        | fstab_table.FstabError.MissingVfsType { .. }
+        | fstab_table.FstabError.MissingMountOptions { .. }
+        | fstab_table.FstabError.InvalidMountPoint { .. }
+        | fstab_table.FstabError.InvalidDumpFreq { .. }
+        | fstab_table.FstabError.InvalidPassNo { .. }
+        | fstab_table.FstabError.InvalidOption { .. }
+        | fstab_table.FstabError.TrailingFields { .. }
+        | fstab_table.FstabError.InvalidUtf8 { .. }
+        | fstab_table.FstabError.BufferTooSmall { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_fstab_table" {
+    let sample: str = "# /etc/fstab sample\nUUID=378f3c86-b21a-4172-832d-e2b3d4bc7511 / ext4 rw,noatime,errors=remount-ro 0 1\nLABEL=My\\040Data /mnt/my\\040data xfs defaults,inode64 0 2\nnfs01.example.internal:/exports/a /mnt/nfs nfs4 rw,hard,_netdev\ntmpfs /tmp tmpfs rw,context=\"a,b\",size=4G 0 0\n"
+    let cs: u64 = zero_alloc_one_call(sample)
+    assert cs != REJECTED
+    assert run_kernel(sample, 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

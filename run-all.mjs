@@ -244,6 +244,15 @@ const ALL_SLUGS = [
   '226-java-properties',
   '227-gettext-po-mo',
   '228-cyclonedx-sbom',
+  '229-sarif-report',
+  '230-msi-installer',
+  '231-docx-ooxml',
+  '232-git-conventional',
+  '233-har-archive',
+  '234-fstab-table',
+  '235-codeowners',
+  '236-ods-spreadsheet',
+  '237-opml-outline',
 ];
 
 const P = 0x100000001b3n;

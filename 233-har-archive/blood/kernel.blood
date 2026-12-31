@@ -1,0 +1,66 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { har_archive.HarError } {
+    if data.is_empty() {
+        fail har_archive.HarError.EmptyInput
+    }
+    let h: u64 = har_archive.fold_har_stream(data)?
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        har_archive.HarError.EmptyInput
+        | har_archive.HarError.InvalidUtf8 { .. }
+        | har_archive.HarError.UnexpectedEof { .. }
+        | har_archive.HarError.InvalidJson { .. }
+        | har_archive.HarError.InvalidEscape { .. }
+        | har_archive.HarError.InvalidNumber { .. }
+        | har_archive.HarError.TrailingData { .. }
+        | har_archive.HarError.DepthLimitExceeded { .. }
+        | har_archive.HarError.StringLimitExceeded { .. }
+        | har_archive.HarError.ArrayLimitExceeded { .. }
+        | har_archive.HarError.MissingLog
+        | har_archive.HarError.MissingVersion
+        | har_archive.HarError.UnsupportedVersion { .. }
+        | har_archive.HarError.MissingRequiredField { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+pub fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_har_archive" {
+    let sample: str = r#"{"log":{"version":"1.2","creator":{"name":"ExampleDevTools","version":"1.0"},"pages":[{"startedDateTime":"2026-04-16T14:00:00.000Z","id":"page_0","title":"Home","pageTimings":{"onContentLoad":412.25,"onLoad":890.5}}],"entries":[{"pageref":"page_0","startedDateTime":"2026-04-16T14:00:00.125Z","time":42.5,"request":{"method":"POST","url":"https://api.example.test/v1/items?page=1","httpVersion":"HTTP/2.0","cookies":[{"name":"sid","value":"abc"}],"headers":[{"name":"Accept","value":"application/json"}],"queryString":[{"name":"page","value":"1"}],"postData":{"mimeType":"application/json","text":"{\"id\":1}"},"headersSize":128,"bodySize":8},"response":{"status":200,"statusText":"OK","httpVersion":"HTTP/2.0","cookies":[{"name":"tr","value":"1"}],"headers":[{"name":"Content-Type","value":"application/json"}],"content":{"size":11,"mimeType":"application/json","text":"{\"ok\":true}"},"redirectURL":"","headersSize":160,"bodySize":11},"cache":{},"timings":{"blocked":1.25,"dns":2.5,"connect":8.0,"send":0.75,"wait":25.0,"receive":5.0,"ssl":5.0}}]}}"#
+    let raw: [u8] = sample
+    let cs: u64 = zero_alloc_one_call(raw)
+    assert cs != REJECTED
+    assert run_kernel(raw, 0u32, 1u32) == cs
+    let dom: har_archive.Har = har_archive.parse_bytes(raw)?
+    let dom_cs: u64 = har_archive.digest_har(dom)
+    assert (if dom_cs == REJECTED { dom_cs ^ 1u64 } else { dom_cs }) == cs
+    assert one_call([]) == REJECTED
+}

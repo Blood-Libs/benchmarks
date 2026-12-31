@@ -1,0 +1,76 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { sarif_report.SarifError } {
+    if data.is_empty() {
+        fail sarif_report.SarifError.EmptyInput
+    }
+    let summary: sarif_report.SarifSummary = sarif_report.scan_sarif_summary(data)?
+    if summary.runs == 0u64 || summary.results == 0u64 {
+        fail sarif_report.SarifError.EmptyInput
+    }
+    let h: u64 = summary.digest
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        sarif_report.SarifError.EmptyInput
+        | sarif_report.SarifError.UnexpectedEof { .. }
+        | sarif_report.SarifError.UnexpectedByte { .. }
+        | sarif_report.SarifError.ExpectedChar { .. }
+        | sarif_report.SarifError.ExpectedString { .. }
+        | sarif_report.SarifError.ExpectedObject { .. }
+        | sarif_report.SarifError.ExpectedArray { .. }
+        | sarif_report.SarifError.ExpectedNumber { .. }
+        | sarif_report.SarifError.ExpectedBool { .. }
+        | sarif_report.SarifError.InvalidEscape { .. }
+        | sarif_report.SarifError.InvalidUnicodeEscape { .. }
+        | sarif_report.SarifError.UnpairedSurrogate { .. }
+        | sarif_report.SarifError.ControlCharInString { .. }
+        | sarif_report.SarifError.InvalidUtf8 { .. }
+        | sarif_report.SarifError.InvalidNumber { .. }
+        | sarif_report.SarifError.InvalidLiteral { .. }
+        | sarif_report.SarifError.TrailingData { .. }
+        | sarif_report.SarifError.MissingRequiredField { .. }
+        | sarif_report.SarifError.InvalidEnumValue { .. }
+        | sarif_report.SarifError.UnsupportedVersion { .. }
+        | sarif_report.SarifError.DepthLimitExceeded { .. }
+        | sarif_report.SarifError.LimitExceeded { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+pub fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_sarif_report" {
+    let raw: [u8] = r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"StaticGuard","version":"3.8.2","rules":[{"id":"SG001","name":"SqlInjection","shortDescription":{"text":"Untrusted input"},"helpUri":"https://example.org/rules/SG001","properties":{"tags":["security","CWE-89"]}}]}},"results":[{"ruleId":"SG001","ruleIndex":0,"level":"error","kind":"fail","message":{"text":"Violation\n\tcafé"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"src/engine/parser.rs"},"region":{"startLine":12,"startColumn":4,"endLine":12,"endColumn":32,"snippet":{"text":"let x = 1;"}}}}],"partialFingerprints":{"h1":"abc","h2":"def"},"fixes":[{"description":{"text":"Fix"},"artifactChanges":[{"artifactLocation":{"uri":"src/engine/parser.rs"},"replacements":[{"deletedRegion":{"startLine":12,"startColumn":4,"endLine":12,"endColumn":32},"insertedContent":{"text":"let x = 2;"}}]}]}]}]}]}"#
+    let cs: u64 = zero_alloc_one_call(raw)
+    assert cs != REJECTED
+    assert run_kernel(raw, 0u32, 1u32) == cs
+    let dom: sarif_report.SarifLog = sarif_report.parse_bytes(raw)?
+    assert sarif_report.digest_log(dom) == cs
+    assert one_call([]) == REJECTED
+}

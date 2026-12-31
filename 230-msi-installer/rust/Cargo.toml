@@ -1,0 +1,28 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Microsoft Windows Installer (.msi / .msm / .msp) reader/writer (`mdsteele/rust-msi`, MIT,
+# 7.23M+ downloads on crates.io). Has no optional Cargo features; depends on `byteorder 1`,
+# `cfb 0.16`, `encoding_rs 0.8`, and `uuid 1`. Note: `cfb 0.16` unconditionally pulls in
+# `web-time 1.1` -> `wasm-bindgen`/`js-sys` on `wasm32-unknown-unknown`, which introduces
+# `__wbindgen_*` host imports on freestanding WASM32 (detected automatically by `run-all.mjs`
+# while the full Native x86_64 duel and Blood freestanding WASM32 run proceed normally).
+msi = "0.11.1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

@@ -1,0 +1,162 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, bs: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = bs.len()
+    while i < n {
+        h = (h ^ bs[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_slice(h0: u64, bs: [u8]) -> u64 {
+    let h: u64 = mix(h0, bs.len())
+    fold_bytes(h, bs)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_slice(h0: u64, opt: Option<[u8]>) -> u64 {
+    match opt {
+        .None => mix(h0, 0u64),
+        .Some(bs) => {
+            let h: u64 = mix(h0, 1u64)
+            fold_slice(h, bs)
+        },
+    }
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return REJECTED
+    }
+
+    let h: u64 = FNV_OFFSET
+    let valid_count: u64 = 0u64
+    let invalid_count: u64 = 0u64
+    let breaking_count: u64 = 0u64
+    let footer_count: u64 = 0u64
+
+    let pos: u64 = 0u64
+    while pos < n {
+        if n - pos < 4u64 {
+            return REJECTED
+        }
+        let msg_len: u64 = std.bytes.load_u32_le(data, pos).to_u64()
+        pos += 4u64
+        if n - pos < msg_len {
+            return REJECTED
+        }
+        let msg: [u8] = data[pos..pos + msg_len]
+        pos += msg_len
+
+        let parsed: Option<git_conventional.CommitView> = try {
+            .Some(git_conventional.parse_commit_view(msg)?)
+        } catch {
+            git_conventional.ParseError { .. } => .None,
+        }
+
+        match parsed {
+            .Some(v) => {
+                valid_count += 1u64
+                h = mix(h, 1u64)
+                h = fold_slice(h, v.commit_type(msg))
+                h = fold_opt_slice(h, v.scope(msg))
+                let brk: bool = v.is_breaking()
+                h = mix(h, if brk { 1u64 } else { 0u64 })
+                if brk {
+                    breaking_count += 1u64
+                }
+                h = fold_slice(h, v.description(msg))
+                h = fold_opt_slice(h, v.body(msg))
+                h = mix(h, v.footer_count())
+
+                let it: git_conventional.FooterIter = v.footers()
+                loop {
+                    let .Some(fv) = it.next(msg) else { break }
+                    footer_count += 1u64
+                    h = fold_slice(h, fv.token(msg))
+                    let sep_tag: u64 = match fv.separator {
+                        .ColonSpace => 1u64,
+                        .SpaceHash => 2u64,
+                    }
+                    h = mix(h, sep_tag)
+                    h = fold_slice(h, fv.value(msg))
+                }
+                h = fold_opt_slice(h, v.breaking_description(msg))
+            },
+            .None => {
+                invalid_count += 1u64
+                h = mix(h, 0u64)
+                h = mix(h, msg_len)
+            },
+        }
+    }
+
+    h = mix(h, valid_count)
+    h = mix(h, invalid_count)
+    h = mix(h, breaking_count)
+    h = mix(h, footer_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_git_conventional" {
+    let msgs: [str; 4] = [
+        "feat(parser)!: zero-copy commit view\n\nBody paragraph.\n\nBREAKING CHANGE: new view API\nRefs #42\n",
+        "Merge pull request #100 from feature/branch",
+        "fix(net): handle CRLF trailers\r\n\r\nReviewed-by: Ada <ada@example.org>\r\n",
+        "docs: simple header",
+    ]
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 4u64 {
+        b.push_u32_le(msgs[i].len().to_u32())
+        b.push_str(msgs[i])
+        i += 1u64
+    }
+    let stream: [u8] = b.view_of()
+    let cs: u64 = zero_alloc_one_call(stream)
+    assert cs != REJECTED
+    assert run_kernel(stream, 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

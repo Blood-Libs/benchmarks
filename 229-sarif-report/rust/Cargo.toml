@@ -1,0 +1,28 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# OASIS SARIF v2.1.0 codec (`psastras/sarif-rs`, MIT, 3.72M+ crates.io downloads).
+# `default-features = false` keeps only `serde`, `serde_json`, `strum`, and `thiserror`
+# with `BTreeMap` maps and zero OS/FS/clock/random calls -> compiles freestanding to
+# `wasm32-unknown-unknown` with 0 host imports.
+serde-sarif = { version = "0.8.0", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

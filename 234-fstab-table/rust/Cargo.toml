@@ -1,0 +1,30 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Note on upstream `fstab 0.4.0`: we studied `cholcombe973/fstab` (`fstab 0.4.0`, MIT, 1.09M+
+# downloads) as the primary reference, whose `FsTab::parse_entries` is private (`fn`, not `pub fn`)
+# and only exposes disk-backed `FsTab::get_entries(&self)`.
+# For in-memory zero-I/O native + freestanding `wasm32-unknown-unknown` (0 host imports) benchmarking,
+# we use `mount-fstab 0.1.1` (MIT, `#![forbid(unsafe_code)]`, full `fstab(5)` parser with public
+# `Fstab::parse_str(&str)`, comments `#`, blank lines, octal escapes, 4/5/6 fields, and structured
+# options). On `wasm32-unknown-unknown`, `tempfile 3`'s `rustix`/`getrandom` deps are cfg-gated out
+# and `write_atomic` is dead-code eliminated by fat LTO -> 0 host imports.
+mount-fstab = "0.1.1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
