@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official Rust MOBI / PalmDOC / PalmDB parser (`vv9k/mobi-rs`, MIT license, 742K+ downloads).
+# Default features = [] (optional `chrono`/`time` disabled), using only `encoding 0.2`,
+# `indexmap 1.6`, `thiserror 1`, and in-memory `std::io::Cursor<&[u8]>` — compiles cleanly
+# to native x86_64 and freestanding `wasm32-unknown-unknown` with 0 host imports.
+mobi = { version = "0.8.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

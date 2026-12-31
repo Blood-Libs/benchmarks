@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# RTF 1.9.1 lexer & document parser (`d0rianb/rtf-parser`, MIT, 435K+ downloads).
+# `default-features = false` disables optional `jsbindings` (`wasm-bindgen` + `tsify`),
+# leaving only `serde` — pure Rust with zero OS/FS/clock calls inside `RtfDocument::try_from`
+# so it compiles freestanding to `wasm32-unknown-unknown` with 0 host imports.
+rtf-parser = { version = "0.5.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

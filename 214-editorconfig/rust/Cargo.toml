@@ -1,0 +1,27 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# EditorConfig core parser, glob matcher, and property cascade (`TheDaemoness/ec4rs`,
+# Apache-2.0, 1.39M+ downloads). Pure Rust with `default-features = false` (zero external
+# crates, zero OS/FS/clock/network calls via `ConfigParser::new(Cursor::new(...))` +
+# `Section::apply_to` + `Properties::use_fallbacks()`) -> compiles freestanding to
+# `wasm32-unknown-unknown` with 0 host imports.
+ec4rs = { version = "1.2.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

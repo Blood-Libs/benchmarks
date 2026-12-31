@@ -1,0 +1,257 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+const MAX_WALK_DEPTH: u32 = 16u32
+
+@derive(Copy, Eq, Show)
+priv struct WalkStats {
+    pub dirs: u64
+    pub files: u64
+    pub total_file_bytes: u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn walk_dir(
+    view: ntfs_image.NtfsView,
+    dir_rec_slice: [u8],
+    dir_hdr: ntfs_image.MftRecordHeader,
+    depth: u32,
+    h0: u64,
+    mut name_buf: [u8],
+    mut scratch: [u8],
+    mut stats: WalkStats,
+) -> u64 fails { ntfs_image.NtfsError } {
+    if depth > MAX_WALK_DEPTH {
+        fail ntfs_image.NtfsError.BTreeDepthExceeded { depth }
+    }
+    let dir_idx: ntfs_image.DirIndexView = ntfs_image.find_dir_index(dir_rec_slice, dir_hdr)?
+    let it: ntfs_image.DirBTreeIter = ntfs_image.DirBTreeIter.new(view, dir_idx)
+    let node_buf: [u8; 4096] = [0u8; 4096]
+    let child_rec: [u8; 4096] = [0u8; 4096]
+    let rsz: u64 = view.boot.file_record_size.to_u64()
+    let h: u64 = h0
+
+    loop {
+        let .Some(item) = it.next(mut node_buf)? else { break }
+        let rec_num: u64 = item.file_ref.record_number
+        let name_len: u64 = item.name_utf8_into(mut name_buf)?
+
+        let child_hdr: ntfs_image.MftRecordHeader = view.read_mft_record_into(rec_num, mut child_rec)?
+        let is_dir: bool = child_hdr.is_directory()
+        if is_dir != item.is_directory() {
+            fail ntfs_image.NtfsError.InvalidIndexEntry { offset: rec_num }
+        }
+        let child_slice: [u8] = child_rec[0u64..rsz]
+        let std_info: ntfs_image.StandardInformation = ntfs_image.read_standard_info(child_slice, child_hdr)?
+
+        if is_dir {
+            h = mix(h, depth.to_u64())
+            h = mix(h, rec_num)
+            h = mix(h, name_len)
+            h = fold_bytes(h, name_buf[0u64..name_len])
+            h = mix(h, 1u64)
+            h = mix(h, 0u64)
+            h = mix(h, std_info.file_attributes.to_u64())
+            stats.dirs += 1u64
+            h = walk_dir(view, child_slice, child_hdr, depth + 1u32, h, mut name_buf, mut scratch, mut stats)?
+        } else {
+            let data_opt: Option<ntfs_image.AttributeView> = ntfs_image.find_unnamed_data_attr(child_slice, child_hdr)?
+            let dlen: u64 = if data_opt is .Some(da) { da.value_size() } else { 0u64 }
+
+            h = mix(h, depth.to_u64())
+            h = mix(h, rec_num)
+            h = mix(h, name_len)
+            h = fold_bytes(h, name_buf[0u64..name_len])
+            h = mix(h, 0u64)
+            h = mix(h, dlen)
+            h = mix(h, std_info.file_attributes.to_u64())
+
+            if data_opt is .Some(da) {
+                let pos: u64 = 0u64
+                while pos < dlen {
+                    let nread: u64 = view.read_attr_range_into(da, pos, mut scratch)?
+                    if nread == 0u64 {
+                        fail ntfs_image.NtfsError.Truncated { needed: dlen, available: pos }
+                    }
+                    h = fold_bytes(h, scratch[0u64..nread])
+                    pos += nread
+                }
+            }
+            stats.files += 1u64
+            stats.total_file_bytes += dlen
+        }
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { ntfs_image.NtfsError } {
+    let view: ntfs_image.NtfsView = ntfs_image.NtfsView.parse(data)?
+    let h: u64 = FNV_OFFSET
+    h = mix(h, view.boot.cluster_size.to_u64())
+    h = mix(h, view.boot.bytes_per_sector.to_u64())
+    h = mix(h, view.boot.file_record_size.to_u64())
+    h = mix(h, view.boot.volume_serial_number)
+
+    let vi: ntfs_image.VolumeInformationAttr = view.read_volume_info()?
+    h = mix(h, vi.major_version.to_u64())
+    h = mix(h, vi.minor_version.to_u64())
+    h = mix(h, vi.flags.to_u64())
+
+    let name_buf: [u8; 768] = [0u8; 768]
+    let vn_len: u64 = view.read_volume_name_into(mut name_buf)? ?? 0u64
+    h = mix(h, vn_len)
+    h = fold_bytes(h, name_buf[0u64..vn_len])
+
+    let root_rec: [u8; 4096] = [0u8; 4096]
+    let root_hdr: ntfs_image.MftRecordHeader = view.read_mft_record_into(ntfs_image.MFT_RECORD_ROOT_DIR, mut root_rec)?
+    let rsz: u64 = view.boot.file_record_size.to_u64()
+
+    let scratch: [u8; 1024] = [0u8; 1024]
+    let stats: WalkStats = WalkStats {
+        dirs: 0u64,
+        files: 0u64,
+        total_file_bytes: 0u64,
+    }
+    h = walk_dir(view, root_rec[0u64..rsz], root_hdr, 0u32, h, mut name_buf, mut scratch, mut stats)?
+    if stats.files == 0u64 {
+        fail ntfs_image.NtfsError.NotFound
+    }
+    h = mix(h, stats.dirs)
+    h = mix(h, stats.files)
+    h = mix(h, stats.total_file_bytes)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        ntfs_image.NtfsError.Truncated { .. }
+        | ntfs_image.NtfsError.IntegerOverflow
+        | ntfs_image.NtfsError.InvalidOemId
+        | ntfs_image.NtfsError.InvalidBootSignature { .. }
+        | ntfs_image.NtfsError.InvalidBytesPerSector { .. }
+        | ntfs_image.NtfsError.InvalidSectorsPerCluster { .. }
+        | ntfs_image.NtfsError.InvalidClusterSize { .. }
+        | ntfs_image.NtfsError.InvalidTotalSectors { .. }
+        | ntfs_image.NtfsError.InvalidMftLcn { .. }
+        | ntfs_image.NtfsError.InvalidRecordSize { .. }
+        | ntfs_image.NtfsError.InvalidRecordMagic { .. }
+        | ntfs_image.NtfsError.RecordNotInUse { .. }
+        | ntfs_image.NtfsError.InvalidRecordSizes { .. }
+        | ntfs_image.NtfsError.InvalidFirstAttrOffset { .. }
+        | ntfs_image.NtfsError.InvalidUsaBounds { .. }
+        | ntfs_image.NtfsError.UsaMismatch { .. }
+        | ntfs_image.NtfsError.MftRecordOutOfBounds { .. }
+        | ntfs_image.NtfsError.InvalidAttributeHeader { .. }
+        | ntfs_image.NtfsError.InvalidAttributeName { .. }
+        | ntfs_image.NtfsError.InvalidResidentBounds { .. }
+        | ntfs_image.NtfsError.InvalidNonResidentHeader { .. }
+        | ntfs_image.NtfsError.InvalidDataRunHeader { .. }
+        | ntfs_image.NtfsError.InvalidDataRunLcn { .. }
+        | ntfs_image.NtfsError.AttributeNotFound { .. }
+        | ntfs_image.NtfsError.UnexpectedResidency { .. }
+        | ntfs_image.NtfsError.InvalidStructuredValue { .. }
+        | ntfs_image.NtfsError.InvalidFileNamespace { .. }
+        | ntfs_image.NtfsError.InvalidIndexNode { .. }
+        | ntfs_image.NtfsError.InvalidIndexEntry { .. }
+        | ntfs_image.NtfsError.InvalidIndexVcn { .. }
+        | ntfs_image.NtfsError.MissingIndexAllocation
+        | ntfs_image.NtfsError.BTreeDepthExceeded { .. }
+        | ntfs_image.NtfsError.NotADirectory
+        | ntfs_image.NtfsError.IsADirectory
+        | ntfs_image.NtfsError.NotFound
+        | ntfs_image.NtfsError.InvalidPath
+        | ntfs_image.NtfsError.Lznt1InvalidSignature { .. }
+        | ntfs_image.NtfsError.Lznt1CorruptChunk { .. }
+        | ntfs_image.NtfsError.Lznt1InvalidBackref { .. }
+        | ntfs_image.NtfsError.DecompressedLimitExceeded { .. }
+        | ntfs_image.NtfsError.UnsupportedStreamFlags { .. }
+        | ntfs_image.NtfsError.BufferTooSmall { .. }
+        | ntfs_image.NtfsError.InvalidWriterInput => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_ntfs" {
+    let cfg: ntfs_image.NtfsWriterConfig = ntfs_image.NtfsWriterConfig.default_ntfs()
+    cfg.index_block_size = 2048u32
+    let w: ntfs_image.NtfsImageWriter = ntfs_image.NtfsImageWriter.new(cfg)?
+    let _ = w.add_dir("/docs")?
+    let _ = w.add_dir_with_options("/packages", 0u32, true, ntfs_image.DEFAULT_NTFS_FILETIME)?
+    let _ = w.add_file("/docs/readme.txt", "hello ntfs bench\n")?
+
+    let mr_buf: Vec<u8> = Vec.with_capacity<u8>(3200u64)
+    let i: u64 = 0u64
+    while i < 3200u64 {
+        mr_buf.push(((i * 19u64 + 7u64) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    let _ = w.add_file_with_options(
+        "/packages/multi.bin",
+        mr_buf.view_of(),
+        ntfs_image.FILE_ATTR_ARCHIVE,
+        .MultiRun,
+        ntfs_image.DEFAULT_NTFS_FILETIME,
+    )?
+    let segs: Vec<ntfs_image.NtfsSparseSegment> = [
+        ntfs_image.NtfsSparseSegment {
+            vcn: 1u64,
+            data: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8],
+        },
+    ]
+    let _ = w.add_sparse_file(
+        "/packages/sparse.dat",
+        3072u64,
+        move segs,
+        ntfs_image.FILE_ATTR_ARCHIVE,
+        ntfs_image.DEFAULT_NTFS_FILETIME,
+    )?
+    let img: Vec<u8> = w.build()?
+
+    let cs: u64 = zero_alloc_one_call(img.view_of())
+    assert cs != REJECTED
+    assert run_kernel(img.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

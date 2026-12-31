@@ -1,0 +1,327 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+const TAG_DOC: u64 = 0x10u64
+const TAG_FONT: u64 = 0x21u64
+const TAG_COLOR: u64 = 0x22u64
+const TAG_BLOCK: u64 = 0x31u64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_utf8_char(h0: u64, ch: rtf_doc.Utf8Char) -> u64 {
+    let h: u64 = h0
+    if ch.len >= 1u8 { h = (h ^ ch.b0.to_u64()) * FNV_PRIME }
+    if ch.len >= 2u8 { h = (h ^ ch.b1.to_u64()) * FNV_PRIME }
+    if ch.len >= 3u8 { h = (h ^ ch.b2.to_u64()) * FNV_PRIME }
+    if ch.len >= 4u8 { h = (h ^ ch.b3.to_u64()) * FNV_PRIME }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_painter(h0: u64, p: rtf_doc.Painter) -> u64 {
+    let h: u64 = mix(h0, p.font_ref.to_u64())
+    h = mix(h, p.font_size.to_u64())
+    h = mix(h, p.color_ref.to_u64())
+    let flags: u64 = (if p.bold { 1u64 } else { 0u64 })
+        | (if p.italic { 2u64 } else { 0u64 })
+        | (if p.underline { 4u64 } else { 0u64 })
+        | (if p.strike { 8u64 } else { 0u64 })
+        | (if p.superscript { 16u64 } else { 0u64 })
+        | (if p.subscript { 32u64 } else { 0u64 })
+        | (if p.smallcaps { 64u64 } else { 0u64 })
+    mix(h, flags)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_paragraph(h0: u64, para: rtf_doc.Paragraph) -> u64 {
+    let h: u64 = mix(h0, para.alignment.code().to_u64())
+    h = mix(h, para.spacing.before.to_u32().to_u64())
+    h = mix(h, para.spacing.after.to_u32().to_u64())
+    h = match para.spacing.between_line {
+        .Auto => mix(h, 0u64),
+        .Value { twips } => mix(mix(h, 1u64), twips.to_u32().to_u64()),
+        .Invalid => mix(h, 2u64),
+    }
+    mix(h, para.tab_width.to_u32().to_u64())
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], pos: u64) -> u64 {
+    data[pos].to_u64()
+        | (data[pos + 1u64].to_u64() << 8u64)
+        | (data[pos + 2u64].to_u64() << 16u64)
+        | (data[pos + 3u64].to_u64() << 24u64)
+}
+
+@overflow(wrap)
+priv fn fold_one_doc(doc_bytes: [u8]) -> (u64, u64, u64) fails { rtf_doc.RtfError, std.Malformed } {
+    if doc_bytes.is_empty() {
+        fail rtf_doc.RtfError.EmptyInput
+    }
+    std.bytes.validate_utf8(doc_bytes)?
+
+    let opts: rtf_doc.ParseOptions = rtf_doc.ParseOptions.rtf_parser_compat()
+    let stream: rtf_doc.RtfDocStream = rtf_doc.RtfDocStream.with_options(doc_bytes, opts)
+
+    let charset_code: u64 = 0u64
+    let ansicpg: u64 = 0u64
+
+    let font_cnt: u64 = 0u64
+    let font_sum: u64 = 0u64
+    let font_xor: u64 = 0u64
+
+    let col_cnt: u64 = 0u64
+    let col_sum: u64 = 0u64
+    let col_xor: u64 = 0u64
+
+    let h_body: u64 = FNV_OFFSET
+    let block_count: u64 = 0u64
+    let total_text_bytes: u64 = 0u64
+
+    let has_open_block: bool = false
+    let active_painter: rtf_doc.Painter = rtf_doc.Painter.with_defaults(0u16, rtf_doc.RTF_PARSER_DEFAULT_FONT_SIZE)
+    let active_para: rtf_doc.Paragraph = rtf_doc.Paragraph.default()
+    let active_gen: u64 = 0u64
+    let active_text_len: u64 = 0u64
+
+    loop {
+        let .Some(ev) = stream.next(doc_bytes)? else { break }
+        match ev {
+            .Charset { charset } => {
+                charset_code = charset.code().to_u64()
+            },
+            .AnsiCpg { code_page } => {
+                ansicpg = code_page.to_u64()
+            },
+            .Deff { .. } => {},
+            .Font { id, family, name, .. } => {
+                let nb: [u8] = name.slice(doc_bytes)
+                let fh: u64 = mix(mix(mix(FNV_OFFSET, TAG_FONT), id.to_u64()), family.code().to_u64())
+                fh = fold_bytes(fh, nb)
+                fh = mix(fh, nb.len())
+                fh = mix(fh, fh >> 32u64)
+                font_sum = font_sum + fh
+                font_xor = font_xor ^ fh
+                font_cnt += 1u64
+            },
+            .Color { id, color } => {
+                if !color.is_auto {
+                    let ch: u64 = mix(
+                        mix(
+                            mix(
+                                mix(mix(FNV_OFFSET, TAG_COLOR), id.to_u64()),
+                                color.red.to_u64(),
+                            ),
+                            color.green.to_u64(),
+                        ),
+                        color.blue.to_u64(),
+                    )
+                    ch = mix(ch, ch >> 32u64)
+                    col_sum = col_sum + ch
+                    col_xor = col_xor ^ ch
+                    col_cnt += 1u64
+                }
+            },
+            .TextSpan { span } => {
+                let raw: [u8] = span.slice(doc_bytes)
+                let slen: u64 = raw.len()
+                if slen > 0u64 {
+                    let sg: u64 = stream.style_gen()
+                    if !has_open_block {
+                        active_painter = stream.current_painter()
+                        active_para = stream.current_paragraph()
+                        active_gen = sg
+                        active_text_len = 0u64
+                        has_open_block = true
+                        h_body = mix(h_body, TAG_BLOCK)
+                        h_body = fold_painter(h_body, active_painter)
+                        h_body = fold_paragraph(h_body, active_para)
+                    } else if sg != active_gen {
+                        let cp: rtf_doc.Painter = stream.current_painter()
+                        let cpara: rtf_doc.Paragraph = stream.current_paragraph()
+                        active_gen = sg
+                        if cp != active_painter || cpara != active_para {
+                            h_body = mix(h_body, active_text_len)
+                            block_count += 1u64
+                            active_painter = cp
+                            active_para = cpara
+                            active_text_len = 0u64
+                            h_body = mix(h_body, TAG_BLOCK)
+                            h_body = fold_painter(h_body, active_painter)
+                            h_body = fold_paragraph(h_body, active_para)
+                        }
+                    }
+                    h_body = fold_bytes(h_body, raw)
+                    active_text_len += slen
+                    total_text_bytes += slen
+                }
+            },
+            .TextChar { ch } => {
+                let clen: u64 = ch.len.to_u64()
+                if clen > 0u64 {
+                    let sg: u64 = stream.style_gen()
+                    if !has_open_block {
+                        active_painter = stream.current_painter()
+                        active_para = stream.current_paragraph()
+                        active_gen = sg
+                        active_text_len = 0u64
+                        has_open_block = true
+                        h_body = mix(h_body, TAG_BLOCK)
+                        h_body = fold_painter(h_body, active_painter)
+                        h_body = fold_paragraph(h_body, active_para)
+                    } else if sg != active_gen {
+                        let cp: rtf_doc.Painter = stream.current_painter()
+                        let cpara: rtf_doc.Paragraph = stream.current_paragraph()
+                        active_gen = sg
+                        if cp != active_painter || cpara != active_para {
+                            h_body = mix(h_body, active_text_len)
+                            block_count += 1u64
+                            active_painter = cp
+                            active_para = cpara
+                            active_text_len = 0u64
+                            h_body = mix(h_body, TAG_BLOCK)
+                            h_body = fold_painter(h_body, active_painter)
+                            h_body = fold_paragraph(h_body, active_para)
+                        }
+                    }
+                    h_body = fold_utf8_char(h_body, ch)
+                    active_text_len += clen
+                    total_text_bytes += clen
+                }
+            },
+        }
+    }
+
+    if has_open_block {
+        h_body = mix(h_body, active_text_len)
+        block_count += 1u64
+    }
+    if block_count == 0u64 {
+        fail rtf_doc.RtfError.EmptyInput
+    }
+
+    let hd: u64 = mix(FNV_OFFSET, TAG_DOC)
+    hd = mix(hd, charset_code)
+    hd = mix(hd, ansicpg)
+    hd = mix(mix(mix(hd, font_cnt), font_sum), font_xor)
+    hd = mix(mix(mix(hd, col_cnt), col_sum), col_xor)
+    hd = mix(hd, h_body)
+    hd = mix(hd, block_count)
+    hd = mix(hd, total_text_bytes)
+    (hd, block_count, total_text_bytes)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { rtf_doc.RtfError, std.Malformed } {
+    let n: u64 = data.len()
+    if n < 5u64 {
+        fail rtf_doc.RtfError.EmptyInput
+    }
+    let pos: u64 = 0u64
+    let h_all: u64 = FNV_OFFSET
+    let doc_count: u64 = 0u64
+    let all_blocks: u64 = 0u64
+    let all_bytes: u64 = 0u64
+
+    while pos < n {
+        if pos + 4u64 > n {
+            fail rtf_doc.RtfError.InvalidRtfHeader { offset: pos }
+        }
+        let doc_len: u64 = read_u32_le(data, pos)
+        pos += 4u64
+        if doc_len == 0u64 || pos + doc_len > n {
+            fail rtf_doc.RtfError.InvalidRtfHeader { offset: pos }
+        }
+        let (hd, bc, tb) = fold_one_doc(data[pos..(pos + doc_len)])?
+        h_all = mix(h_all, hd)
+        doc_count += 1u64
+        all_blocks += bc
+        all_bytes += tb
+        pos += doc_len
+    }
+
+    if doc_count == 0u64 {
+        fail rtf_doc.RtfError.EmptyInput
+    }
+    let h: u64 = mix(mix(mix(h_all, doc_count), all_blocks), all_bytes)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        rtf_doc.RtfError.EmptyInput
+        | rtf_doc.RtfError.ExpectedOpenGroup { .. }
+        | rtf_doc.RtfError.ExpectedCloseGroup { .. }
+        | rtf_doc.RtfError.UnbalancedGroups { .. }
+        | rtf_doc.RtfError.GroupDepthExceeded { .. }
+        | rtf_doc.RtfError.InvalidControlWord { .. }
+        | rtf_doc.RtfError.InvalidParameter { .. }
+        | rtf_doc.RtfError.InvalidHexEscape { .. }
+        | rtf_doc.RtfError.InvalidUnicodeEscape { .. }
+        | rtf_doc.RtfError.InvalidFontId { .. }
+        | rtf_doc.RtfError.InvalidColorComponent { .. }
+        | rtf_doc.RtfError.InvalidUtf8 { .. }
+        | rtf_doc.RtfError.InvalidRtfHeader { .. }
+        | rtf_doc.RtfError.BufferTooSmall { .. }
+        | std.Malformed { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+pub fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_rtf_doc" {
+    let doc: str = r"{\rtf1\ansi\ansicpg1252\deff0\uc0{\fonttbl{\f0\fswiss\fcharset0 Helvetica;}{\f1\froman\fcharset0 Georgia;}}{\colortbl;\red0\green0\blue0;\red30\green64\blue175;}{\*\generator Smoke;}\pard\ql\f0\fs24\cf1 Hello {\b\cf2 world}\emdash caf\'e9\tab 42\line Next\par}"
+    let raw: [u8] = doc
+    let framed: std.bytes.Bytes = std.bytes.Bytes.new()
+    framed.push_u32_le(raw.len().to_u32())
+    framed.push_bytes(raw)
+
+    let cs: u64 = zero_alloc_one_call(framed.view_of())
+    assert cs != REJECTED
+    assert run_kernel(framed.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

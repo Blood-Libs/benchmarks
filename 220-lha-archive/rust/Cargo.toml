@@ -1,0 +1,25 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official upstream pure-Rust LHA/LZH codec (`royaltm/rust-delharc`, crate `delharc` 0.8.1, MIT OR Apache-2.0).
+# `default-features = false` keeps `#![no_std]` + `alloc` pure-Rust `-lh0-`/`-lhd-`/`-lh4-`/`-lh5-`/`-lh6-`/`-lh7-`
+# with zero OS/clock/tz dependencies (`chrono` stays `default-features = false`), guaranteeing 0 WASM32 host imports.
+delharc = { version = "0.8.1", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

@@ -1,0 +1,27 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Low-level Microsoft NTFS parser (`ColinFinck/ntfs`, MIT OR Apache-2.0, 574K+ downloads).
+# `default-features = false` enables `#![no_std]` + `alloc` with `binrw::io::{Read, Seek}`
+# (zero std/OS/clock/RNG syscalls -> compiles freestanding to `wasm32-unknown-unknown`
+# with 0 host imports).
+ntfs = { version = "0.4.0", default-features = false }
+binrw = { version = "0.11", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

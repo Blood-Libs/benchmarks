@@ -1,0 +1,346 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_slice(h0: u64, b: [u8]) -> u64 {
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_slice(h0: u64, opt: Option<[u8]>) -> u64 {
+    match opt {
+        .Some(b) => fold_slice(mix(h0, 1u64), b),
+        .None => mix(h0, 0u64),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_time(h0: u64, t: kerberos_wire.KerberosTime) -> u64 {
+    let packed: u64 = t.year.to_u64() * 10_000_000_000u64
+        + t.month.to_u64() * 100_000_000u64
+        + t.day.to_u64() * 1_000_000u64
+        + t.hour.to_u64() * 10_000u64
+        + t.minute.to_u64() * 100u64
+        + t.second.to_u64()
+    mix(h0, packed)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_time(h0: u64, opt: Option<kerberos_wire.KerberosTime>) -> u64 {
+    match opt {
+        .Some(t) => fold_time(mix(h0, 1u64), t),
+        .None => mix(h0, 0u64),
+    }
+}
+
+@overflow(wrap)
+priv fn fold_principal(h0: u64, p: kerberos_wire.PrincipalNameView) -> u64 fails { kerberos_wire.KrbWireError } {
+    let h: u64 = mix(h0, p.name_type.to_i32().to_u32().to_u64())
+    let it: kerberos_wire.PrincipalNameIter = p.components()
+    let count: u64 = 0u64
+    loop {
+        let .Some(comp) = it.next()? else { break }
+        h = fold_slice(h, comp)
+        count += 1u64
+    }
+    mix(h, count)
+}
+
+@overflow(wrap)
+priv fn fold_opt_principal(h0: u64, opt: Option<kerberos_wire.PrincipalNameView>) -> u64 fails { kerberos_wire.KrbWireError } {
+    match opt {
+        .Some(p) => fold_principal(mix(h0, 1u64), p)?,
+        .None => mix(h0, 0u64),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_enc_data(h0: u64, ed: kerberos_wire.EncryptedDataView) -> u64 {
+    let h: u64 = mix(h0, ed.etype.to_u32().to_u64())
+    h = match ed.kvno {
+        .Some(kv) => mix(mix(h, 1u64), kv.to_u64()),
+        .None => mix(h, 0u64),
+    }
+    fold_slice(h, ed.cipher)
+}
+
+@overflow(wrap)
+priv fn fold_ticket(h0: u64, tkt: kerberos_wire.TicketView) -> u64 fails { kerberos_wire.KrbWireError } {
+    let h: u64 = mix(h0, tkt.tkt_vno.to_u32().to_u64())
+    h = fold_slice(h, tkt.realm)
+    h = fold_principal(h, tkt.sname)?
+    fold_enc_data(h, tkt.enc_part)
+}
+
+@overflow(wrap)
+priv fn fold_padata(h0: u64, mut it: kerberos_wire.PaDataIter) -> u64 fails { kerberos_wire.KrbWireError } {
+    let h: u64 = h0
+    let count: u64 = 0u64
+    loop {
+        let .Some(pa) = it.next()? else { break }
+        h = mix(h, pa.padata_type.to_u32().to_u64())
+        h = fold_slice(h, pa.padata_value)
+        count += 1u64
+    }
+    mix(h, count)
+}
+
+@overflow(wrap)
+priv fn fold_kdc_req(h0: u64, req: kerberos_wire.KdcReqView) -> u64 fails { kerberos_wire.KrbWireError } {
+    let h: u64 = mix(h0, req.pvno.to_u32().to_u64())
+    h = mix(h, req.msg_type.to_u32().to_u64())
+    let pit: kerberos_wire.PaDataIter = req.padata()
+    h = fold_padata(h, mut pit)?
+
+    h = mix(h, req.req_body.kdc_options.raw.to_u64())
+    h = fold_opt_principal(h, req.req_body.cname)?
+    h = fold_slice(h, req.req_body.realm)
+    h = fold_opt_principal(h, req.req_body.sname)?
+    h = fold_opt_time(h, req.req_body.from)
+    h = fold_time(h, req.req_body.till)
+    h = fold_opt_time(h, req.req_body.rtime)
+    h = mix(h, req.req_body.nonce.to_u64())
+
+    let eit: kerberos_wire.EtypeIter = req.req_body.etypes()
+    let ec: u64 = 0u64
+    loop {
+        let .Some(et) = eit.next()? else { break }
+        h = mix(h, et.to_u32().to_u64())
+        ec += 1u64
+    }
+    h = mix(h, ec)
+
+    let ait: kerberos_wire.HostAddressIter = req.req_body.addresses()
+    let ac: u64 = 0u64
+    loop {
+        let .Some(a) = ait.next()? else { break }
+        h = mix(h, a.addr_type.to_u32().to_u64())
+        h = fold_slice(h, a.address)
+        ac += 1u64
+    }
+    h = mix(h, ac)
+
+    h = match req.req_body.enc_authorization_data {
+        .Some(ed) => fold_enc_data(mix(h, 1u64), ed),
+        .None => mix(h, 0u64),
+    }
+
+    let tit: kerberos_wire.TicketIter = req.req_body.additional_tickets()
+    let tc: u64 = 0u64
+    loop {
+        let .Some(tv) = tit.next()? else { break }
+        h = fold_ticket(h, tv)?
+        tc += 1u64
+    }
+    mix(h, tc)
+}
+
+@overflow(wrap)
+priv fn fold_kdc_rep(h0: u64, rep: kerberos_wire.KdcRepView) -> u64 fails { kerberos_wire.KrbWireError } {
+    let h: u64 = mix(h0, rep.pvno.to_u32().to_u64())
+    h = mix(h, rep.msg_type.to_u32().to_u64())
+    let pit: kerberos_wire.PaDataIter = rep.padata()
+    h = fold_padata(h, mut pit)?
+    h = fold_slice(h, rep.crealm)
+    h = fold_principal(h, rep.cname)?
+    h = fold_ticket(h, rep.ticket)?
+    fold_enc_data(h, rep.enc_part)
+}
+
+@overflow(wrap)
+priv fn fold_ap_req(h0: u64, req: kerberos_wire.ApReqView) -> u64 fails { kerberos_wire.KrbWireError } {
+    let h: u64 = mix(h0, req.pvno.to_u32().to_u64())
+    h = mix(h, req.msg_type.to_u32().to_u64())
+    h = mix(h, req.ap_options.raw.to_u64())
+    h = fold_ticket(h, req.ticket)?
+    fold_enc_data(h, req.authenticator)
+}
+
+@overflow(wrap)
+priv fn fold_ap_rep(h0: u64, rep: kerberos_wire.ApRepView) -> u64 {
+    let h: u64 = mix(h0, rep.pvno.to_u32().to_u64())
+    h = mix(h, rep.msg_type.to_u32().to_u64())
+    fold_enc_data(h, rep.enc_part)
+}
+
+@overflow(wrap)
+priv fn fold_krb_error(h0: u64, err: kerberos_wire.KrbErrorView) -> u64 fails { kerberos_wire.KrbWireError } {
+    let h: u64 = mix(h0, err.pvno.to_u32().to_u64())
+    h = mix(h, err.msg_type.to_u32().to_u64())
+    h = fold_opt_time(h, err.ctime)
+    h = fold_time(h, err.stime)
+    h = mix(h, err.susec.to_u64())
+    h = mix(h, err.error_code.to_u32().to_u64())
+    h = fold_opt_slice(h, err.crealm)
+    h = fold_opt_principal(h, err.cname)?
+    h = fold_slice(h, err.realm)
+    h = fold_principal(h, err.sname)?
+    h = fold_opt_slice(h, err.e_text)
+    fold_opt_slice(h, err.e_data)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { kerberos_wire.KrbWireError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    let msg_count: u64 = 0u64
+
+    while pos < n {
+        if n - pos < 4u64 {
+            fail kerberos_wire.KrbWireError.Truncated { needed: 4u64, available: n - pos }
+        }
+        let mlen: u64 = std.bytes.load_u32_le(data, pos).to_u64()
+        pos += 4u64
+        if mlen == 0u64 || mlen > n - pos {
+            fail kerberos_wire.KrbWireError.Truncated { needed: mlen, available: n - pos }
+        }
+        let raw: [u8] = data[pos..pos + mlen]
+        pos += mlen
+
+        let view: kerberos_wire.KrbMessageView = kerberos_wire.KrbMessageView.parse(raw)?
+        h = match view {
+            .AsReq { msg } => fold_kdc_req(h, msg)?,
+            .AsRep { msg } => fold_kdc_rep(h, msg)?,
+            .TgsReq { msg } => fold_kdc_req(h, msg)?,
+            .TgsRep { msg } => fold_kdc_rep(h, msg)?,
+            .ApReq { msg } => fold_ap_req(h, msg)?,
+            .ApRep { msg } => fold_ap_rep(h, msg),
+            .KrbError { msg } => fold_krb_error(h, msg)?,
+            _ => fail kerberos_wire.KrbWireError.UnsupportedApplicationTag { tag: 0u8 },
+        }
+        msg_count += 1u64
+    }
+
+    if msg_count == 0u64 {
+        fail kerberos_wire.KrbWireError.Truncated { needed: 4u64, available: 0u64 }
+    }
+    h = mix(h, msg_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        kerberos_wire.KrbWireError.Truncated { .. }
+        | kerberos_wire.KrbWireError.UnexpectedTag { .. }
+        | kerberos_wire.KrbWireError.UnexpectedClass { .. }
+        | kerberos_wire.KrbWireError.UnexpectedConstructed { .. }
+        | kerberos_wire.KrbWireError.IndefiniteLength { .. }
+        | kerberos_wire.KrbWireError.NonCanonicalLength { .. }
+        | kerberos_wire.KrbWireError.LengthOverflow { .. }
+        | kerberos_wire.KrbWireError.NonCanonicalInteger { .. }
+        | kerberos_wire.KrbWireError.IntegerOverflow { .. }
+        | kerberos_wire.KrbWireError.InvalidBitString { .. }
+        | kerberos_wire.KrbWireError.InvalidGeneralString { .. }
+        | kerberos_wire.KrbWireError.InvalidKerberosTime { .. }
+        | kerberos_wire.KrbWireError.InvalidBoolean { .. }
+        | kerberos_wire.KrbWireError.InvalidProtocolVersion { .. }
+        | kerberos_wire.KrbWireError.MessageTypeMismatch { .. }
+        | kerberos_wire.KrbWireError.UnsupportedApplicationTag { .. }
+        | kerberos_wire.KrbWireError.MissingRequiredField { .. }
+        | kerberos_wire.KrbWireError.UnexpectedContextTag { .. }
+        | kerberos_wire.KrbWireError.TrailingBytes { .. }
+        | kerberos_wire.KrbWireError.MaxDepthExceeded { .. }
+        | kerberos_wire.KrbWireError.InvalidMicroseconds { .. }
+        | kerberos_wire.KrbWireError.BufferTooSmall { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_kerberos_v5" {
+    let ts: kerberos_wire.KerberosTime = kerberos_wire.KerberosTime.new(2026u16, 12u8, 31u8, 12u8, 0u8, 0u8)?
+    let as_req: Vec<u8> = kerberos_wire.encode_as_req(kerberos_wire.KdcReq {
+        pvno: kerberos_wire.KRB5_PVNO,
+        msg_type: kerberos_wire.MSG_TYPE_AS_REQ,
+        padata: [kerberos_wire.PaData { padata_type: kerberos_wire.PA_PAC_REQUEST, padata_value: [0x30u8, 0x05u8, 0xA0u8, 0x03u8, 0x01u8, 0x01u8, 0xFFu8] }],
+        req_body: kerberos_wire.KdcReqBody {
+            kdc_options: kerberos_wire.KerberosFlags.new(kerberos_wire.KDC_OPT_FORWARDABLE | kerberos_wire.KDC_OPT_RENEWABLE),
+            cname: .Some(kerberos_wire.PrincipalName.new(.Principal, ["alice"])),
+            realm: kerberos_wire.Realm.new("CORP.EXAMPLE.COM")?,
+            sname: .Some(kerberos_wire.PrincipalName.new(.SrvInst, ["krbtgt", "CORP.EXAMPLE.COM"])),
+            from: .None,
+            till: ts,
+            rtime: .None,
+            nonce: 0x1234_5678u32,
+            etype: [kerberos_wire.ETYPE_AES256_CTS_HMAC_SHA1_96, kerberos_wire.ETYPE_AES128_CTS_HMAC_SHA1_96],
+            addresses: [kerberos_wire.HostAddress { addr_type: kerberos_wire.ADDR_IPV4, address: [10u8, 0u8, 0u8, 1u8] }],
+            enc_authorization_data: .None,
+            additional_tickets: [],
+        },
+    })?
+
+    let kerr: Vec<u8> = kerberos_wire.encode_krb_error(kerberos_wire.KrbError {
+        pvno: kerberos_wire.KRB5_PVNO,
+        msg_type: kerberos_wire.MSG_TYPE_KRB_ERROR,
+        ctime: .Some(ts),
+        cusec: .None,
+        stime: ts,
+        susec: 123_456u32,
+        error_code: kerberos_wire.KDC_ERR_PREAUTH_REQUIRED,
+        crealm: .Some(kerberos_wire.Realm.new("CORP.EXAMPLE.COM")?),
+        cname: .Some(kerberos_wire.PrincipalName.new(.Principal, ["alice"])),
+        realm: kerberos_wire.Realm.new("CORP.EXAMPLE.COM")?,
+        sname: kerberos_wire.PrincipalName.new(.SrvInst, ["krbtgt", "CORP.EXAMPLE.COM"]),
+        e_text: .Some("NEEDED_PREAUTH"),
+        e_data: .Some([0x30u8, 0x00u8]),
+    })?
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_u32_le(as_req.len().to_u32())
+    stream.push_bytes(as_req.view_of())
+    stream.push_u32_le(kerr.len().to_u32())
+    stream.push_bytes(kerr.view_of())
+
+    let cs: u64 = zero_alloc_one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

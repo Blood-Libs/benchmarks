@@ -1,0 +1,144 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix_bytes(mut h: u64, src: [u8]) -> u64 {
+    let n: u64 = src.len()
+    h = mix(h, n)
+    let i: u64 = 0u64
+    while i < n {
+        h = mix(h, src[i].to_u64())
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { lha_archive.LhaError } {
+    if data.len() < 24u64 {
+        fail lha_archive.LhaError.Truncated { needed: 24u64, available: data.len() }
+    }
+
+    let limits: lha_archive.LhaLimits = lha_archive.LhaLimits.default()
+    let it: lha_archive.LhaEntryIter = lha_archive.LhaEntryIter.with_limits(limits)
+    let dec: lha_archive.LhaDecoder = lha_archive.LhaDecoder.new()
+    let scratch: Vec<u8> = Vec.with_capacity_u8(32_768u64)
+    let name_buf: [u8; 256] = [0u8; 256]
+
+    let h: u64 = FNV_OFFSET
+    let entry_count: u64 = 0u64
+
+    loop {
+        let .Some(entry) = it.next(data)? else { break }
+        let name_len: u64 = entry.parse_pathname_into(data, mut name_buf)?
+        let is_dir: bool = entry.is_directory(data)
+
+        h = mix_bytes(mut h, name_buf[0u64..name_len])
+        h = mix_bytes(mut h, entry.method_raw)
+        h = mix(h, entry.original_size)
+        h = mix(h, entry.file_crc.to_u64())
+
+        if is_dir {
+            h = mix_bytes(mut h, data[0u64..0u64])
+        } else if entry.method.is_stored() {
+            let body: [u8] = lha_archive.extract_stored_slice(data, entry)?
+            h = mix_bytes(mut h, body)
+        } else {
+            scratch.clear()
+            let wrote: u64 = dec.extract_entry_into(data, entry, limits, mut scratch)?
+            if wrote != entry.original_size {
+                fail lha_archive.LhaError.SizeMismatch {
+                    expected: entry.original_size,
+                    actual: wrote,
+                }
+            }
+            h = mix_bytes(mut h, scratch.view_of())
+        }
+
+        entry_count += 1u64
+    }
+
+    if entry_count == 0u64 {
+        fail lha_archive.LhaError.Truncated { needed: 24u64, available: 0u64 }
+    }
+    h = mix(h, entry_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        lha_archive.LhaError.Truncated { .. }
+        | lha_archive.LhaError.UnknownHeaderLevel { .. }
+        | lha_archive.LhaError.BadLevel3Signature
+        | lha_archive.LhaError.HeaderChecksumMismatch { .. }
+        | lha_archive.LhaError.HeaderCrcMismatch { .. }
+        | lha_archive.LhaError.HeaderSizeMismatch
+        | lha_archive.LhaError.LongHeaderSizeMismatch
+        | lha_archive.LhaError.SkipSizeMismatch
+        | lha_archive.LhaError.InvalidExtendedHeader
+        | lha_archive.LhaError.DuplicateCommonHeader
+        | lha_archive.LhaError.FileCrcMismatch { .. }
+        | lha_archive.LhaError.UnsupportedMethod
+        | lha_archive.LhaError.CorruptHuffmanTree
+        | lha_archive.LhaError.CodeLengthOverflow
+        | lha_archive.LhaError.CommandCodeOverflow
+        | lha_archive.LhaError.OffsetCodeOverflow
+        | lha_archive.LhaError.CorruptCompressedData
+        | lha_archive.LhaError.SizeMismatch { .. }
+        | lha_archive.LhaError.LimitExceeded { .. }
+        | lha_archive.LhaError.IntegerOverflow
+        | lha_archive.LhaError.BufferTooSmall { .. }
+        | lha_archive.LhaError.InvalidWriterInput
+        | lha_archive.LhaError.EntryOutOfRange { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke_mixed_levels_lh5_lh0_lhd" {
+    let w: lha_archive.LhaWriter = lha_archive.LhaWriter.new(.Level2, .Lh5)
+    w.add_directory("pkg/src")?
+    let txt: Vec<u8> = std.bytes.of_str(
+        "Pure Blood LHA/LZH benchmark smoke test payload repeated repeated repeated!\n"
+    )
+    w.add_file("pkg/src/main.blood", txt.view_of())?
+    w.set_method(.Lh0)
+    w.add_file("pkg/assets/raw.bin", std.bytes.of_str("raw stored bytes 0123456789ABCDEF").view_of())?
+    w.set_level(.Level1)
+    w.set_method(.Lh5)
+    w.add_file("compat/level1/data.txt", txt.view_of())?
+    w.set_level(.Level0)
+    w.add_file("legacy/old.txt", txt.view_of())?
+
+    let raw: Vec<u8> = w.finish()
+    let cs: u64 = one_call(raw.view_of())
+    assert cs != REJECTED
+    assert run_kernel(raw.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call([0u8]) == REJECTED
+}

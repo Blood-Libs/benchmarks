@@ -1,0 +1,321 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+const MAX_CONFIGS: u64 = 32u64
+const MAX_SECTIONS: u64 = 512u64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], pos: u64) -> u64 {
+    let b0: u64 = data[pos].to_u64()
+    let b1: u64 = data[pos + 1u64].to_u64()
+    let b2: u64 = data[pos + 2u64].to_u64()
+    let b3: u64 = data[pos + 3u64].to_u64()
+    b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)
+}
+
+@derive(Copy, Eq, Show)
+priv struct ConfigSlot {
+    pub dir: editorconfig.Range
+    pub cfg: editorconfig.Range
+    pub sec_start: u32
+    pub sec_count: u32
+    pub depth: u32
+    pub is_root: bool
+}
+
+@inline
+priv fn empty_slot() -> ConfigSlot {
+    ConfigSlot {
+        dir: editorconfig.Range.empty(0u64),
+        cfg: editorconfig.Range.empty(0u64),
+        sec_start: 0u32,
+        sec_count: 0u32,
+        depth: 0u32,
+        is_root: false,
+    }
+}
+
+@inline
+priv fn empty_sec() -> editorconfig.IndexedSection {
+    editorconfig.IndexedSection.empty()
+}
+
+@inline
+@overflow(wrap)
+priv fn fold_standard_props(h0: u64, p: editorconfig.StandardProps) -> u64 {
+    let c_style: u64 = match p.indent_style() {
+        .Some(.Tab) => 1u64,
+        .Some(.Space) => 2u64,
+        .None => 0u64,
+    }
+    let c_size: u64 = match p.indent_size() {
+        .Some(.Tab) => 1u64,
+        .Some(.Spaces { width }) => 2u64 + width.to_u64(),
+        .None => 0u64,
+    }
+    let c_tw: u64 = match p.tab_width() {
+        .Some(w) => 1u64 + w.to_u64(),
+        .None => 0u64,
+    }
+    let c_eol: u64 = match p.end_of_line() {
+        .Some(.Lf) => 1u64,
+        .Some(.Cr) => 2u64,
+        .Some(.CrLf) => 3u64,
+        .None => 0u64,
+    }
+    let c_cs: u64 = match p.charset() {
+        .Some(.Latin1) => 1u64,
+        .Some(.Utf8) => 2u64,
+        .Some(.Utf8Bom) => 3u64,
+        .Some(.Utf16Be) => 4u64,
+        .Some(.Utf16Le) => 5u64,
+        .None => 0u64,
+    }
+    let c_trim: u64 = match p.trim_trailing_whitespace() {
+        .Some(false) => 1u64,
+        .Some(true) => 2u64,
+        .None => 0u64,
+    }
+    let c_fnl: u64 = match p.insert_final_newline() {
+        .Some(false) => 1u64,
+        .Some(true) => 2u64,
+        .None => 0u64,
+    }
+    let c_mll: u64 = match p.max_line_length() {
+        .Some(.Off) => 1u64,
+        .Some(.Columns { count }) => 2u64 + count.to_u64(),
+        .None => 0u64,
+    }
+
+    let h: u64 = mix(h0, c_style)
+    h = mix(h, c_size)
+    h = mix(h, c_tw)
+    h = mix(h, c_eol)
+    h = mix(h, c_cs)
+    h = mix(h, c_trim)
+    h = mix(h, c_fnl)
+    mix(h, c_mll)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { editorconfig.EcError } {
+    let n: u64 = data.len()
+    if n < 8u64 {
+        fail editorconfig.EcError.InvalidLine { line: 0u64, offset: 0u64 }
+    }
+    let pos: u64 = 0u64
+    let num_configs: u64 = read_u32_le(data, pos)
+    pos += 4u64
+    if num_configs == 0u64 || num_configs > MAX_CONFIGS {
+        fail editorconfig.EcError.InvalidLine { line: 0u64, offset: pos }
+    }
+
+    let opts: editorconfig.ParseOptions = editorconfig.ParseOptions.ec4rs()
+    let slots: [ConfigSlot; 32] = [empty_slot(); 32]
+    let sections: [editorconfig.IndexedSection; 512] = [empty_sec(); 512]
+    let total_sections: u64 = 0u64
+
+    let ci: u64 = 0u64
+    while ci < num_configs {
+        if pos + 4u64 > n {
+            fail editorconfig.EcError.InvalidLine { line: 0u64, offset: pos }
+        }
+        let dir_len: u64 = read_u32_le(data, pos)
+        pos += 4u64
+        if pos + dir_len + 4u64 > n {
+            fail editorconfig.EcError.InvalidLine { line: 0u64, offset: pos }
+        }
+        let dir_r: editorconfig.Range = editorconfig.Range.new(pos, pos + dir_len)
+        pos += dir_len
+
+        let cfg_len: u64 = read_u32_le(data, pos)
+        pos += 4u64
+        if pos + cfg_len > n {
+            fail editorconfig.EcError.InvalidLine { line: 0u64, offset: pos }
+        }
+        let cfg_r: editorconfig.Range = editorconfig.Range.new(pos, pos + cfg_len)
+        pos += cfg_len
+
+        let cfg_bytes: [u8] = cfg_r.slice(data)
+        let (is_root, sec_count): (bool, u64) = editorconfig.index_sections_into(
+            cfg_bytes,
+            opts,
+            mut sections[total_sections..MAX_SECTIONS],
+        )?
+        slots[ci] = ConfigSlot {
+            dir: dir_r,
+            cfg: cfg_r,
+            sec_start: total_sections.to_u32(),
+            sec_count: sec_count.to_u32(),
+            depth: editorconfig.dir_depth(dir_r.slice(data)).to_u32(),
+            is_root: is_root,
+        }
+        total_sections += sec_count
+        ci += 1u64
+    }
+
+    if pos + 4u64 > n {
+        fail editorconfig.EcError.InvalidLine { line: 0u64, offset: pos }
+    }
+    let num_paths: u64 = read_u32_le(data, pos)
+    pos += 4u64
+    if num_paths == 0u64 {
+        fail editorconfig.EcError.InvalidLine { line: 0u64, offset: pos }
+    }
+
+    let order: [u64; 32] = [0u64; 32]
+    let h: u64 = FNV_OFFSET
+    let pi: u64 = 0u64
+    while pi < num_paths {
+        if pos + 4u64 > n {
+            fail editorconfig.EcError.InvalidLine { line: 0u64, offset: pos }
+        }
+        let plen: u64 = read_u32_le(data, pos)
+        pos += 4u64
+        if pos + plen > n {
+            fail editorconfig.EcError.InvalidLine { line: 0u64, offset: pos }
+        }
+        let path: [u8] = data[pos..(pos + plen)]
+        pos += plen
+
+        // Collect all ancestor configs for `path`
+        let m: u64 = 0u64
+        let k: u64 = 0u64
+        while k < num_configs {
+            if editorconfig.path_relative_to_dir(path, slots[k].dir.slice(data)).is_some() {
+                order[m] = k
+                m += 1u64
+            }
+            k += 1u64
+        }
+
+        // Insertion-sort applicable configs by ascending directory depth
+        let a: u64 = 1u64
+        while a < m {
+            let key_idx: u64 = order[a]
+            let key_depth: u32 = slots[key_idx].depth
+            let b: u64 = a
+            while b > 0u64 && slots[order[b - 1u64]].depth > key_depth {
+                order[b] = order[b - 1u64]
+                b -= 1u64
+            }
+            order[b] = key_idx
+            a += 1u64
+        }
+
+        // Truncate upward walk at the deepest `root = true`
+        let start_idx: u64 = 0u64
+        let r: u64 = m
+        while r > 0u64 {
+            r -= 1u64
+            if slots[order[r]].is_root {
+                start_idx = r
+                break
+            }
+        }
+
+        // Apply matching sections top-down from outermost surviving config to innermost
+        let props: editorconfig.StandardProps = editorconfig.StandardProps.new()
+        let oi: u64 = start_idx
+        while oi < m {
+            let s: ConfigSlot = slots[order[oi]]
+            if editorconfig.path_relative_to_dir(path, s.dir.slice(data)) is .Some(rel_r) {
+                let s0: u64 = s.sec_start.to_u64()
+                let s1: u64 = s0 + s.sec_count.to_u64()
+                editorconfig.apply_indexed_sections(
+                    s.cfg.slice(data),
+                    sections[s0..s1],
+                    rel_r.slice(path),
+                    mut props,
+                )?
+            }
+            oi += 1u64
+        }
+        props.apply_fallbacks()
+        h = fold_standard_props(h, props)
+        pi += 1u64
+    }
+
+    if pos != n {
+        fail editorconfig.EcError.InvalidLine { line: 0u64, offset: pos }
+    }
+
+    h = mix(h, num_configs)
+    h = mix(h, total_sections)
+    h = mix(h, num_paths)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        editorconfig.EcError.InvalidUtf8 { .. }
+        | editorconfig.EcError.InvalidLine { .. }
+        | editorconfig.EcError.EmptySection { .. }
+        | editorconfig.EcError.KeyTooLong { .. }
+        | editorconfig.EcError.ValueTooLong { .. }
+        | editorconfig.EcError.SectionTooLong { .. }
+        | editorconfig.EcError.GlobComplexityLimit { .. }
+        | editorconfig.EcError.GlobNestingTooDeep { .. }
+        | editorconfig.EcError.BufferTooSmall { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+priv fn push_u32_le(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((v & 0xFFu64).to_u8())
+    out.push_byte(((v >> 8u64) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 16u64) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 24u64) & 0xFFu64).to_u8())
+}
+
+priv fn push_framed_str(mut out: std.bytes.Bytes, s: str) {
+    push_u32_le(mut out, s.len())
+    out.push_str(s)
+}
+
+test "bench_kernel_smoke_zero_alloc_editorconfig" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_u32_le(mut b, 2u64)
+    push_framed_str(mut b, "")
+    push_framed_str(mut b, "root = true\n[*]\nindent_style = space\nindent_size = 4\nend_of_line = lf\ncharset = utf-8\nmax_line_length = 100\n")
+    push_framed_str(mut b, "packages/web")
+    push_framed_str(mut b, "[*.{ts,tsx}]\nindent_size = 2\nmax_line_length = unset\n")
+    push_u32_le(mut b, 2u64)
+    push_framed_str(mut b, "packages/web/src/App.tsx")
+    push_framed_str(mut b, "crates/core/src/lib.rs")
+
+    let cs: u64 = zero_alloc_one_call(b.view_of())
+    assert cs != REJECTED
+    assert run_kernel(b.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

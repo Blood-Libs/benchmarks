@@ -211,3 +211,11 @@ repo	exit_code	elapsed_s	summary
 210-beancount	0	1.06	ok listed=0 picked=31 executed=31 passed=31 failed=0 skipped=0 refused=0
 211-android-dex	0	1.05	ok listed=0 picked=33 executed=33 passed=33 failed=0 skipped=0 refused=0
 212-xdr-rpc	0	0.94	ok listed=0 picked=30 executed=30 passed=30 failed=0 skipped=0 refused=0
+213-kerberos-wire	0	0.94	ok listed=0 picked=32 executed=32 passed=32 failed=0 skipped=0 refused=0
+214-editorconfig	0	0.91	ok listed=0 picked=33 executed=33 passed=33 failed=0 skipped=0 refused=0
+215-erlang-etf	0	0.93	ok listed=0 picked=39 executed=39 passed=39 failed=0 skipped=0 refused=0
+216-mobi-ebook	0	1.21	ok listed=0 picked=33 executed=33 passed=33 failed=0 skipped=0 refused=0
+217-ntfs-image	0	0.99	ok listed=0 picked=28 executed=28 passed=28 failed=0 skipped=0 refused=0
+218-rtf-doc	0	0.76	ok listed=0 picked=33 executed=33 passed=33 failed=0 skipped=0 refused=0
+219-ssh-config	0	1.09	ok listed=0 picked=31 executed=31 passed=31 failed=0 skipped=0 refused=0
+220-lha-archive	0	1.27	ok listed=0 picked=32 executed=32 passed=32 failed=0 skipped=0 refused=0

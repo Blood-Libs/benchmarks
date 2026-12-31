@@ -228,6 +228,14 @@ const ALL_SLUGS = [
   '210-beancount',
   '211-android-dex',
   '212-xdr-rpc',
+  '213-kerberos-wire',
+  '214-editorconfig',
+  '215-erlang-etf',
+  '216-mobi-ebook',
+  '217-ntfs-image',
+  '218-rtf-doc',
+  '219-ssh-config',
+  '220-lha-archive',
 ];
 
 const P = 0x100000001b3n;

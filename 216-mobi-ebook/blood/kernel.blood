@@ -1,0 +1,167 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+const MAX_RECORD_OUT: u64 = 8_192u64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_str(h0: u64, b: [u8]) -> u64 {
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_str(h0: u64, opt: Option<[u8]>) -> u64 {
+    match opt {
+        .Some(b) => fold_str(mix(h0, 1u64), b),
+        .None => mix(h0, 0u64),
+    }
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8], mut scratch: Vec<u8>) -> u64 fails { mobi_ebook.MobiError } {
+    let view: mobi_ebook.MobiView = mobi_ebook.MobiView.parse(data)?
+    if !view.has_mobi_header || view.palmdoc.encryption != .None {
+        fail .EncryptedContent { encryption: view.palmdoc.encryption.to_raw() }
+    }
+
+    // 1. PalmDB header + effective title + timestamps (0 heap allocs)
+    let h: u64 = FNV_OFFSET
+    h = fold_str(h, view.pdb_name())
+    h = fold_str(h, view.title_bytes())
+    h = mix(h, view.pdb.header.creation_date.to_u64())
+    h = mix(h, view.pdb.header.modification_date.to_u64())
+
+    // 2. PalmDOC + MOBI header fields (0 heap allocs)
+    h = mix(h, view.palmdoc.compression.to_raw().to_u64())
+    h = mix(h, view.palmdoc.encryption.to_raw().to_u64())
+    h = mix(h, view.palmdoc.text_length.to_u64())
+    h = mix(h, view.palmdoc.record_count.to_u64())
+    h = mix(h, view.palmdoc.record_size.to_u64())
+    h = mix(h, view.mobi.text_encoding.to_raw().to_u64())
+    h = mix(h, view.mobi.mobi_type.to_raw().to_u64())
+    h = mix(h, view.mobi.language.to_raw().to_u64())
+    h = mix(h, view.mobi.gen_version.to_u64())
+
+    // 3. Named EXTH metadata fields (0 heap allocs)
+    h = fold_opt_str(h, view.author_bytes())
+    h = fold_opt_str(h, view.publisher_bytes())
+    h = fold_opt_str(h, view.description_bytes())
+    h = fold_opt_str(h, view.isbn_bytes())
+    h = fold_opt_str(h, view.publish_date_bytes())
+    h = fold_opt_str(h, view.contributor_bytes())
+
+    // 4. All EXTH records in wire order (0 heap allocs)
+    match view.exth() {
+        .Some(ev) => {
+            h = mix(h, ev.record_count.to_u64())
+            let eit: mobi_ebook.ExthRecordIter = ev.records()
+            loop {
+                let .Some(rec) = eit.next() else { break }
+                h = mix(h, rec.raw_type.to_u64())
+                h = fold_str(h, rec.data)
+            }
+        }
+        .None => {
+            h = mix(h, 0u64)
+        }
+    }
+
+    // 5. Decompress every text record into reusable scratch + strict UTF-8 validation (0 heap allocs)
+    let n_recs: u32 = view.text_record_count()
+    let total_text: u64 = 0u64
+    let i: u32 = 0u32
+    while i < n_recs {
+        scratch.clear()
+        let wrote: u64 = view.decompress_text_record_into(i, mut scratch, MAX_RECORD_OUT)?
+        let chunk: [u8] = scratch.view_of()
+        if view.mobi.text_encoding == .Utf8 && !std.bytes.is_valid_utf8(chunk) {
+            fail .InvalidUtf8
+        }
+        h = fold_bytes(h, chunk)
+        total_text += wrote
+        i += 1u32
+    }
+    h = mix(h, total_text)
+
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call_with(data: [u8], mut scratch: Vec<u8>) -> u64 {
+    let r: Result<u64, mobi_ebook.MobiError> = try one_call_inner(data, mut scratch)
+    match r {
+        .Ok(v) => v,
+        .Err(_) => REJECTED,
+    }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let scratch: Vec<u8> = Vec.with_capacity_u8(MAX_RECORD_OUT)
+    one_call_with(data, mut scratch)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let scratch: Vec<u8> = Vec.with_capacity_u8(MAX_RECORD_OUT)
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call_with(data, mut scratch)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+pub fn zero_alloc_one_call(data: [u8], mut scratch: Vec<u8>) -> u64 {
+    one_call_with(data, mut scratch)
+}
+
+test "bench_kernel_smoke_zero_alloc_mobi_ebook" {
+    let w: mobi_ebook.MobiWriter = mobi_ebook.MobiWriter.new("Smoke E-Book")
+    w.set_pdb_name("Smoke_EBook")
+    w.set_compression(.PalmDoc)
+    w.set_encoding(.Utf8)
+    w.set_author("Smoke Author")
+    w.set_publisher("Smoke Press")
+    w.set_description("Smoke description for zero-alloc MOBI kernel.")
+    w.set_isbn("978-0-00-000216-0")
+    w.set_publish_date("2026-12-31")
+    w.set_updated_title("Smoke E-Book Updated")
+    w.append_text("<html><body><h1>Chapter 1</h1><p>Zero-alloc PalmDOC LZ77 benchmark smoke test! Repeat repeat repeat.</p></body></html>")
+
+    let mobi: Vec<u8> = w.finish()?
+    let scratch: Vec<u8> = Vec.with_capacity_u8(MAX_RECORD_OUT)
+    let cs: u64 = zero_alloc_one_call(mobi.view_of(), mut scratch)
+    assert cs != REJECTED
+    assert one_call(mobi.view_of()) == cs
+    assert run_kernel(mobi.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

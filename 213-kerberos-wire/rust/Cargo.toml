@@ -1,0 +1,28 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official upstream Rust Kerberos v5 ASN.1/DER codec (`Devolutions/picky-rs`, MIT OR Apache-2.0,
+# 2.78M+ downloads). Pure Rust; `picky-krb 0.14.0` pulls `rand 0.10` (`getrandom 0.4`), which
+# compiles cleanly to freestanding `wasm32-unknown-unknown` with 0 host imports when
+# `--cfg getrandom_backend="unsupported"` is set in `.cargo/config.toml`.
+picky-krb = { version = "0.14.0", default-features = false }
+picky-asn1 = "0.10"
+picky-asn1-der = "0.5"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

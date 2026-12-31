@@ -1,0 +1,28 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# OpenSSH ssh_config(5) parser & query engine (veeso/ssh2-config, MIT, 325K+ downloads).
+# Note: ssh2-config 0.10.0 defines `PATH_SEPARATOR` in `src/parser.rs:414-417` only under
+# `#[cfg(windows)]` / `#[cfg(unix)]` (omitting non-unix/windows targets) and unconditionally
+# depends on `dirs = "7"` and `glob = "0.3"`, so freestanding `wasm32-unknown-unknown` fails
+# to compile (`wasm_rust_unsupported: true`), while Native x86_64 benchmarks Blood vs Rust
+# head-to-head and Blood freestanding WASM32 compiles and runs with 0 host imports.
+ssh2-config = { version = "0.10.0", default-features = false, features = ["nolog"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
