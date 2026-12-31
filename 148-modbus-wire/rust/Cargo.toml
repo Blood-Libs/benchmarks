@@ -1,0 +1,25 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Pure-Rust embedded `#![no_std]` Modbus server/client framework (`alttch/rmodbus 0.13.0`, Apache-2.0).
+# With `default-features = false, features = ["alloc"]`, its sole runtime dependency is `ieee754 0.2.6`,
+# compiling cleanly to native x86_64 and freestanding `wasm32-unknown-unknown` with 0 host imports.
+rmodbus = { version = "0.13.0", default-features = false, features = ["alloc"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

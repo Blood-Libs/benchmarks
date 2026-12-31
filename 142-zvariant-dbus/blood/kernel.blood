@@ -1,0 +1,568 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_span(h0: u64, buf: [u8], sp: zvariant_dbus.ByteSpan) -> u64 {
+    let h: u64 = mix(h0, sp.len)
+    fold_bytes(h, sp.slice(buf))
+}
+
+// ---------------------------------------------------------------------------
+// D-Bus Zero-Allocation Streaming Decoders (LE & BE)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn fold_dbus_variant(h0: u64, mut r: zvariant_dbus.DbusReader, buf: [u8]) -> u64 fails { zvariant_dbus.WireError } {
+    let vsig: zvariant_dbus.ByteSpan = r.read_variant_sig_span(buf)?
+    let h: u64 = h0
+    if vsig.len == 1u64 {
+        let tc: u8 = buf[vsig.start]
+        match tc {
+            115u8 => {
+                // 's'
+                let sp: zvariant_dbus.ByteSpan = r.read_str_span(buf)?
+                h = mix(h, 115u64)
+                fold_span(h, buf, sp)
+            },
+            111u8 => {
+                // 'o'
+                let sp: zvariant_dbus.ByteSpan = r.read_object_path_span(buf)?
+                h = mix(h, 111u64)
+                fold_span(h, buf, sp)
+            },
+            103u8 => {
+                // 'g'
+                let sp: zvariant_dbus.ByteSpan = r.read_signature_span(buf)?
+                h = mix(h, 103u64)
+                fold_span(h, buf, sp)
+            },
+            117u8 => {
+                // 'u'
+                let v: u32 = r.read_u32(buf)?
+                h = mix(h, 117u64)
+                mix(h, v.to_u64())
+            },
+            105u8 => {
+                // 'i'
+                let v: i32 = r.read_i32(buf)?
+                h = mix(h, 105u64)
+                mix(h, v.to_u32().to_u64())
+            },
+            116u8 => {
+                // 't'
+                let v: u64 = r.read_u64(buf)?
+                h = mix(h, 116u64)
+                mix(h, v)
+            },
+            98u8 => {
+                // 'b'
+                let v: bool = r.read_bool(buf)?
+                h = mix(h, 98u64)
+                mix(h, if v { 1u64 } else { 0u64 })
+            },
+            100u8 => {
+                // 'd'
+                let bits: u64 = r.read_f64_bits(buf)?
+                h = mix(h, 100u64)
+                mix(h, bits)
+            },
+            _ => fail zvariant_dbus.WireError.InvalidValueForType,
+        }
+    } else if vsig.len == 2u64 && buf[vsig.start] == zvariant_dbus.SIG_ARRAY {
+        let elem: u8 = buf[vsig.start + 1u64]
+        if elem == zvariant_dbus.SIG_STRING {
+            // "as"
+            h = mix(h, 0x6173u64)
+            let bounds: zvariant_dbus.ByteSpan = r.read_array_bounds(buf, 4u64)?
+            let end_pos: u64 = bounds.end()
+            let count: u64 = 0u64
+            while r.pos < end_pos {
+                let sp: zvariant_dbus.ByteSpan = r.read_str_span(buf)?
+                h = fold_span(h, buf, sp)
+                count += 1u64
+            }
+            if r.pos != end_pos {
+                fail zvariant_dbus.WireError.LengthMismatch { expected: end_pos, got: r.pos }
+            }
+            mix(h, count)
+        } else if elem == zvariant_dbus.SIG_BYTE {
+            // "ay"
+            h = mix(h, 0x6179u64)
+            let bsp: zvariant_dbus.ByteSpan = r.read_bytes_span(buf)?
+            fold_span(h, buf, bsp)
+        } else {
+            fail zvariant_dbus.WireError.InvalidValueForType
+        }
+    } else {
+        fail zvariant_dbus.WireError.InvalidValueForType
+    }
+}
+
+@overflow(wrap)
+priv fn fold_dbus_asv(h0: u64, mut r: zvariant_dbus.DbusReader, buf: [u8]) -> u64 fails { zvariant_dbus.WireError } {
+    let bounds: zvariant_dbus.ByteSpan = r.read_array_bounds(buf, 8u64)?
+    let end_pos: u64 = bounds.end()
+    let h: u64 = h0
+    let count: u64 = 0u64
+    while r.pos < end_pos {
+        r.begin_dict_entry(buf)?
+        let ksp: zvariant_dbus.ByteSpan = r.read_str_span(buf)?
+        h = fold_span(h, buf, ksp)
+        h = fold_dbus_variant(h, mut r, buf)?
+        count += 1u64
+    }
+    if r.pos != end_pos {
+        fail zvariant_dbus.WireError.LengthMismatch { expected: end_pos, got: r.pos }
+    }
+    mix(h, count)
+}
+
+@overflow(wrap)
+priv fn fold_dbus_payload(
+    h0: u64,
+    endian: zvariant_dbus.Endian,
+    kind: u8,
+    buf: [u8],
+) -> u64 fails { zvariant_dbus.WireError } {
+    let r: zvariant_dbus.DbusReader = zvariant_dbus.DbusReader.new(endian)
+    let h: u64 = h0
+    match kind {
+        0u8 => {
+            // a{sv}
+            h = fold_dbus_asv(h, mut r, buf)?
+        },
+        1u8 => {
+            // (su(tt)a{sv})
+            r.begin_struct(buf)?
+            let name: zvariant_dbus.ByteSpan = r.read_str_span(buf)?
+            h = fold_span(h, buf, name)
+            let pid: u32 = r.read_u32(buf)?
+            h = mix(h, pid.to_u64())
+            r.begin_struct(buf)?
+            let mono: u64 = r.read_u64(buf)?
+            let real: u64 = r.read_u64(buf)?
+            h = mix(h, mono)
+            h = mix(h, real)
+            h = fold_dbus_asv(h, mut r, buf)?
+        },
+        2u8 => {
+            // a(ssuq)
+            let bounds: zvariant_dbus.ByteSpan = r.read_array_bounds(buf, 8u64)?
+            let end_pos: u64 = bounds.end()
+            let count: u64 = 0u64
+            while r.pos < end_pos {
+                r.begin_struct(buf)?
+                let unit: zvariant_dbus.ByteSpan = r.read_str_span(buf)?
+                let desc: zvariant_dbus.ByteSpan = r.read_str_span(buf)?
+                let job_id: u32 = r.read_u32(buf)?
+                let flags: u16 = r.read_u16(buf)?
+                h = fold_span(h, buf, unit)
+                h = fold_span(h, buf, desc)
+                h = mix(h, job_id.to_u64())
+                h = mix(h, flags.to_u64())
+                count += 1u64
+            }
+            if r.pos != end_pos {
+                fail zvariant_dbus.WireError.LengthMismatch { expected: end_pos, got: r.pos }
+            }
+            h = mix(h, count)
+        },
+        3u8 => {
+            // (osgybnqixtd)
+            r.begin_struct(buf)?
+            let opath: zvariant_dbus.ByteSpan = r.read_object_path_span(buf)?
+            let label: zvariant_dbus.ByteSpan = r.read_str_span(buf)?
+            let sig: zvariant_dbus.ByteSpan = r.read_signature_span(buf)?
+            let tag: u8 = r.read_u8(buf)?
+            let active: bool = r.read_bool(buf)?
+            let temp_i16: i16 = r.read_i16(buf)?
+            let port_u16: u16 = r.read_u16(buf)?
+            let delta_i32: i32 = r.read_i32(buf)?
+            let offset_i64: i64 = r.read_i64(buf)?
+            let counter_u64: u64 = r.read_u64(buf)?
+            let ratio_bits: u64 = r.read_f64_bits(buf)?
+            h = fold_span(h, buf, opath)
+            h = fold_span(h, buf, label)
+            h = fold_span(h, buf, sig)
+            h = mix(h, tag.to_u64())
+            h = mix(h, if active { 1u64 } else { 0u64 })
+            h = mix(h, temp_i16.to_u16().to_u64())
+            h = mix(h, port_u16.to_u64())
+            h = mix(h, delta_i32.to_u32().to_u64())
+            h = mix(h, offset_i64.to_u64())
+            h = mix(h, counter_u64)
+            h = mix(h, ratio_bits)
+        },
+        _ => fail zvariant_dbus.WireError.InvalidValueForType,
+    }
+    if r.pos != buf.len() {
+        fail zvariant_dbus.WireError.TrailingBytes { remaining: buf.len() - r.pos }
+    }
+    h
+}
+
+// ---------------------------------------------------------------------------
+// GLib GVariant Zero-Allocation Streaming Decoders (LE & BE)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn fold_gv_variant(
+    h0: u64,
+    buf: [u8],
+    vsp: zvariant_dbus.ByteSpan,
+    endian: zvariant_dbus.Endian,
+) -> u64 fails { zvariant_dbus.WireError } {
+    let (val_sp, sig_sp): (zvariant_dbus.ByteSpan, zvariant_dbus.ByteSpan) =
+        zvariant_dbus.gv_split_variant(buf, vsp.start, vsp.end())?
+    let h: u64 = h0
+    if sig_sp.len == 1u64 {
+        let tc: u8 = buf[sig_sp.start]
+        match tc {
+            115u8 => {
+                let sp: zvariant_dbus.ByteSpan = zvariant_dbus.gv_read_str_span(buf, val_sp.start, val_sp.end())?
+                h = mix(h, 115u64)
+                fold_span(h, buf, sp)
+            },
+            111u8 => {
+                let sp: zvariant_dbus.ByteSpan = zvariant_dbus.gv_read_object_path_span(buf, val_sp.start, val_sp.end())?
+                h = mix(h, 111u64)
+                fold_span(h, buf, sp)
+            },
+            103u8 => {
+                let sp: zvariant_dbus.ByteSpan = zvariant_dbus.gv_read_signature_span(buf, val_sp.start, val_sp.end())?
+                h = mix(h, 103u64)
+                fold_span(h, buf, sp)
+            },
+            117u8 => {
+                if val_sp.len != 4u64 { fail zvariant_dbus.WireError.LengthMismatch { expected: 4u64, got: val_sp.len } }
+                let v: u32 = zvariant_dbus.gv_read_u32(buf, val_sp.start, val_sp.end(), endian)?
+                h = mix(h, 117u64)
+                mix(h, v.to_u64())
+            },
+            105u8 => {
+                if val_sp.len != 4u64 { fail zvariant_dbus.WireError.LengthMismatch { expected: 4u64, got: val_sp.len } }
+                let v: i32 = zvariant_dbus.gv_read_i32(buf, val_sp.start, val_sp.end(), endian)?
+                h = mix(h, 105u64)
+                mix(h, v.to_u32().to_u64())
+            },
+            116u8 => {
+                if val_sp.len != 8u64 { fail zvariant_dbus.WireError.LengthMismatch { expected: 8u64, got: val_sp.len } }
+                let v: u64 = zvariant_dbus.gv_read_u64(buf, val_sp.start, val_sp.end(), endian)?
+                h = mix(h, 116u64)
+                mix(h, v)
+            },
+            98u8 => {
+                if val_sp.len != 1u64 { fail zvariant_dbus.WireError.LengthMismatch { expected: 1u64, got: val_sp.len } }
+                let v: bool = zvariant_dbus.gv_read_bool(buf, val_sp.start, val_sp.end())?
+                h = mix(h, 98u64)
+                mix(h, if v { 1u64 } else { 0u64 })
+            },
+            100u8 => {
+                if val_sp.len != 8u64 { fail zvariant_dbus.WireError.LengthMismatch { expected: 8u64, got: val_sp.len } }
+                let bits: u64 = zvariant_dbus.gv_read_f64_bits(buf, val_sp.start, val_sp.end(), endian)?
+                h = mix(h, 100u64)
+                mix(h, bits)
+            },
+            _ => fail zvariant_dbus.WireError.InvalidValueForType,
+        }
+    } else if sig_sp.len == 2u64 && buf[sig_sp.start] == zvariant_dbus.SIG_ARRAY {
+        let elem: u8 = buf[sig_sp.start + 1u64]
+        if elem == zvariant_dbus.SIG_STRING {
+            h = mix(h, 0x6173u64)
+            let it: zvariant_dbus.GVariantArrayIter =
+                zvariant_dbus.GVariantArrayIter.variable(buf, val_sp.start, val_sp.end(), 1u64, 0u64)?
+            let count: u64 = 0u64
+            loop {
+                let .Some(esp) = it.next(buf)? else { break }
+                let sp: zvariant_dbus.ByteSpan = zvariant_dbus.gv_read_str_span(buf, esp.start, esp.end())?
+                h = fold_span(h, buf, sp)
+                count += 1u64
+            }
+            mix(h, count)
+        } else if elem == zvariant_dbus.SIG_BYTE {
+            h = mix(h, 0x6179u64)
+            fold_span(h, buf, val_sp)
+        } else {
+            fail zvariant_dbus.WireError.InvalidValueForType
+        }
+    } else {
+        fail zvariant_dbus.WireError.InvalidValueForType
+    }
+}
+
+@overflow(wrap)
+priv fn fold_gv_asv(
+    h0: u64,
+    buf: [u8],
+    start: u64,
+    end: u64,
+    endian: zvariant_dbus.Endian,
+) -> u64 fails { zvariant_dbus.WireError } {
+    let it: zvariant_dbus.GVariantArrayIter =
+        zvariant_dbus.GVariantArrayIter.variable(buf, start, end, 8u64, 0u64)?
+    let h: u64 = h0
+    let count: u64 = 0u64
+    loop {
+        let .Some(esp) = it.next(buf)? else { break }
+        let (ksp_raw, vsp): (zvariant_dbus.ByteSpan, zvariant_dbus.ByteSpan) =
+            zvariant_dbus.gv_split_dict_entry(buf, esp, .None, 8u64, .None, 8u64, 0u64)?
+        let ksp: zvariant_dbus.ByteSpan = zvariant_dbus.gv_read_str_span(buf, ksp_raw.start, ksp_raw.end())?
+        h = fold_span(h, buf, ksp)
+        h = fold_gv_variant(h, buf, vsp, endian)?
+        count += 1u64
+    }
+    mix(h, count)
+}
+
+@overflow(wrap)
+priv fn fold_gv_payload(
+    h0: u64,
+    endian: zvariant_dbus.Endian,
+    kind: u8,
+    buf: [u8],
+) -> u64 fails { zvariant_dbus.WireError } {
+    let h: u64 = h0
+    match kind {
+        0u8 => fold_gv_asv(h, buf, 0u64, buf.len(), endian)?,
+        1u8 => {
+            // (su(tt)a{sv})
+            let sc: zvariant_dbus.GVariantStructCursor =
+                zvariant_dbus.GVariantStructCursor.new(0u64, buf.len(), endian, 0u64)?
+            let name_raw: zvariant_dbus.ByteSpan = sc.next_var_span(buf, 1u64, false)?
+            let name: zvariant_dbus.ByteSpan = zvariant_dbus.gv_read_str_span(buf, name_raw.start, name_raw.end())?
+            h = fold_span(h, buf, name)
+            let pid: u32 = sc.read_u32(buf)?
+            h = mix(h, pid.to_u64())
+            let tt_sp: zvariant_dbus.ByteSpan = sc.next_fixed_span(buf, 8u64, 16u64)?
+            let mono: u64 = zvariant_dbus.gv_read_u64(buf, tt_sp.start, tt_sp.start + 8u64, endian)?
+            let real: u64 = zvariant_dbus.gv_read_u64(buf, tt_sp.start + 8u64, tt_sp.end(), endian)?
+            h = mix(h, mono)
+            h = mix(h, real)
+            let props_sp: zvariant_dbus.ByteSpan = sc.next_var_span(buf, 8u64, true)?
+            sc.finish_var()?
+            fold_gv_asv(h, buf, props_sp.start, props_sp.end(), endian)?
+        },
+        2u8 => {
+            // a(ssuq)
+            let it: zvariant_dbus.GVariantArrayIter =
+                zvariant_dbus.GVariantArrayIter.variable(buf, 0u64, buf.len(), 4u64, 0u64)?
+            let count: u64 = 0u64
+            loop {
+                let .Some(esp) = it.next(buf)? else { break }
+                let sc: zvariant_dbus.GVariantStructCursor =
+                    zvariant_dbus.GVariantStructCursor.new(esp.start, esp.end(), endian, 0u64)?
+                let u_raw: zvariant_dbus.ByteSpan = sc.next_var_span(buf, 1u64, false)?
+                let d_raw: zvariant_dbus.ByteSpan = sc.next_var_span(buf, 1u64, false)?
+                let unit: zvariant_dbus.ByteSpan = zvariant_dbus.gv_read_str_span(buf, u_raw.start, u_raw.end())?
+                let desc: zvariant_dbus.ByteSpan = zvariant_dbus.gv_read_str_span(buf, d_raw.start, d_raw.end())?
+                let job_id: u32 = sc.read_u32(buf)?
+                let flags: u16 = sc.read_u16(buf)?
+                sc.finish_var()?
+                h = fold_span(h, buf, unit)
+                h = fold_span(h, buf, desc)
+                h = mix(h, job_id.to_u64())
+                h = mix(h, flags.to_u64())
+                count += 1u64
+            }
+            mix(h, count)
+        },
+        3u8 => {
+            // (osgybnqixtd)
+            let sc: zvariant_dbus.GVariantStructCursor =
+                zvariant_dbus.GVariantStructCursor.new(0u64, buf.len(), endian, 0u64)?
+            let o_raw: zvariant_dbus.ByteSpan = sc.next_var_span(buf, 1u64, false)?
+            let l_raw: zvariant_dbus.ByteSpan = sc.next_var_span(buf, 1u64, false)?
+            let g_raw: zvariant_dbus.ByteSpan = sc.next_var_span(buf, 1u64, false)?
+            let opath: zvariant_dbus.ByteSpan = zvariant_dbus.gv_read_object_path_span(buf, o_raw.start, o_raw.end())?
+            let label: zvariant_dbus.ByteSpan = zvariant_dbus.gv_read_str_span(buf, l_raw.start, l_raw.end())?
+            let sig: zvariant_dbus.ByteSpan = zvariant_dbus.gv_read_signature_span(buf, g_raw.start, g_raw.end())?
+            let tag: u8 = sc.read_u8(buf)?
+            let active: bool = sc.read_bool(buf)?
+            let temp_i16: i16 = sc.read_i16(buf)?
+            let port_u16: u16 = sc.read_u16(buf)?
+            let delta_i32: i32 = sc.read_i32(buf)?
+            let offset_i64: i64 = sc.read_i64(buf)?
+            let counter_u64: u64 = sc.read_u64(buf)?
+            let ratio_bits: u64 = sc.read_f64_bits(buf)?
+            sc.finish_var()?
+            h = fold_span(h, buf, opath)
+            h = fold_span(h, buf, label)
+            h = fold_span(h, buf, sig)
+            h = mix(h, tag.to_u64())
+            h = mix(h, if active { 1u64 } else { 0u64 })
+            h = mix(h, temp_i16.to_u16().to_u64())
+            h = mix(h, port_u16.to_u64())
+            h = mix(h, delta_i32.to_u32().to_u64())
+            h = mix(h, offset_i64.to_u64())
+            h = mix(h, counter_u64)
+            mix(h, ratio_bits)
+        },
+        _ => fail zvariant_dbus.WireError.InvalidValueForType,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { zvariant_dbus.WireError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+
+    while pos < n {
+        if n - pos < 7u64 {
+            fail zvariant_dbus.WireError.UnexpectedEof { offset: pos, needed: 7u64 }
+        }
+        let fmt: u8 = data[pos]
+        let end_b: u8 = data[pos + 1u64]
+        let kind: u8 = data[pos + 2u64]
+        let plen: u64 = std.bytes.load_u32_be(data, pos + 3u64).to_u64()
+        pos += 7u64
+        if plen > n - pos {
+            fail zvariant_dbus.WireError.UnexpectedEof { offset: pos, needed: plen }
+        }
+        let payload: [u8] = data[pos..pos + plen]
+        pos += plen
+
+        let endian: zvariant_dbus.Endian = if end_b == 0u8 {
+            .Little
+        } else if end_b == 1u8 {
+            .Big
+        } else {
+            fail zvariant_dbus.WireError.InvalidEndian { raw: end_b }
+        }
+
+        h = mix(h, fmt.to_u64())
+        h = mix(h, end_b.to_u64())
+        h = mix(h, kind.to_u64())
+        h = mix(h, plen)
+
+        if fmt == 0u8 {
+            h = fold_dbus_payload(h, endian, kind, payload)?
+        } else if fmt == 1u8 {
+            h = fold_gv_payload(h, endian, kind, payload)?
+        } else {
+            fail zvariant_dbus.WireError.InvalidValueForType
+        }
+        count += 1u64
+    }
+
+    if count == 0u64 {
+        fail zvariant_dbus.WireError.UnexpectedEof { offset: 0u64, needed: 7u64 }
+    }
+    h = mix(h, count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        _ => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+priv fn push_framed(mut out: std.bytes.Bytes, fmt: u8, end_b: u8, kind: u8, payload: [u8]) {
+    out.push_byte(fmt)
+    out.push_byte(end_b)
+    out.push_byte(kind)
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(payload)
+}
+
+test "bench_kernel_smoke_all_formats_and_kinds" {
+    let props: zvariant_dbus.Value = .Dict {
+        key_sig: "s",
+        val_sig: "v",
+        entries: [
+            zvariant_dbus.DictEntry.new(.Str("Active"), zvariant_dbus.Value.variant(.Bool(true))),
+            zvariant_dbus.DictEntry.new(.Str("Caps"), zvariant_dbus.Value.variant(.Array {
+                elem_sig: "s",
+                items: [.Str("CAP_NET_ADMIN")],
+            })),
+            zvariant_dbus.DictEntry.new(.Str("Hash"), zvariant_dbus.Value.variant(.Array {
+                elem_sig: "y",
+                items: [.U8(0u8), .U8(1u8), .U8(255u8)],
+            })),
+            zvariant_dbus.DictEntry.new(.Str("Path"), zvariant_dbus.Value.variant(.ObjectPath("/org/test/Obj"))),
+            zvariant_dbus.DictEntry.new(.Str("Ratio"), zvariant_dbus.Value.variant(zvariant_dbus.Value.from_f64(1.5f64))),
+            zvariant_dbus.DictEntry.new(.Str("Sig"), zvariant_dbus.Value.variant(.Signature("a{sv}"))),
+        ],
+    }
+    let rec: zvariant_dbus.Value = .Struct([
+        .Str("test.service"),
+        .U32(42u32),
+        .Struct([.U64(100u64), .U64(200u64)]),
+        props.clone(),
+    ])
+    let units: zvariant_dbus.Value = .Array {
+        elem_sig: "(ssuq)",
+        items: [.Struct([.Str("u1"), .Str("desc1"), .U32(7u32), .U16(3u16)])],
+    }
+    let env: zvariant_dbus.Value = .Struct([
+        .ObjectPath("/org/portal/Req"),
+        .Str("lbl"),
+        .Signature("a(ssuq)"),
+        .U8(5u8),
+        .Bool(true),
+        .I16(-12i16),
+        .U16(8080u16),
+        .I32(-99i32),
+        .I64(-1000i64),
+        .U64(9999u64),
+        zvariant_dbus.Value.from_f64(-0.25f64),
+    ])
+
+    let framed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    push_framed(mut framed, 0u8, 0u8, 0u8, zvariant_dbus.to_dbus_bytes(props, .Little)?.view_of())
+    push_framed(mut framed, 0u8, 1u8, 1u8, zvariant_dbus.to_dbus_bytes(rec, .Big)?.view_of())
+    push_framed(mut framed, 0u8, 0u8, 2u8, zvariant_dbus.to_dbus_bytes(units, .Little)?.view_of())
+    push_framed(mut framed, 0u8, 1u8, 3u8, zvariant_dbus.to_dbus_bytes(env, .Big)?.view_of())
+    push_framed(mut framed, 1u8, 0u8, 0u8, zvariant_dbus.encode_gvariant_value(props, .Little)?.view_of())
+    push_framed(mut framed, 1u8, 1u8, 1u8, zvariant_dbus.encode_gvariant_value(rec, .Big)?.view_of())
+    push_framed(mut framed, 1u8, 0u8, 2u8, zvariant_dbus.encode_gvariant_value(units, .Little)?.view_of())
+    push_framed(mut framed, 1u8, 1u8, 3u8, zvariant_dbus.encode_gvariant_value(env, .Big)?.view_of())
+
+    let cs1: u64 = one_call(framed.view_of())
+    assert cs1 != REJECTED
+    assert run_kernel(framed.view_of(), 0u32, 1u32) == cs1
+    assert one_call([]) == REJECTED
+}

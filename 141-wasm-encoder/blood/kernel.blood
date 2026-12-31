@@ -1,0 +1,1022 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+const SHUFFLE_LANES: [u8; 16] = [
+    0u8, 4u8, 8u8, 12u8, 1u8, 5u8, 9u8, 13u8,
+    2u8, 6u8, 10u8, 14u8, 3u8, 7u8, 11u8, 15u8,
+]
+
+@derive(Copy, Eq, Show)
+priv enum IrError {
+    BadInput
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn read_u8(data: [u8], mut pos: u64) -> u8 fails { IrError } {
+    if pos >= data.len() {
+        fail .BadInput
+    }
+    let v: u8 = data[pos]
+    pos += 1u64
+    v
+}
+
+@inline(always)
+priv fn read_u16(data: [u8], mut pos: u64) -> u16 fails { IrError } {
+    if data.len() - pos < 2u64 {
+        fail .BadInput
+    }
+    let v: u16 = std.bytes.load_u16_le(data, pos)
+    pos += 2u64
+    v
+}
+
+@inline(always)
+priv fn read_i16_as_i32(data: [u8], mut pos: u64) -> i32 fails { IrError } {
+    let raw: u16 = read_u16(data, mut pos)?
+    if raw >= 0x8000u16 {
+        raw.to_i32() - 65536i32
+    } else {
+        raw.to_i32()
+    }
+}
+
+@inline(always)
+priv fn read_u32(data: [u8], mut pos: u64) -> u32 fails { IrError } {
+    if data.len() - pos < 4u64 {
+        fail .BadInput
+    }
+    let v: u32 = std.bytes.load_u32_le(data, pos)
+    pos += 4u64
+    v
+}
+
+@inline(always)
+priv fn read_i32(data: [u8], mut pos: u64) -> i32 fails { IrError } {
+    read_u32(data, mut pos)?.to_i32()
+}
+
+@inline(always)
+priv fn read_u64(data: [u8], mut pos: u64) -> u64 fails { IrError } {
+    if data.len() - pos < 8u64 {
+        fail .BadInput
+    }
+    let v: u64 = std.bytes.load_u64_le(data, pos)
+    pos += 8u64
+    v
+}
+
+@inline(always)
+priv fn read_i64(data: [u8], mut pos: u64) -> i64 fails { IrError } {
+    read_u64(data, mut pos)?.to_i64()
+}
+
+@inline(always)
+priv fn read_slice(data: [u8], mut pos: u64, n: u64) -> [u8] fails { IrError } {
+    if data.len() - pos < n {
+        fail .BadInput
+    }
+    let s: [u8] = data[pos..pos + n]
+    pos += n
+    s
+}
+
+@inline(always)
+priv fn read_utf8_str8(data: [u8], mut pos: u64) -> [u8] fails { IrError } {
+    let n: u64 = read_u8(data, mut pos)?.to_u64()
+    let s: [u8] = read_slice(data, mut pos, n)?
+    std.bytes.validate_utf8(s) catch {
+        _ => fail .BadInput,
+    }
+    s
+}
+
+@inline(always)
+priv fn decode_vt(code: u8) -> wasm_encoder.ValType fails { IrError } {
+    match code {
+        0u8 => .I32,
+        1u8 => .I64,
+        2u8 => .F32,
+        3u8 => .F64,
+        4u8 => .V128,
+        5u8 => .FuncRef,
+        6u8 => .ExternRef,
+        _ => fail .BadInput,
+    }
+}
+
+@inline(always)
+priv fn seed_to_f64_bits(seed: u32) -> u64 {
+    let s: u64 = seed.to_u64()
+    let exp: u64 = 0x3F0u64 + (s & 0x1Fu64)
+    let mant: u64 = ((s >> 5u64) & 0x07FF_FFFFu64) << 25u64
+    (exp << 52u64) | mant
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn seed_to_v128(seed: u32) -> wasm_encoder.V128Value {
+    let s: u64 = seed.to_u64()
+    let lo: u64 = s * 0x9E37_79B9_7F4A_7C15u64
+    let hi: u64 = (s ^ 0x5BF0_3635u64) * 0xBF58_476D_1CE4_E5B9u64
+    wasm_encoder.V128Value.from_u64x2(lo, hi)
+}
+
+priv fn read_name_map_into(
+    data: [u8],
+    mut pos: u64,
+    count: u32,
+    mut nm: wasm_encoder.NameMap,
+) fails { IrError } {
+    nm.clear()
+    let i: u32 = 0u32
+    while i < count {
+        let idx: u32 = read_u32(data, mut pos)?
+        let name: [u8] = read_utf8_str8(data, mut pos)?
+        nm.append_bytes(idx, name)
+        i += 1u32
+    }
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { IrError } {
+    if data.len() < 12u64 {
+        fail .BadInput
+    }
+    if data[0u64] != 0x57u8 || data[1u64] != 0x45u8 || data[2u64] != 0x4Eu8 || data[3u64] != 0x43u8 {
+        fail .BadInput
+    }
+    let pos: u64 = 4u64
+    let ver: u16 = read_u16(data, mut pos)?
+    if ver != 1u16 {
+        fail .BadInput
+    }
+    let mod_count: u16 = read_u16(data, mut pos)?
+    if mod_count == 0u16 {
+        fail .BadInput
+    }
+    let _reserved: u32 = read_u32(data, mut pos)?
+
+    // Reusable builders allocated once per call and cleared across all modules & functions
+    let module: wasm_encoder.Module = wasm_encoder.Module.with_capacity(24576u64)
+    let types: wasm_encoder.TypeSection = wasm_encoder.TypeSection.with_capacity(128u64)
+    let imports: wasm_encoder.ImportSection = wasm_encoder.ImportSection.with_capacity(128u64)
+    let funcs: wasm_encoder.FunctionSection = wasm_encoder.FunctionSection.with_capacity(64u64)
+    let tables: wasm_encoder.TableSection = wasm_encoder.TableSection.with_capacity(32u64)
+    let mems: wasm_encoder.MemorySection = wasm_encoder.MemorySection.with_capacity(16u64)
+    let globals: wasm_encoder.GlobalSection = wasm_encoder.GlobalSection.with_capacity(128u64)
+    let exports: wasm_encoder.ExportSection = wasm_encoder.ExportSection.with_capacity(256u64)
+    let elems: wasm_encoder.ElementSection = wasm_encoder.ElementSection.with_capacity(64u64)
+    let code: wasm_encoder.CodeSection = wasm_encoder.CodeSection.with_capacity(20480u64)
+    let data_sec: wasm_encoder.DataSection = wasm_encoder.DataSection.with_capacity(1024u64)
+    let names: wasm_encoder.NameSection = wasm_encoder.NameSection.with_capacity(1024u64)
+    let fn_names: wasm_encoder.NameMap = wasm_encoder.NameMap.with_capacity(512u64)
+    let loc_names: wasm_encoder.IndirectNameMap = wasm_encoder.IndirectNameMap.with_capacity(256u64)
+    let loc_inner: wasm_encoder.NameMap = wasm_encoder.NameMap.with_capacity(64u64)
+    let glob_names: wasm_encoder.NameMap = wasm_encoder.NameMap.with_capacity(64u64)
+    let mem_names: wasm_encoder.NameMap = wasm_encoder.NameMap.with_capacity(32u64)
+    let tbl_names: wasm_encoder.NameMap = wasm_encoder.NameMap.with_capacity(64u64)
+    let data_names: wasm_encoder.NameMap = wasm_encoder.NameMap.with_capacity(64u64)
+    let prod_sec: wasm_encoder.ProducersSection = wasm_encoder.ProducersSection.new()
+    let prod_field: wasm_encoder.ProducersField = wasm_encoder.ProducersField.new()
+    let f: wasm_encoder.Function = wasm_encoder.Function.with_capacity([], 2048u64)
+    let ce: wasm_encoder.ConstExpr = wasm_encoder.ConstExpr.empty()
+
+    let params_buf: Vec<wasm_encoder.ValType> = Vec.with_capacity<wasm_encoder.ValType>(8u64)
+    let results_buf: Vec<wasm_encoder.ValType> = Vec.with_capacity<wasm_encoder.ValType>(8u64)
+    let fn_types: Vec<u32> = Vec.with_capacity<u32>(32u64)
+    let elem_idxs: Vec<u32> = Vec.with_capacity<u32>(16u64)
+    let loc_types: Vec<wasm_encoder.ValType> = Vec.with_capacity<wasm_encoder.ValType>(16u64)
+
+    let h: u64 = FNV_OFFSET
+    let total_wasm_bytes: u64 = 0u64
+
+    let mi: u16 = 0u16
+    while mi < mod_count {
+        module.reset()
+        types.clear()
+        imports.clear()
+        funcs.clear()
+        tables.clear()
+        mems.clear()
+        globals.clear()
+        exports.clear()
+        elems.clear()
+        code.clear()
+        data_sec.clear()
+
+        let mod_name: [u8] = read_utf8_str8(data, mut pos)?
+
+        // 1. TypeSection
+        let type_count: u16 = read_u16(data, mut pos)?
+        let ti: u16 = 0u16
+        while ti < type_count {
+            params_buf.clear()
+            let np: u8 = read_u8(data, mut pos)?
+            let pi: u8 = 0u8
+            while pi < np {
+                params_buf.push(decode_vt(read_u8(data, mut pos)?)?)
+                pi += 1u8
+            }
+            results_buf.clear()
+            let nr: u8 = read_u8(data, mut pos)?
+            let ri: u8 = 0u8
+            while ri < nr {
+                results_buf.push(decode_vt(read_u8(data, mut pos)?)?)
+                ri += 1u8
+            }
+            types.function(params_buf.view_of(), results_buf.view_of())
+            ti += 1u16
+        }
+        module.type_section(types)
+
+        // 2. ImportSection
+        let imp_count: u16 = read_u16(data, mut pos)?
+        let ii: u16 = 0u16
+        while ii < imp_count {
+            let mn: [u8] = read_utf8_str8(data, mut pos)?
+            let nn: [u8] = read_utf8_str8(data, mut pos)?
+            let kind: u8 = read_u8(data, mut pos)?
+            if kind == 0u8 {
+                let fty: u32 = read_u32(data, mut pos)?
+                imports.import_bytes(mn, nn, .Function(fty))
+            } else if kind == 1u8 {
+                let min_p: u32 = read_u32(data, mut pos)?
+                let has_max: u8 = read_u8(data, mut pos)?
+                let max_p: u32 = read_u32(data, mut pos)?
+                let mx: Option<u64> = if has_max != 0u8 { .Some(max_p.to_u64()) } else { .None }
+                imports.import_bytes(mn, nn, .Memory(wasm_encoder.MemoryType.new(min_p.to_u64(), mx)))
+            } else if kind == 2u8 {
+                let min_e: u32 = read_u32(data, mut pos)?
+                let has_max: u8 = read_u8(data, mut pos)?
+                let max_e: u32 = read_u32(data, mut pos)?
+                let mx: Option<u64> = if has_max != 0u8 { .Some(max_e.to_u64()) } else { .None }
+                imports.import_bytes(mn, nn, .Table(wasm_encoder.TableType.funcref(min_e.to_u64(), mx)))
+            } else if kind == 3u8 {
+                let vt: wasm_encoder.ValType = decode_vt(read_u8(data, mut pos)?)?
+                let is_mut: bool = read_u8(data, mut pos)? != 0u8
+                imports.import_bytes(
+                    mn,
+                    nn,
+                    .Global(wasm_encoder.GlobalType { val_type: vt, mutable: is_mut, shared: false }),
+                )
+            } else {
+                fail .BadInput
+            }
+            ii += 1u16
+        }
+        if !imports.is_empty() {
+            module.import_section(imports)
+        }
+
+        // 3. FunctionSection
+        let func_count: u16 = read_u16(data, mut pos)?
+        fn_types.clear()
+        let fi: u16 = 0u16
+        while fi < func_count {
+            let fty: u32 = read_u32(data, mut pos)?
+            fn_types.push(fty)
+            funcs.function(fty)
+            fi += 1u16
+        }
+        module.function_section(funcs)
+
+        // 4. TableSection
+        let tbl_count: u8 = read_u8(data, mut pos)?
+        let tbi: u8 = 0u8
+        while tbi < tbl_count {
+            let ek: u8 = read_u8(data, mut pos)?
+            let min_e: u32 = read_u32(data, mut pos)?
+            let has_max: u8 = read_u8(data, mut pos)?
+            let max_e: u32 = read_u32(data, mut pos)?
+            let mx: Option<u64> = if has_max != 0u8 { .Some(max_e.to_u64()) } else { .None }
+            let rt: wasm_encoder.RefType = if ek == 0u8 {
+                wasm_encoder.RefType.funcref()
+            } else {
+                wasm_encoder.RefType.externref()
+            }
+            tables.table(wasm_encoder.TableType {
+                element_type: rt,
+                minimum: min_e.to_u64(),
+                maximum: mx,
+                table64: false,
+                shared: false,
+            })
+            tbi += 1u8
+        }
+        if !tables.is_empty() {
+            module.table_section(tables)
+        }
+
+        // 5. MemorySection
+        let mem_count: u8 = read_u8(data, mut pos)?
+        let mmi: u8 = 0u8
+        while mmi < mem_count {
+            let min_p: u32 = read_u32(data, mut pos)?
+            let has_max: u8 = read_u8(data, mut pos)?
+            let max_p: u32 = read_u32(data, mut pos)?
+            let mx: Option<u64> = if has_max != 0u8 { .Some(max_p.to_u64()) } else { .None }
+            mems.memory(wasm_encoder.MemoryType.new(min_p.to_u64(), mx))
+            mmi += 1u8
+        }
+        if !mems.is_empty() {
+            module.memory_section(mems)
+        }
+
+        // 6. GlobalSection
+        let glob_count: u16 = read_u16(data, mut pos)?
+        let gi: u16 = 0u16
+        while gi < glob_count {
+            let vt: wasm_encoder.ValType = decode_vt(read_u8(data, mut pos)?)?
+            let is_mut: bool = read_u8(data, mut pos)? != 0u8
+            let ik: u8 = read_u8(data, mut pos)?
+            ce.clear()
+            if ik == 0u8 {
+                ce.push_i32_const(read_i32(data, mut pos)?)
+            } else if ik == 1u8 {
+                ce.push_i64_const(read_i64(data, mut pos)?)
+            } else if ik == 2u8 {
+                ce.push_f32_const_bits(read_u32(data, mut pos)?)
+            } else if ik == 3u8 {
+                ce.push_f64_const_bits(read_u64(data, mut pos)?)
+            } else if ik == 4u8 {
+                let lo: u64 = read_u64(data, mut pos)?
+                let hi: u64 = read_u64(data, mut pos)?
+                ce.push_v128_const(wasm_encoder.V128Value.from_u64x2(lo, hi))
+            } else if ik == 5u8 {
+                ce.push_ref_null(wasm_encoder.HeapType.func())
+            } else if ik == 6u8 {
+                ce.push_global_get(read_u32(data, mut pos)?)
+            } else {
+                fail .BadInput
+            }
+            globals.global(
+                wasm_encoder.GlobalType { val_type: vt, mutable: is_mut, shared: false },
+                ce,
+            )
+            gi += 1u16
+        }
+        if !globals.is_empty() {
+            module.global_section(globals)
+        }
+
+        // 7. ExportSection
+        let exp_count: u16 = read_u16(data, mut pos)?
+        let ei: u16 = 0u16
+        while ei < exp_count {
+            let ename: [u8] = read_utf8_str8(data, mut pos)?
+            let ek_raw: u8 = read_u8(data, mut pos)?
+            let eidx: u32 = read_u32(data, mut pos)?
+            let ek: wasm_encoder.ExportKind = match ek_raw {
+                0u8 => .Func,
+                1u8 => .Table,
+                2u8 => .Memory,
+                3u8 => .Global,
+                _ => fail .BadInput,
+            }
+            exports.export_bytes(ename, ek, eidx)
+            ei += 1u16
+        }
+        if !exports.is_empty() {
+            module.export_section(exports)
+        }
+
+        // 8. StartSection
+        let has_start: u8 = read_u8(data, mut pos)?
+        if has_start != 0u8 {
+            module.start(read_u32(data, mut pos)?)
+        }
+
+        // 9. ElementSection
+        let elem_count: u8 = read_u8(data, mut pos)?
+        let eli: u8 = 0u8
+        while eli < elem_count {
+            let mode: u8 = read_u8(data, mut pos)?
+            if mode == 0u8 {
+                let off: i32 = read_i32(data, mut pos)?
+                let cnt: u16 = read_u16(data, mut pos)?
+                elem_idxs.clear()
+                let k: u16 = 0u16
+                while k < cnt {
+                    elem_idxs.push(read_u32(data, mut pos)?)
+                    k += 1u16
+                }
+                ce.clear()
+                ce.push_i32_const(off)
+                elems.active_functions(.None, ce, elem_idxs.view_of())
+            } else if mode == 1u8 {
+                let cnt: u16 = read_u16(data, mut pos)?
+                elem_idxs.clear()
+                let k: u16 = 0u16
+                while k < cnt {
+                    elem_idxs.push(read_u32(data, mut pos)?)
+                    k += 1u16
+                }
+                elems.passive_functions(elem_idxs.view_of())
+            } else if mode == 2u8 {
+                let cnt: u16 = read_u16(data, mut pos)?
+                elem_idxs.clear()
+                let k: u16 = 0u16
+                while k < cnt {
+                    elem_idxs.push(read_u32(data, mut pos)?)
+                    k += 1u16
+                }
+                elems.declared_functions(elem_idxs.view_of())
+            } else if mode == 3u8 {
+                let tbl: u32 = read_u32(data, mut pos)?
+                let off: i32 = read_i32(data, mut pos)?
+                let cnt: u16 = read_u16(data, mut pos)?
+                elem_idxs.clear()
+                let k: u16 = 0u16
+                while k < cnt {
+                    elem_idxs.push(read_u32(data, mut pos)?)
+                    k += 1u16
+                }
+                ce.clear()
+                ce.push_i32_const(off)
+                elems.active_functions(.Some(tbl), ce, elem_idxs.view_of())
+            } else {
+                fail .BadInput
+            }
+            eli += 1u8
+        }
+        if !elems.is_empty() {
+            module.element_section(elems)
+        }
+
+        // 10. DataCount flag
+        let emit_data_count: u8 = read_u8(data, mut pos)?
+
+        // 11. CodeSection
+        let cfi: u16 = 0u16
+        while cfi < func_count {
+            let nloc: u8 = read_u8(data, mut pos)?
+            loc_types.clear()
+            let li: u8 = 0u8
+            while li < nloc {
+                loc_types.push(decode_vt(read_u8(data, mut pos)?)?)
+                li += 1u8
+            }
+            f.reset_with_locals_types(loc_types.view_of())
+
+            let op_count: u16 = read_u16(data, mut pos)?
+            let oi: u16 = 0u16
+            while oi < op_count {
+                let op: u8 = read_u8(data, mut pos)?
+                match op {
+                    0x01u8 => {
+                        let dst: u32 = read_u8(data, mut pos)?.to_u32()
+                        let lhs: u32 = read_u8(data, mut pos)?.to_u32()
+                        let rhs: u32 = read_u8(data, mut pos)?.to_u32()
+                        let alu: u8 = read_u8(data, mut pos)?
+                        let imm: i32 = read_i32(data, mut pos)?
+                        f.local_get(lhs)
+                        f.local_get(rhs)
+                        match alu {
+                            0u8 => f.i32_add(),
+                            1u8 => f.i32_sub(),
+                            2u8 => f.i32_mul(),
+                            3u8 => f.i32_and(),
+                            4u8 => f.i32_or(),
+                            5u8 => f.i32_xor(),
+                            6u8 => f.i32_shl(),
+                            7u8 => f.i32_shr_u(),
+                            8u8 => f.i32_shr_s(),
+                            9u8 => f.i32_rotl(),
+                            10u8 => f.i32_rotr(),
+                            _ => fail .BadInput,
+                        }
+                        f.i32_const(imm)
+                        f.i32_xor()
+                        f.local_set(dst)
+                    },
+                    0x02u8 => {
+                        let dst: u32 = read_u8(data, mut pos)?.to_u32()
+                        let src: u32 = read_u8(data, mut pos)?.to_u32()
+                        let k: u8 = read_u8(data, mut pos)?
+                        f.local_get(src)
+                        match k {
+                            0u8 => f.i32_clz(),
+                            1u8 => f.i32_ctz(),
+                            2u8 => f.i32_popcnt(),
+                            3u8 => f.i32_extend8_s(),
+                            4u8 => f.i32_extend16_s(),
+                            _ => fail .BadInput,
+                        }
+                        f.local_set(dst)
+                    },
+                    0x03u8 => {
+                        let dst: u32 = read_u8(data, mut pos)?.to_u32()
+                        let lhs: u32 = read_u8(data, mut pos)?.to_u32()
+                        let rhs: u32 = read_u8(data, mut pos)?.to_u32()
+                        let alu: u8 = read_u8(data, mut pos)?
+                        let imm: i64 = read_i64(data, mut pos)?
+                        f.local_get(lhs)
+                        f.local_get(rhs)
+                        match alu {
+                            0u8 => f.i64_add(),
+                            1u8 => f.i64_sub(),
+                            2u8 => f.i64_mul(),
+                            3u8 => f.i64_and(),
+                            4u8 => f.i64_or(),
+                            5u8 => f.i64_xor(),
+                            6u8 => f.i64_rotl(),
+                            7u8 => f.i64_rotr(),
+                            _ => fail .BadInput,
+                        }
+                        f.i64_const(imm)
+                        f.i64_add()
+                        f.local_set(dst)
+                    },
+                    0x04u8 => {
+                        let i64_dst: u32 = read_u8(data, mut pos)?.to_u32()
+                        let i32_src: u32 = read_u8(data, mut pos)?.to_u32()
+                        let i32_dst: u32 = read_u8(data, mut pos)?.to_u32()
+                        f.local_get(i32_src)
+                        f.i64_extend_i32_u()
+                        f.local_get(i64_dst)
+                        f.i64_xor()
+                        f.i64_extend32_s()
+                        f.local_tee(i64_dst)
+                        f.i32_wrap_i64()
+                        f.local_set(i32_dst)
+                    },
+                    0x05u8 => {
+                        let dst: u32 = read_u8(data, mut pos)?.to_u32()
+                        let lhs: u32 = read_u8(data, mut pos)?.to_u32()
+                        let rhs: u32 = read_u8(data, mut pos)?.to_u32()
+                        let fop: u8 = read_u8(data, mut pos)?
+                        let seed: u32 = read_u32(data, mut pos)?
+                        f.local_get(lhs)
+                        f.local_get(rhs)
+                        match fop {
+                            0u8 => f.f64_add(),
+                            1u8 => f.f64_sub(),
+                            2u8 => f.f64_mul(),
+                            3u8 => f.f64_div(),
+                            4u8 => f.f64_min(),
+                            5u8 => f.f64_max(),
+                            6u8 => f.f64_copysign(),
+                            _ => fail .BadInput,
+                        }
+                        f.f64_const_bits(seed_to_f64_bits(seed))
+                        f.f64_add()
+                        f.f64_abs()
+                        f.local_set(dst)
+                    },
+                    0x06u8 => {
+                        let i32_dst: u32 = read_u8(data, mut pos)?.to_u32()
+                        let f64_src: u32 = read_u8(data, mut pos)?.to_u32()
+                        let i64_dst: u32 = read_u8(data, mut pos)?.to_u32()
+                        let is_signed: bool = read_u8(data, mut pos)? != 0u8
+                        f.local_get(f64_src)
+                        if is_signed { f.i32_trunc_sat_f64_s() } else { f.i32_trunc_sat_f64_u() }
+                        f.local_set(i32_dst)
+                        f.local_get(f64_src)
+                        if is_signed { f.i64_trunc_sat_f64_s() } else { f.i64_trunc_sat_f64_u() }
+                        f.local_set(i64_dst)
+                    },
+                    0x07u8 => {
+                        let addr: u32 = read_u8(data, mut pos)?.to_u32()
+                        let val: u32 = read_u8(data, mut pos)?.to_u32()
+                        let off: u64 = read_u16(data, mut pos)?.to_u64()
+                        let sub: u8 = read_u8(data, mut pos)?
+                        f.local_get(addr)
+                        f.i32_const(1023i32)
+                        f.i32_and()
+                        f.local_tee(addr)
+                        match sub {
+                            0u8 => f.i32_load(wasm_encoder.MemArg.new(off, 2u32)),
+                            1u8 => f.i32_load8_u(wasm_encoder.MemArg.new(off, 0u32)),
+                            2u8 => f.i32_load8_s(wasm_encoder.MemArg.new(off, 0u32)),
+                            3u8 => f.i32_load16_u(wasm_encoder.MemArg.new(off, 1u32)),
+                            4u8 => f.i32_load16_s(wasm_encoder.MemArg.new(off, 1u32)),
+                            _ => fail .BadInput,
+                        }
+                        f.local_get(val)
+                        f.i32_add()
+                        f.local_set(val)
+                        f.local_get(addr)
+                        f.local_get(val)
+                        match sub {
+                            0u8 => f.i32_store(wasm_encoder.MemArg.new(off, 2u32)),
+                            1u8 | 2u8 => f.i32_store8(wasm_encoder.MemArg.new(off, 0u32)),
+                            3u8 | 4u8 => f.i32_store16(wasm_encoder.MemArg.new(off, 1u32)),
+                            _ => fail .BadInput,
+                        }
+                    },
+                    0x08u8 => {
+                        let addr: u32 = read_u8(data, mut pos)?.to_u32()
+                        let i64_loc: u32 = read_u8(data, mut pos)?.to_u32()
+                        let f64_loc: u32 = read_u8(data, mut pos)?.to_u32()
+                        let off: u64 = read_u16(data, mut pos)?.to_u64()
+                        f.local_get(addr)
+                        f.i64_load(wasm_encoder.MemArg.new(off, 3u32))
+                        f.local_get(i64_loc)
+                        f.i64_xor()
+                        f.local_set(i64_loc)
+                        f.local_get(addr)
+                        f.local_get(f64_loc)
+                        f.f64_store(wasm_encoder.MemArg.new(off + 8u64, 3u32))
+                    },
+                    0x09u8 => {
+                        let ctr: u32 = read_u8(data, mut pos)?.to_u32()
+                        let acc: u32 = read_u8(data, mut pos)?.to_u32()
+                        let lim: i32 = read_u8(data, mut pos)?.to_i32()
+                        let step: i32 = read_u8(data, mut pos)?.to_i32()
+                        let mul_k: i32 = read_u8(data, mut pos)?.to_i32()
+                        f.i32_const(0i32)
+                        f.local_set(ctr)
+                        f.block(.Empty)
+                        f.loop_(.Empty)
+                        f.local_get(ctr)
+                        f.i32_const(lim)
+                        f.i32_ge_u()
+                        f.br_if(1u32)
+                        f.local_get(acc)
+                        f.i32_const(mul_k)
+                        f.i32_mul()
+                        f.local_get(ctr)
+                        f.i32_xor()
+                        f.local_set(acc)
+                        f.local_get(ctr)
+                        f.i32_const(step)
+                        f.i32_add()
+                        f.local_set(ctr)
+                        f.br(0u32)
+                        f.end()
+                        f.end()
+                    },
+                    0x0Au8 => {
+                        let cond: u32 = read_u8(data, mut pos)?.to_u32()
+                        let res: u32 = read_u8(data, mut pos)?.to_u32()
+                        let thr: i32 = read_i16_as_i32(data, mut pos)?
+                        let tk: i32 = read_i16_as_i32(data, mut pos)?
+                        let ek: i32 = read_i16_as_i32(data, mut pos)?
+                        f.local_get(cond)
+                        f.i32_const(thr)
+                        f.i32_lt_s()
+                        f.if_(.Result(.I32))
+                        f.local_get(res)
+                        f.i32_const(tk)
+                        f.i32_add()
+                        f.else_()
+                        f.local_get(res)
+                        f.i32_const(ek)
+                        f.i32_sub()
+                        f.end()
+                        f.local_set(res)
+                    },
+                    0x0Bu8 => {
+                        let sel: u32 = read_u8(data, mut pos)?.to_u32()
+                        let acc: u32 = read_u8(data, mut pos)?.to_u32()
+                        let k0: i32 = read_i16_as_i32(data, mut pos)?
+                        let k1: i32 = read_i16_as_i32(data, mut pos)?
+                        let k2: i32 = read_i16_as_i32(data, mut pos)?
+                        let k3: i32 = read_i16_as_i32(data, mut pos)?
+                        f.block(.Result(.I32))
+                        f.block(.Empty)
+                        f.block(.Empty)
+                        f.block(.Empty)
+                        f.local_get(sel)
+                        f.i32_const(3i32)
+                        f.i32_and()
+                        f.br_table([0u32, 1u32, 2u32], 2u32)
+                        f.end()
+                        f.local_get(acc)
+                        f.i32_const(k0)
+                        f.i32_add()
+                        f.br(2u32)
+                        f.end()
+                        f.local_get(acc)
+                        f.i32_const(k1)
+                        f.i32_sub()
+                        f.br(1u32)
+                        f.end()
+                        f.local_get(acc)
+                        f.i32_const(k2)
+                        f.i32_xor()
+                        f.i32_const(k3)
+                        f.i32_add()
+                        f.end()
+                        f.local_set(acc)
+                    },
+                    0x0Cu8 => {
+                        let fn_idx: u32 = read_u16(data, mut pos)?.to_u32()
+                        let arg: u32 = read_u8(data, mut pos)?.to_u32()
+                        let dst: u32 = read_u8(data, mut pos)?.to_u32()
+                        f.local_get(arg)
+                        f.call(fn_idx)
+                        f.local_get(dst)
+                        f.i32_add()
+                        f.local_set(dst)
+                    },
+                    0x0Du8 => {
+                        let ty_idx: u32 = read_u8(data, mut pos)?.to_u32()
+                        let tb_idx: u32 = read_u8(data, mut pos)?.to_u32()
+                        let arg: u32 = read_u8(data, mut pos)?.to_u32()
+                        let slot: u32 = read_u8(data, mut pos)?.to_u32()
+                        let dst: u32 = read_u8(data, mut pos)?.to_u32()
+                        f.local_get(arg)
+                        f.local_get(slot)
+                        f.i32_const(3i32)
+                        f.i32_and()
+                        f.call_indirect(ty_idx, tb_idx)
+                        f.local_get(dst)
+                        f.i32_xor()
+                        f.local_set(dst)
+                    },
+                    0x0Eu8 => {
+                        let dst_off: i32 = read_u16(data, mut pos)?.to_i32()
+                        let src_off: i32 = read_u16(data, mut pos)?.to_i32()
+                        let len: i32 = read_u8(data, mut pos)?.to_i32()
+                        let fill_b: i32 = read_u8(data, mut pos)?.to_i32()
+                        f.i32_const(dst_off)
+                        f.i32_const(src_off)
+                        f.i32_const(len)
+                        f.memory_copy(0u32, 0u32)
+                        f.i32_const(dst_off)
+                        f.i32_const(fill_b)
+                        f.i32_const(len)
+                        f.memory_fill(0u32)
+                    },
+                    0x0Fu8 => {
+                        let vd: u32 = read_u8(data, mut pos)?.to_u32()
+                        let va: u32 = read_u8(data, mut pos)?.to_u32()
+                        let vb: u32 = read_u8(data, mut pos)?.to_u32()
+                        let i32_l: u32 = read_u8(data, mut pos)?.to_u32()
+                        let seed: u32 = read_u32(data, mut pos)?
+                        let lane: u8 = read_u8(data, mut pos)?
+                        f.v128_const(seed_to_v128(seed))
+                        f.local_set(va)
+                        f.local_get(i32_l)
+                        f.i32x4_splat()
+                        f.local_set(vb)
+                        f.local_get(va)
+                        f.local_get(vb)
+                        f.i32x4_add()
+                        f.local_get(va)
+                        f.i32x4_mul()
+                        f.local_get(vb)
+                        f.v128_xor()
+                        f.local_get(va)
+                        f.i32x4_sub()
+                        f.local_get(vb)
+                        f.v128_and()
+                        f.local_get(va)
+                        f.v128_or()
+                        f.local_tee(vd)
+                        f.i32x4_extract_lane(lane)
+                        f.local_get(i32_l)
+                        f.i32_add()
+                        f.local_set(i32_l)
+                    },
+                    0x10u8 => {
+                        let vd: u32 = read_u8(data, mut pos)?.to_u32()
+                        let va: u32 = read_u8(data, mut pos)?.to_u32()
+                        let vb: u32 = read_u8(data, mut pos)?.to_u32()
+                        let mem_off: i32 = read_u16(data, mut pos)?.to_i32()
+                        f.i32_const(mem_off)
+                        f.v128_load(wasm_encoder.MemArg.new(0u64, 4u32))
+                        f.local_set(va)
+                        f.local_get(va)
+                        f.local_get(vb)
+                        f.f32x4_add()
+                        f.local_get(va)
+                        f.f32x4_mul()
+                        f.local_get(vb)
+                        f.i8x16_swizzle()
+                        f.local_get(va)
+                        f.i8x16_shuffle(SHUFFLE_LANES)
+                        f.v128_not()
+                        f.local_tee(vd)
+                        f.local_get(vb)
+                        f.i8x16_shuffle(SHUFFLE_LANES)
+                        f.local_get(va)
+                        f.f32x4_add()
+                        f.local_set(vd)
+                        f.i32_const(mem_off)
+                        f.local_get(vd)
+                        f.v128_store(wasm_encoder.MemArg.new(16u64, 4u32))
+                    },
+                    0x11u8 => {
+                        let g_idx: u32 = read_u8(data, mut pos)?.to_u32()
+                        let la: u32 = read_u8(data, mut pos)?.to_u32()
+                        let lb: u32 = read_u8(data, mut pos)?.to_u32()
+                        let lc: u32 = read_u8(data, mut pos)?.to_u32()
+                        f.local_get(la)
+                        f.local_get(lb)
+                        f.local_get(lc)
+                        f.typed_select(.I32)
+                        f.global_get(g_idx)
+                        f.i32_add()
+                        f.global_set(g_idx)
+                    },
+                    0x12u8 => {
+                        let ref_loc: u32 = read_u8(data, mut pos)?.to_u32()
+                        let fn_idx: u32 = read_u16(data, mut pos)?.to_u32()
+                        let dst: u32 = read_u8(data, mut pos)?.to_u32()
+                        f.ref_func(fn_idx)
+                        f.local_tee(ref_loc)
+                        f.ref_is_null()
+                        f.table_size(0u32)
+                        f.i32_add()
+                        f.local_get(dst)
+                        f.i32_xor()
+                        f.local_set(dst)
+                    },
+                    0x13u8 => {
+                        let seg_idx: u32 = read_u8(data, mut pos)?.to_u32()
+                        let dst_off: i32 = read_u16(data, mut pos)?.to_i32()
+                        let len: i32 = read_u8(data, mut pos)?.to_i32()
+                        f.i32_const(dst_off)
+                        f.i32_const(0i32)
+                        f.i32_const(len)
+                        f.memory_init(0u32, seg_idx)
+                    },
+                    0x14u8 => {
+                        let fn_idx: u32 = read_u32(data, mut pos)?
+                        f.call(fn_idx)
+                    },
+                    _ => fail .BadInput,
+                }
+                oi += 1u16
+            }
+
+            if fn_types[cfi.to_u64()] != 2u32 {
+                f.local_get(2u32)
+            }
+            f.end()
+            code.function(f)
+            cfi += 1u16
+        }
+
+        // 12. DataSection
+        let data_count: u8 = read_u8(data, mut pos)?
+        let di: u8 = 0u8
+        while di < data_count {
+            let mode: u8 = read_u8(data, mut pos)?
+            if mode == 0u8 {
+                let off: i32 = read_i32(data, mut pos)?
+                let dlen: u64 = read_u16(data, mut pos)?.to_u64()
+                let seg: [u8] = read_slice(data, mut pos, dlen)?
+                ce.clear()
+                ce.push_i32_const(off)
+                data_sec.active(0u32, ce, seg)
+            } else {
+                let dlen: u64 = read_u16(data, mut pos)?.to_u64()
+                let seg: [u8] = read_slice(data, mut pos, dlen)?
+                data_sec.passive(seg)
+            }
+            di += 1u8
+        }
+
+        if emit_data_count != 0u8 {
+            module.data_count(data_count.to_u32())
+        }
+        module.code_section(code)
+        if !data_sec.is_empty() {
+            module.data_section(data_sec)
+        }
+
+        // 13. Custom "name" section
+        let has_names: u8 = read_u8(data, mut pos)?
+        if has_names != 0u8 {
+            names.clear()
+            names.module_bytes(mod_name)
+
+            let fn_cnt: u32 = read_u16(data, mut pos)?.to_u32()
+            read_name_map_into(data, mut pos, fn_cnt, mut fn_names)?
+            names.functions(fn_names)
+
+            loc_names.clear()
+            let lfn_cnt: u8 = read_u8(data, mut pos)?
+            let lfi: u8 = 0u8
+            while lfi < lfn_cnt {
+                let fidx: u32 = read_u32(data, mut pos)?
+                let lcnt: u32 = read_u8(data, mut pos)?.to_u32()
+                read_name_map_into(data, mut pos, lcnt, mut loc_inner)?
+                loc_names.append(fidx, loc_inner)
+                lfi += 1u8
+            }
+            names.locals(loc_names)
+
+            let gcnt: u32 = read_u8(data, mut pos)?.to_u32()
+            read_name_map_into(data, mut pos, gcnt, mut glob_names)?
+            let mcnt: u32 = read_u8(data, mut pos)?.to_u32()
+            read_name_map_into(data, mut pos, mcnt, mut mem_names)?
+            let tcnt: u32 = read_u8(data, mut pos)?.to_u32()
+            read_name_map_into(data, mut pos, tcnt, mut tbl_names)?
+            let dcnt: u32 = read_u8(data, mut pos)?.to_u32()
+            read_name_map_into(data, mut pos, dcnt, mut data_names)?
+
+            names.tables(tbl_names)
+            names.memories(mem_names)
+            names.globals(glob_names)
+            names.data(data_names)
+            module.name_section(names)
+        }
+
+        // 14. Custom "producers" section
+        let has_prod: u8 = read_u8(data, mut pos)?
+        if has_prod != 0u8 {
+            let tool: [u8] = read_utf8_str8(data, mut pos)?
+            let pver: [u8] = read_utf8_str8(data, mut pos)?
+            prod_field.clear()
+            prod_field.value_bytes(tool, pver)
+            prod_sec.clear()
+            prod_sec.field("processed-by", prod_field)
+            module.producers_section(prod_sec)
+        }
+
+        let wasm: [u8] = module.as_slice()
+        h = mix(h, wasm.len())
+        h = fold_bytes(h, wasm)
+        total_wasm_bytes += wasm.len()
+        mi += 1u16
+    }
+
+    if pos != data.len() {
+        fail .BadInput
+    }
+    h = mix(h, total_wasm_bytes)
+    mix(h, mod_count.to_u64())
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        IrError.BadInput => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    // Build a tiny valid 1-module fixture in memory and verify non-REJECTED checksum
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    b.push_bytes([0x57u8, 0x45u8, 0x4Eu8, 0x43u8]) // "WENC"
+    b.push_u16_le(1u16) // version
+    b.push_u16_le(1u16) // 1 module
+    b.push_u32_le(0u32) // reserved
+    b.push_byte(3u8); b.push_str("mod") // modName
+    // 1 type: (i32, i32) -> (i32)
+    b.push_u16_le(1u16); b.push_byte(2u8); b.push_byte(0u8); b.push_byte(0u8); b.push_byte(1u8); b.push_byte(0u8)
+    // 0 imports
+    b.push_u16_le(0u16)
+    // 1 func of type 0
+    b.push_u16_le(1u16); b.push_u32_le(0u32)
+    // 0 tables, 1 mem, 0 globals
+    b.push_byte(0u8)
+    b.push_byte(1u8); b.push_u32_le(1u32); b.push_byte(0u8); b.push_u32_le(0u32)
+    b.push_u16_le(0u16)
+    // 1 export "f" -> func 0
+    b.push_u16_le(1u16); b.push_byte(1u8); b.push_str("f"); b.push_byte(0u8); b.push_u32_le(0u32)
+    // no start, 0 elems, no data count
+    b.push_byte(0u8); b.push_byte(0u8); b.push_byte(0u8)
+    // func 0 body: 1 local (i32), 1 op (I32Arith)
+    b.push_byte(1u8); b.push_byte(0u8)
+    b.push_u16_le(1u16)
+    b.push_byte(0x01u8); b.push_byte(2u8); b.push_byte(0u8); b.push_byte(1u8); b.push_byte(0u8); b.push_u32_le(7u32)
+    // 0 data, no names, no producers
+    b.push_byte(0u8); b.push_byte(0u8); b.push_byte(0u8)
+
+    let cs: u64 = one_call(b.view_of())
+    assert cs != REJECTED
+    assert run_kernel(b.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

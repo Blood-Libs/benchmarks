@@ -1,18 +1,18 @@
-# Blood-Libs/benchmarks — Blood `v0.0.26` vs Rust `1.101` (140 Libraries)
+# Blood-Libs/benchmarks — Blood `v0.0.26` vs Rust `1.101` (148 Libraries)
 
-Reproducible, anti-cheat-verified **Native Linux x86_64 + Freestanding `wasm32-unknown-unknown`** benchmark suite comparing all **140 pure-Blood libraries** in [`Blood-Libs`](https://github.com/Blood-Libs) against their upstream Rust crates.
+Reproducible, anti-cheat-verified **Native Linux x86_64 + Freestanding `wasm32-unknown-unknown`** benchmark suite comparing all **148 pure-Blood libraries** in [`Blood-Libs`](https://github.com/Blood-Libs) against their upstream Rust crates.
 
-## Summary Across All 140 Libraries (No Cherry-Picking)
+## Summary Across All 148 Libraries (No Cherry-Picking)
 
-| Metric | All 140 Libraries (Score) | Geometric Mean (All 140) | Wave 1 Optimized (14 Libs) |
+| Metric | All 148 Libraries (Score) | Geometric Mean (All 148) | Wave 1 Optimized (14 Libs) |
 |---|---|---|---|
-| **Native LLVM Tests (`--engine native`)** | **140/140 repos · 4,755/4,755 tests** | — | `0 failed, 0 refused` (255.3s across 967,282 LOC) |
-| **Native x86_64 Speed** | **Blood 134/140** · Rust 6/140 | **Blood 2.53× faster** | **Blood 14/14** (**Blood 2.03× faster**; **2.44×** over `v0.1.0`) |
-| **Freestanding `wasm32-unknown-unknown` (0 imports)** | **Blood 140/140 (100%)** · Rust 122/140 (87%) | — | 18 Rust crates require `wasm-bindgen` / fail freestanding |
-| **WASM32 Speed (Node v22 V8, 122 shared pairs)** | **Blood 107/122** · Rust 15/122 | **Blood 2.07× faster** | **Blood 6/9** (**Blood 1.46× faster**) |
-| **WASM32 Size (`size + wasm-opt -Oz` gz, 122 pairs)** | **Blood 105/122** | **-50%** (2.00× smaller) | Smallest: `3.0 KiB` (`fix-protocol`), `3.2 KiB` (`coap-wire`), up to -94% |
-| **Native ELF Binary Size** | **Blood 138/140** | **-55%** (2.21× smaller) | Up to −87% (`rrule`, `sqlparser`, `tantivy`) |
-| **Native Peak RSS** | **Blood 133/140** | **-24%** | Up to −74% (`tantivy`), −69% (`fst`), −63% (`rrule`) |
+| **Native LLVM Tests (`--engine native`)** | **148/148 repos · 5,055/5,055 tests** | — | `0 failed, 0 refused` (263.0s across 1,005,433 LOC) |
+| **Native x86_64 Speed** | **Blood 142/148** · Rust 6/148 | **Blood 2.52× faster** | **Blood 14/14** (**Blood 2.03× faster**; **2.44×** over `v0.1.0`) |
+| **Freestanding `wasm32-unknown-unknown` (0 imports)** | **Blood 148/148 (100%)** · Rust 129/148 (87%) | — | 19 Rust crates require `wasm-bindgen` / fail freestanding |
+| **WASM32 Speed (Node v22 V8, 129 shared pairs)** | **Blood 114/129** · Rust 15/129 | **Blood 2.10× faster** | **Blood 6/9** (**Blood 1.46× faster**) |
+| **WASM32 Size (`size + wasm-opt -Oz` gz, 129 pairs)** | **Blood 112/129** | **-51%** (2.04× smaller) | Smallest: `3.0 KiB` (`fix-protocol`), `3.2 KiB` (`coap-wire`), up to -94% |
+| **Native ELF Binary Size** | **Blood 145/148** | **-55%** (2.20× smaller) | Up to −87% (`rrule`, `sqlparser`, `tantivy`) |
+| **Native Peak RSS** | **Blood 141/148** | **-24%** | Up to −74% (`tantivy`), −69% (`fst`), −63% (`rrule`) |
 
 ## Hardware, Toolchains & Anti-Cheat Gates
 
@@ -21,7 +21,7 @@ Reproducible, anti-cheat-verified **Native Linux x86_64 + Freestanding `wasm32-u
 - **Build flags:** Blood uses `0 unsafe`, `caps: []`, default overflow traps enabled (`--release --opt 3 --lto thin` native; `--opt 3` / `--opt z` WASM). Rust uses `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`, and `+simd128 --stack-first -zstack-size=1048576` for WASM32.
 - **Hard anti-cheat gates:** deterministic fixture SHA-256; exact FNV-1a 64-bit payload checksum equality (`Blood Native == Rust Native == Blood WASM == Rust WASM`); `imports.length === 0` and stripped `name` section in WASM; `5×` liveness scaling check (`T(5·iters)/T(iters) ∈ [3.2, 7.0]`); 15 ABBA samples (native) and 21 ABBA samples (WASM).
 
-## Native x86_64 Results (140/140)
+## Native x86_64 Results (148/148)
 
 | # | Library | Ver | Blood ms/call | Rust ms/call | Faster | Blood RSS | Rust RSS | Blood ELF | Rust ELF | Δ ELF |
 |---|---|---|---:|---:|---|---:|---:|---:|---:|---:|
@@ -165,6 +165,14 @@ Reproducible, anti-cheat-verified **Native Linux x86_64 + Freestanding `wasm32-u
 | 138 | [`netflow-ipfix`](https://github.com/Blood-Libs/netflow-ipfix) | `v0.1.0` | 0.084 | 0.402 | **Blood 4.77×** | 1900 KiB | 2276 KiB | 189.7 KiB | 464.9 KiB | -59% |
 | 139 | [`smtlib2`](https://github.com/Blood-Libs/smtlib2) | `v0.1.0` | 1.023 | 7.903 | **Blood 7.72×** | 2168 KiB | 3512 KiB | 216.5 KiB | 504.1 KiB | -57% |
 | 140 | [`vcd-waveform`](https://github.com/Blood-Libs/vcd-waveform) | `v0.1.0` | 0.208 | 0.882 | **Blood 4.24×** | 1912 KiB | 2156 KiB | 205.5 KiB | 343.4 KiB | -40% |
+| 141 | [`wasm-encoder`](https://github.com/Blood-Libs/wasm-encoder) | `v0.1.0` | 0.347 | 0.605 | **Blood 1.74×** | 1940 KiB | 2136 KiB | 452.3 KiB | 348.1 KiB | +30% |
+| 142 | [`zvariant-dbus`](https://github.com/Blood-Libs/zvariant-dbus) | `v0.1.0` | 0.171 | 0.799 | **Blood 4.67×** | 1880 KiB | 2528 KiB | 176.6 KiB | 658.2 KiB | -73% |
+| 143 | [`bcp47-langtag`](https://github.com/Blood-Libs/bcp47-langtag) | `v0.1.0` | 0.425 | 0.702 | **Blood 1.65×** | 1616 KiB | 2324 KiB | 163.8 KiB | 357.3 KiB | -54% |
+| 144 | [`ar-cpio-archive`](https://github.com/Blood-Libs/ar-cpio-archive) | `v0.1.0` | 0.177 | 0.196 | **Blood 1.11×** | 1816 KiB | 2212 KiB | 161.2 KiB | 315.6 KiB | -49% |
+| 145 | [`ply-mesh`](https://github.com/Blood-Libs/ply-mesh) | `v0.1.0` | 0.122 | 0.827 | **Blood 6.80×** | 1924 KiB | 2184 KiB | 192.4 KiB | 405.5 KiB | -53% |
+| 146 | [`las-lidar`](https://github.com/Blood-Libs/las-lidar) | `v0.1.0` | 0.083 | 0.240 | **Blood 2.91×** | 1872 KiB | 2460 KiB | 150.1 KiB | 372.1 KiB | -60% |
+| 147 | [`ebml-mkv`](https://github.com/Blood-Libs/ebml-mkv) | `v0.1.0` | 0.156 | 0.186 | **Blood 1.19×** | 1912 KiB | 2136 KiB | 173.5 KiB | 336.3 KiB | -48% |
+| 148 | [`modbus-wire`](https://github.com/Blood-Libs/modbus-wire) | `v0.1.0` | 0.400 | 0.863 | **Blood 2.16×** | 1908 KiB | 2224 KiB | 152.0 KiB | 310.3 KiB | -51% |
 
 ## WASM32 Results (`wasm32-unknown-unknown`, Node v22 V8, 0 Host Imports)
 
@@ -310,6 +318,14 @@ Reproducible, anti-cheat-verified **Native Linux x86_64 + Freestanding `wasm32-u
 | 138 | [`netflow-ipfix`](https://github.com/Blood-Libs/netflow-ipfix) | 0.090 | 0.542 | **Blood 6.01×** | 17.8 KiB | 63.8 KiB | **13.1 KiB** | 55.0 KiB | -76% |
 | 139 | [`smtlib2`](https://github.com/Blood-Libs/smtlib2) | 1.172 | N/A | **Blood only** | 28.3 KiB | N/A | **21.0 KiB** | N/A | — |
 | 140 | [`vcd-waveform`](https://github.com/Blood-Libs/vcd-waveform) | 0.259 | 1.406 | **Blood 5.44×** | 38.2 KiB | 37.1 KiB | **33.2 KiB** | 36.8 KiB | -10% |
+| 141 | [`wasm-encoder`](https://github.com/Blood-Libs/wasm-encoder) | 0.549 | 0.965 | **Blood 1.76×** | 52.1 KiB | 18.8 KiB | **15.3 KiB** | 16.2 KiB | -6% |
+| 142 | [`zvariant-dbus`](https://github.com/Blood-Libs/zvariant-dbus) | 0.225 | 1.236 | **Blood 5.49×** | 14.0 KiB | 102.7 KiB | **10.0 KiB** | 83.6 KiB | -88% |
+| 143 | [`bcp47-langtag`](https://github.com/Blood-Libs/bcp47-langtag) | 0.451 | 1.093 | **Blood 2.42×** | 7.5 KiB | 30.5 KiB | **5.5 KiB** | 18.5 KiB | -70% |
+| 144 | [`ar-cpio-archive`](https://github.com/Blood-Libs/ar-cpio-archive) | 0.183 | 0.208 | **Blood 1.14×** | 8.2 KiB | 20.5 KiB | **4.6 KiB** | 20.3 KiB | -77% |
+| 145 | [`ply-mesh`](https://github.com/Blood-Libs/ply-mesh) | 0.162 | 1.748 | **Blood 10.77×** | 32.8 KiB | 57.5 KiB | **30.2 KiB** | 51.9 KiB | -42% |
+| 146 | [`las-lidar`](https://github.com/Blood-Libs/las-lidar) | 0.092 | N/A | **Blood only** | 4.1 KiB | N/A | **3.6 KiB** | N/A | — |
+| 147 | [`ebml-mkv`](https://github.com/Blood-Libs/ebml-mkv) | 0.158 | 0.218 | **Blood 1.38×** | 8.4 KiB | 26.7 KiB | **6.5 KiB** | 27.3 KiB | -76% |
+| 148 | [`modbus-wire`](https://github.com/Blood-Libs/modbus-wire) | 0.441 | 0.955 | **Blood 2.17×** | 6.2 KiB | 10.7 KiB | **5.1 KiB** | 10.5 KiB | -51% |
 
 ## Wave 1 Optimization Evolution (`v0.1.0` → `v0.2.0`)
 
@@ -472,6 +488,14 @@ Reproducible, anti-cheat-verified **Native Linux x86_64 + Freestanding `wasm32-u
 - **`netflow-ipfix`**: **Blood is 4.77× faster natively** (`0.084 ms` vs `0.402 ms`) and **Blood is 6.01× faster in WASM32** (-76% `Oz` gz), with `0 unsafe`, `caps: []`, -59% native ELF, and -17% Peak RSS.
 - **`smtlib2`**: **Blood is 7.72× faster natively** (`1.023 ms` vs `7.903 ms`) and Blood runs **100% freestanding in WASM32** (`1.172 ms`, `21.0 KiB` `Oz` gz, `0` host imports), whereas `smt2parser` 0.6.1 fails freestanding `wasm32-unknown-unknown`, with `0 unsafe`, `caps: []`, -57% native ELF, and -38% Peak RSS.
 - **`vcd-waveform`**: **Blood is 4.24× faster natively** (`0.208 ms` vs `0.882 ms`) and **Blood is 5.44× faster in WASM32** (-10% `Oz` gz), with `0 unsafe`, `caps: []`, -40% native ELF, and -11% Peak RSS.
+- **`wasm-encoder`**: **Blood is 1.74× faster natively** (`0.347 ms` vs `0.605 ms`) and **Blood is 1.76× faster in WASM32** (-6% `Oz` gz), with `0 unsafe`, `caps: []`, +30% native ELF, and -9% Peak RSS.
+- **`zvariant-dbus`**: **Blood is 4.67× faster natively** (`0.171 ms` vs `0.799 ms`) and **Blood is 5.49× faster in WASM32** (-88% `Oz` gz), with `0 unsafe`, `caps: []`, -73% native ELF, and -26% Peak RSS.
+- **`bcp47-langtag`**: **Blood is 1.65× faster natively** (`0.425 ms` vs `0.702 ms`) and **Blood is 2.42× faster in WASM32** (-70% `Oz` gz), with `0 unsafe`, `caps: []`, -54% native ELF, and -30% Peak RSS.
+- **`ar-cpio-archive`**: **Blood is 1.11× faster natively** (`0.177 ms` vs `0.196 ms`) and **Blood is 1.14× faster in WASM32** (-77% `Oz` gz), with `0 unsafe`, `caps: []`, -49% native ELF, and -18% Peak RSS.
+- **`ply-mesh`**: **Blood is 6.80× faster natively** (`0.122 ms` vs `0.827 ms`) and **Blood is 10.77× faster in WASM32** (-42% `Oz` gz), with `0 unsafe`, `caps: []`, -53% native ELF, and -12% Peak RSS.
+- **`las-lidar`**: **Blood is 2.91× faster natively** (`0.083 ms` vs `0.240 ms`) and Blood runs **100% freestanding in WASM32** (`0.092 ms`, `3.6 KiB` `Oz` gz, `0` host imports), whereas `las` 0.11.3 fails freestanding `wasm32-unknown-unknown`, with `0 unsafe`, `caps: []`, -60% native ELF, and -24% Peak RSS.
+- **`ebml-mkv`**: **Blood is 1.19× faster natively** (`0.156 ms` vs `0.186 ms`) and **Blood is 1.38× faster in WASM32** (-76% `Oz` gz), with `0 unsafe`, `caps: []`, -48% native ELF, and -10% Peak RSS.
+- **`modbus-wire`**: **Blood is 2.16× faster natively** (`0.400 ms` vs `0.863 ms`) and **Blood is 2.17× faster in WASM32** (-51% `Oz` gz), with `0 unsafe`, `caps: []`, -51% native ELF, and -14% Peak RSS.
 
 ## License
 

@@ -1,0 +1,27 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+# Pure-Rust D-Bus & GVariant wire codec (`dbus2/zbus` / `zvariant 5.15.2`, MIT).
+# With `default-features = false` + `features = ["gvariant"]`, runtime dependencies are
+# strictly pure Rust (`endi`, `serde`, `winnow`, `zcheapstr`, `zvariant_utils`), compiling
+# cleanly to native x86_64 and freestanding `wasm32-unknown-unknown` with 0 host imports.
+zvariant = { version = "5.15.2", default-features = false, features = ["gvariant"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

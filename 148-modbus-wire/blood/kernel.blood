@@ -1,0 +1,201 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+const UNIT_ID: u8 = 1u8
+const PROTO_TCP: u8 = 0u8
+const PROTO_RTU: u8 = 1u8
+const PROTO_ASCII: u8 = 2u8
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline
+priv fn init_storage(mut s: modbus_wire.ModbusStorageSmall) {
+    let i: u64 = 0u64
+    while i < modbus_wire.SMALL_STORAGE_SIZE {
+        s.coils[i] = ((i * 7u64 + 3u64) % 5u64) < 2u64
+        s.discretes[i] = ((i * 11u64 + 5u64) % 7u64) < 3u64
+        s.holdings[i] = ((i * 257u64 + 0x1357u64) & 0xFFFFu64).to_u16()
+        s.inputs[i] = ((i * 521u64 + 0x2468u64) & 0xFFFFu64).to_u16()
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { modbus_wire.ModbusError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let frame_count: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+
+    let store: modbus_wire.ModbusStorageSmall = modbus_wire.ModbusStorageSmall.new()
+    init_storage(mut store)
+    let out_buf: [u8; 520] = [0u8; 520]
+
+    while pos < n {
+        if n - pos < 3u64 {
+            fail modbus_wire.ModbusError.TruncatedFrame { needed: pos + 3u64, actual: n }
+        }
+        let proto_byte: u8 = data[pos]
+        let frame_len: u64 = std.bytes.load_u16_be(data, pos + 1u64).to_u64()
+        pos += 3u64
+        if frame_len == 0u64 || n - pos < frame_len {
+            fail modbus_wire.ModbusError.TruncatedFrame { needed: pos + frame_len, actual: n }
+        }
+        let proto: modbus_wire.ModbusProto = if proto_byte == PROTO_TCP {
+            .Tcp
+        } else if proto_byte == PROTO_RTU {
+            .Rtu
+        } else if proto_byte == PROTO_ASCII {
+            .Ascii
+        } else {
+            fail modbus_wire.ModbusError.InvalidAsciiFraming
+        }
+
+        let req_frame: [u8] = data[pos..pos + frame_len]
+        pos += frame_len
+
+        let resp_len: u64 = store.process_request_frame(proto, UNIT_ID, req_frame, mut out_buf)?
+        if resp_len == 0u64 {
+            fail modbus_wire.ModbusError.TruncatedFrame { needed: 1u64, actual: 0u64 }
+        }
+
+        h = mix(h, proto_byte.to_u64())
+        h = mix(h, resp_len)
+        h = fold_bytes(h, out_buf[0u64..resp_len])
+        frame_count += 1u64
+    }
+
+    if frame_count == 0u64 {
+        fail modbus_wire.ModbusError.TruncatedFrame { needed: 3u64, actual: 0u64 }
+    }
+    mix(h, frame_count)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        modbus_wire.ModbusError.TruncatedFrame { .. }
+        | modbus_wire.ModbusError.InvalidProtocolId { .. }
+        | modbus_wire.ModbusError.InvalidMbapLength { .. }
+        | modbus_wire.ModbusError.FrameLengthMismatch { .. }
+        | modbus_wire.ModbusError.CrcMismatch { .. }
+        | modbus_wire.ModbusError.LrcMismatch { .. }
+        | modbus_wire.ModbusError.InvalidAsciiFraming
+        | modbus_wire.ModbusError.InvalidHexByte { .. }
+        | modbus_wire.ModbusError.FrameTooLarge { .. }
+        | modbus_wire.ModbusError.BufferTooSmall { .. }
+        | modbus_wire.ModbusError.UnsupportedFunction { .. }
+        | modbus_wire.ModbusError.InvalidExceptionCode { .. }
+        | modbus_wire.ModbusError.InvalidQuantity { .. }
+        | modbus_wire.ModbusError.InvalidByteCount { .. }
+        | modbus_wire.ModbusError.InvalidCoilValue { .. }
+        | modbus_wire.ModbusError.InvalidAddress { .. }
+        | modbus_wire.ModbusError.UnitIdMismatch { .. }
+        | modbus_wire.ModbusError.TransactionIdMismatch { .. }
+        | modbus_wire.ModbusError.FunctionMismatch { .. }
+        | modbus_wire.ModbusError.ExceptionResponse { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+test "bench_kernel_smoke_and_zero_alloc" {
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tmp: [u8; 516] = [0u8; 516]
+
+    // 1) TCP FC10 WriteMultipleRegisters
+    let n1: u64 = modbus_wire.encode_write_registers_request_into_slice(
+        .Tcp,
+        1u16,
+        1u8,
+        10u16,
+        [0xAAAAu16, 0xBBBBu16, 0xCCCCu16],
+        mut tmp,
+    )?
+    stream.push_byte(PROTO_TCP)
+    stream.push_u16_be(n1.to_u16())
+    stream.push_bytes(tmp[0u64..n1])
+
+    // 2) RTU FC03 ReadHoldingRegisters back
+    let n2: u64 = modbus_wire.encode_rtu_request_into_slice(
+        1u8,
+        .ReadHoldingRegisters { start_addr: 10u16, quantity: 3u16 },
+        mut tmp,
+    )?
+    stream.push_byte(PROTO_RTU)
+    stream.push_u16_be(n2.to_u16())
+    stream.push_bytes(tmp[0u64..n2])
+
+    // 3) ASCII FC0F WriteMultipleCoils
+    let n3: u64 = modbus_wire.encode_write_coils_request_into_slice(
+        .Ascii,
+        0u16,
+        1u8,
+        20u16,
+        [true, false, true, true, false, true, true, false, true],
+        mut tmp,
+    )?
+    stream.push_byte(PROTO_ASCII)
+    stream.push_u16_be(n3.to_u16())
+    stream.push_bytes(tmp[0u64..n3])
+
+    // 4) ASCII FC01 ReadCoils back
+    let n4: u64 = modbus_wire.encode_ascii_request_into_slice(
+        1u8,
+        .ReadCoils { start_addr: 20u16, quantity: 9u16 },
+        mut tmp,
+    )?
+    stream.push_byte(PROTO_ASCII)
+    stream.push_u16_be(n4.to_u16())
+    stream.push_bytes(tmp[0u64..n4])
+
+    // 5) TCP FC03 OOB -> IllegalDataAddress exception response
+    let n5: u64 = modbus_wire.encode_tcp_request_into_slice(
+        2u16,
+        1u8,
+        .ReadHoldingRegisters { start_addr: 996u16, quantity: 10u16 },
+        mut tmp,
+    )?
+    stream.push_byte(PROTO_TCP)
+    stream.push_u16_be(n5.to_u16())
+    stream.push_bytes(tmp[0u64..n5])
+
+    let cs: u64 = one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

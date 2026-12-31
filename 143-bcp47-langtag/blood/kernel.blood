@@ -1,0 +1,291 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+const MAGIC_BCP4: u32 = 0x4243_5034u32
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_language(h0: u64, l: bcp47_langtag.Language) -> u64 {
+    let n: u64 = l.byte_len()
+    let h: u64 = mix(h0, n)
+    let i: u64 = 0u64
+    while i < n {
+        h = (h ^ l.byte_at(i).to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_script(h0: u64, s: bcp47_langtag.Script) -> u64 {
+    let h: u64 = mix(h0, 1u64)
+    h = (h ^ s.byte_at(0u64).to_u64()) * FNV_PRIME
+    h = (h ^ s.byte_at(1u64).to_u64()) * FNV_PRIME
+    h = (h ^ s.byte_at(2u64).to_u64()) * FNV_PRIME
+    (h ^ s.byte_at(3u64).to_u64()) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_region(h0: u64, r: bcp47_langtag.Region) -> u64 {
+    let h: u64 = mix(h0, 1u64)
+    h = (h ^ r.byte_at(0u64).to_u64()) * FNV_PRIME
+    h = (h ^ r.byte_at(1u64).to_u64()) * FNV_PRIME
+    if r.is_numeric() {
+        h = (h ^ r.byte_at(2u64).to_u64()) * FNV_PRIME
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_variant(h0: u64, v: bcp47_langtag.Variant) -> u64 {
+    let n: u64 = v.byte_len()
+    let h: u64 = mix(h0, n)
+    let i: u64 = 0u64
+    while i < n {
+        h = (h ^ v.byte_at(i).to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 12u64 {
+        return REJECTED
+    }
+    if std.bytes.load_u32_be(data, 0u64) != MAGIC_BCP4 {
+        return REJECTED
+    }
+    let count_a: u64 = std.bytes.load_u32_be(data, 4u64).to_u64()
+    let count_b: u64 = std.bytes.load_u32_be(data, 8u64).to_u64()
+    if count_a == 0u64 && count_b == 0u64 {
+        return REJECTED
+    }
+
+    let pos: u64 = 12u64
+    let h: u64 = FNV_OFFSET
+    let scratch: [u8; 256] = [0u8; 256]
+
+    let valid_a: u64 = 0u64
+    let invalid_a: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count_a {
+        if n - pos < 2u64 {
+            return REJECTED
+        }
+        let rec_len: u64 = std.bytes.load_u16_be(data, pos).to_u64()
+        pos += 2u64
+        if n - pos < rec_len {
+            return REJECTED
+        }
+        let raw: [u8] = data[pos..pos + rec_len]
+        pos += rec_len
+
+        let parsed: Result<bcp47_langtag.LanguageTagView, bcp47_langtag.LangTagError> =
+            try bcp47_langtag.LanguageTagView.parse(raw)
+        match parsed {
+            .Ok(view) => {
+                let norm_res: Result<u64, bcp47_langtag.LangTagError> =
+                    try view.normalize_case_to_slice(raw, mut scratch)
+                let norm_len: u64 = match norm_res {
+                    .Ok(l) => l,
+                    .Err(_) => return REJECTED,
+                }
+                let norm: [u8] = scratch[0u64..norm_len]
+                valid_a += 1u64
+                h = mix(h, 1u64)
+                h = mix(h, norm_len)
+                h = fold_bytes(h, norm)
+
+                let pl: [u8] = view.primary_language(norm)
+                h = mix(h, pl.len())
+                h = fold_bytes(h, pl)
+
+                match view.script(norm) {
+                    .Some(sc) => {
+                        h = mix(h, 1u64)
+                        h = fold_bytes(h, sc)
+                    },
+                    .None => h = mix(h, 0u64),
+                }
+                match view.region_bytes(norm) {
+                    .Some(rg) => {
+                        h = mix(h, 1u64)
+                        h = fold_bytes(h, rg)
+                    },
+                    .None => h = mix(h, 0u64),
+                }
+                match view.variants_raw(norm) {
+                    .Some(vr) => {
+                        h = mix(h, 1u64)
+                        h = fold_bytes(h, vr)
+                    },
+                    .None => h = mix(h, 0u64),
+                }
+                match view.extensions_raw(norm) {
+                    .Some(ex) => {
+                        h = mix(h, 1u64)
+                        h = fold_bytes(h, ex)
+                    },
+                    .None => h = mix(h, 0u64),
+                }
+                match view.private_use(norm) {
+                    .Some(pu) => {
+                        h = mix(h, 1u64)
+                        h = fold_bytes(h, pu)
+                    },
+                    .None => h = mix(h, 0u64),
+                }
+            },
+            .Err(_) => {
+                invalid_a += 1u64
+                h = mix(h, 0u64)
+                h = mix(h, rec_len)
+            },
+        }
+        i += 1u64
+    }
+
+    let valid_b: u64 = 0u64
+    let invalid_b: u64 = 0u64
+    let j: u64 = 0u64
+    while j < count_b {
+        if n - pos < 2u64 {
+            return REJECTED
+        }
+        let rec_len: u64 = std.bytes.load_u16_be(data, pos).to_u64()
+        pos += 2u64
+        if n - pos < rec_len {
+            return REJECTED
+        }
+        let raw: [u8] = data[pos..pos + rec_len]
+        pos += rec_len
+
+        let parsed: Result<bcp47_langtag.LanguageIdentifier, bcp47_langtag.LangTagError> =
+            try bcp47_langtag.LanguageIdentifier.parse(raw)
+        match parsed {
+            .Ok(li) => {
+                valid_b += 1u64
+                h = mix(h, 1u64)
+                h = fold_language(h, li.language)
+                match li.script() {
+                    .Some(sc) => h = fold_script(h, sc),
+                    .None => h = mix(h, 0u64),
+                }
+                match li.territory() {
+                    .Some(rg) => h = fold_region(h, rg),
+                    .None => h = mix(h, 0u64),
+                }
+                let vc: u64 = li.variant_count()
+                h = mix(h, vc)
+                let vi: u64 = 0u64
+                while vi < vc {
+                    match li.variant_at(vi) {
+                        .Some(v) => h = fold_variant(h, v),
+                        .None => (),
+                    }
+                    vi += 1u64
+                }
+                let fmt_res: Result<u64, bcp47_langtag.LangTagError> =
+                    try li.write_to_slice(mut scratch)
+                let fmt_len: u64 = match fmt_res {
+                    .Ok(l) => l,
+                    .Err(_) => return REJECTED,
+                }
+                h = mix(h, fmt_len)
+                h = fold_bytes(h, scratch[0u64..fmt_len])
+            },
+            .Err(_) => {
+                invalid_b += 1u64
+                h = mix(h, 0u64)
+                h = mix(h, rec_len)
+            },
+        }
+        j += 1u64
+    }
+
+    if pos != n {
+        return REJECTED
+    }
+    h = mix(h, valid_a)
+    h = mix(h, invalid_a)
+    h = mix(h, valid_b)
+    mix(h, invalid_b)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_one_call_zero_alloc(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+priv fn push_rec(mut s: std.bytes.Bytes, item: [u8]) {
+    s.push_u16_be(item.len().to_u16())
+    s.push_bytes(item)
+}
+
+test "bench_kernel_smoke_and_zero_alloc" {
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_u32_be(MAGIC_BCP4)
+    stream.push_u32_be(6u32)
+    stream.push_u32_be(5u32)
+
+    // Block A: valid normal, extlang, -u-, grandfathered, private-use, invalid
+    push_rec(mut stream, "PT-latn-br")
+    push_rec(mut stream, "zh-cmn-hans-cn-u-ca-chinese")
+    push_rec(mut stream, "en-us-u-ca-gregory-nu-latn")
+    push_rec(mut stream, "I-KLINGON")
+    push_rec(mut stream, "X-Private-Tag")
+    push_rec(mut stream, "en--US")
+
+    // Block B: valid `-`, `_`, unsorted/dup variants, und, invalid
+    push_rec(mut stream, "PT_latn_br")
+    push_rec(mut stream, "pl_macos_Windows_nedis_macos_aRabic")
+    push_rec(mut stream, "es_419")
+    push_rec(mut stream, "UND-Latn")
+    push_rec(mut stream, "en-US-u-ca-gregory")
+
+    let cs: u64 = run_one_call_zero_alloc(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

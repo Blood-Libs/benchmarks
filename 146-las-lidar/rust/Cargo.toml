@@ -1,0 +1,27 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# ASPRS LAS 1.0-1.4 reader/writer (`gadomski/las-rs`, MIT, v0.11.3).
+# With `default-features = false`, optional `laz`/`laz-parallel` compression backends
+# are disabled. Runtime read path (`Reader::new` -> `Header::new` -> `read_all` ->
+# `PointData::points`) uses only pure-Rust `byteorder`, `chrono::NaiveDate`, `log`,
+# `num-traits`, `thiserror`, and `uuid::from_bytes` (no `getrandom`, no `Utc::now()`).
+las = { version = "0.11.3", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

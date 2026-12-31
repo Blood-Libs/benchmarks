@@ -156,6 +156,14 @@ const ALL_SLUGS = [
   '138-netflow-ipfix',
   '139-smtlib2',
   '140-vcd-waveform',
+  '141-wasm-encoder',
+  '142-zvariant-dbus',
+  '143-bcp47-langtag',
+  '144-ar-cpio-archive',
+  '145-ply-mesh',
+  '146-las-lidar',
+  '147-ebml-mkv',
+  '148-modbus-wire',
 ];
 
 const P = 0x100000001b3n;
