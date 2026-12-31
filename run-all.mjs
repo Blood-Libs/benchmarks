@@ -124,6 +124,14 @@ const ALL_SLUGS = [
   '106-gpx-kml',
   '107-openpgp-wire',
   '108-pcap-ether',
+  '109-typst-syntax',
+  '110-flatbuffers',
+  '111-audio-tags',
+  '112-h3-hex',
+  '113-imap-smtp-wire',
+  '114-thrift-wire',
+  '115-java-classfile',
+  '116-bzip2',
 ];
 
 const P = 0x100000001b3n;

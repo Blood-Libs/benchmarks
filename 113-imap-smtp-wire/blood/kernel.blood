@@ -1,0 +1,471 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h: u64, bs: [u8]) -> u64 {
+    let n: u64 = bs.len()
+    let acc: u64 = mix(h, n)
+    let i: u64 = 0u64
+    while i < n {
+        acc = (acc ^ bs[i].to_u64()) * FNV_PRIME
+        i = i + 1u64
+    }
+    acc
+}
+
+fn fold_str(h: u64, s: str) -> u64 {
+    let bs: [u8] = s
+    fold_bytes(h, bs)
+}
+
+fn fold_nstring(h: u64, ns: imap_smtp_wire.NString) -> u64 {
+    match ns.as_bytes() {
+        .None => mix(h, 0u64),
+        .Some(bs) => fold_bytes(mix(h, 1u64), bs),
+    }
+}
+
+fn fold_mailbox(h: u64, mbx: imap_smtp_wire.Mailbox) -> u64 {
+    match mbx {
+        .Inbox => fold_str(mix(h, 1u64), "INBOX"),
+        .Other(_) => fold_bytes(mix(h, 2u64), mbx.as_bytes()),
+    }
+}
+
+fn fold_flag(h: u64, fl: imap_smtp_wire.Flag) -> u64 {
+    match fl {
+        .Answered => mix(h, 1u64),
+        .Deleted => mix(h, 2u64),
+        .Draft => mix(h, 3u64),
+        .Flagged => mix(h, 4u64),
+        .Seen => mix(h, 5u64),
+        .Recent => mix(h, 6u64),
+        .Wildcard => mix(h, 7u64),
+        .Extension(e) => fold_str(mix(h, 8u64), e),
+        .Keyword(k) => fold_str(mix(h, 9u64), k),
+    }
+}
+
+fn fold_mbx_attr(h: u64, attr: imap_smtp_wire.MailboxAttribute) -> u64 {
+    match attr {
+        .Noinferiors => fold_str(mix(h, 1u64), "Noinferiors"),
+        .Noselect => fold_str(mix(h, 2u64), "Noselect"),
+        .Marked => fold_str(mix(h, 3u64), "Marked"),
+        .Unmarked => fold_str(mix(h, 4u64), "Unmarked"),
+        .HasChildren => fold_str(mix(h, 5u64), "HasChildren"),
+        .HasNoChildren => fold_str(mix(h, 5u64), "HasNoChildren"),
+        .All => fold_str(mix(h, 5u64), "All"),
+        .Archive => fold_str(mix(h, 5u64), "Archive"),
+        .Drafts => fold_str(mix(h, 5u64), "Drafts"),
+        .Flagged => fold_str(mix(h, 5u64), "Flagged"),
+        .Junk => fold_str(mix(h, 5u64), "Junk"),
+        .Sent => fold_str(mix(h, 5u64), "Sent"),
+        .Trash => fold_str(mix(h, 5u64), "Trash"),
+        .Extension(e) => fold_str(mix(h, 5u64), e),
+    }
+}
+
+fn fold_seq_set_uids(h_in: u64, set: imap_smtp_wire.SequenceSet) -> u64 {
+    let h: u64 = mix(h_in, set.items.len())
+    for i in 0u64..set.items.len() {
+        match set.items[i] {
+            .Single(.Value(v)) => {
+                h = mix(mix(h, 1u64), v.to_u64())
+            },
+            .Single(.Star) => {
+                h = mix(mix(h, 1u64), 0u64)
+            },
+            .Range { start, end } => {
+                let a: u64 = match start { .Value(v) => v.to_u64(), .Star => 0u64 }
+                let b: u64 = match end { .Value(v) => v.to_u64(), .Star => 0u64 }
+                h = mix(mix(mix(h, 2u64), a), b)
+            },
+        }
+    }
+    h
+}
+
+fn fold_code(h_in: u64, opt: Option<imap_smtp_wire.ResponseCode>) -> u64 {
+    match opt {
+        .None => mix(h_in, 0u64),
+        .Some(code) => {
+            let h: u64 = mix(h_in, 1u64)
+            match code {
+                .Alert => mix(h, 1u64),
+                .BadCharset { allowed } => {
+                    h = mix(mix(h, 2u64), allowed.len())
+                    for i in 0u64..allowed.len() {
+                        h = fold_str(h, allowed[i])
+                    }
+                    h
+                },
+                .Capability(caps) => {
+                    h = mix(mix(h, 3u64), caps.len())
+                    for i in 0u64..caps.len() {
+                        h = fold_str(h, caps[i])
+                    }
+                    h
+                },
+                .Parse => mix(h, 4u64),
+                .PermanentFlags(fls) => {
+                    h = mix(mix(h, 5u64), fls.len())
+                    for i in 0u64..fls.len() {
+                        h = fold_flag(h, fls[i])
+                    }
+                    h
+                },
+                .ReadOnly => mix(h, 6u64),
+                .ReadWrite => mix(h, 7u64),
+                .TryCreate => mix(h, 8u64),
+                .UidNext(v) => mix(mix(h, 9u64), v.to_u64()),
+                .UidValidity(v) => mix(mix(h, 10u64), v.to_u64()),
+                .Unseen(v) => mix(mix(h, 11u64), v.to_u64()),
+                .AppendUid { uid_validity, uid } => {
+                    mix(mix(mix(h, 12u64), uid_validity.to_u64()), uid.to_u64())
+                },
+                .CopyUid { uid_validity, source, destination } => {
+                    let h1: u64 = mix(mix(h, 13u64), uid_validity.to_u64())
+                    let h2: u64 = fold_seq_set_uids(h1, source)
+                    fold_seq_set_uids(h2, destination)
+                },
+                .UidNotSticky => mix(h, 14u64),
+                .CompressionActive => mix(h, 15u64),
+                .OverQuota => mix(h, 16u64),
+                .TooBig => mix(h, 17u64),
+                .UnknownCte => mix(h, 18u64),
+                .Closed => fold_str(mix(h, 99u64), "CLOSED"),
+                .HighestModSeq(_) => mix(h, 99u64),
+                .NoModSeq => fold_str(mix(h, 99u64), "NOMODSEQ"),
+                .Modified(_) => mix(h, 99u64),
+                .Other(raw) => fold_str(mix(h, 99u64), raw),
+            }
+        },
+    }
+}
+
+fn fold_status_kind(h: u64, kind: imap_smtp_wire.StatusKind) -> u64 {
+    let tag: u64 = match kind {
+        .Ok => 1u64,
+        .No => 2u64,
+        .Bad => 3u64,
+        .Bye => 4u64,
+        .PreAuth => 5u64,
+    }
+    mix(h, tag)
+}
+
+fn fold_addr_list(h_in: u64, addrs: Vec<imap_smtp_wire.ImapAddress>) -> u64 {
+    let h: u64 = mix(h_in, addrs.len())
+    for i in 0u64..addrs.len() {
+        if addrs.get_view(i) is .Some(a) {
+            h = fold_nstring(h, a.name)
+            h = fold_nstring(h, a.adl)
+            h = fold_nstring(h, a.mailbox)
+            h = fold_nstring(h, a.host)
+        }
+    }
+    h
+}
+
+fn fold_envelope(h_in: u64, env: imap_smtp_wire.Envelope) -> u64 {
+    let h: u64 = fold_nstring(h_in, env.date)
+    h = fold_nstring(h, env.subject)
+    h = fold_addr_list(h, env.from)
+    h = fold_addr_list(h, env.sender)
+    h = fold_addr_list(h, env.reply_to)
+    h = fold_addr_list(h, env.to)
+    h = fold_addr_list(h, env.cc)
+    h = fold_addr_list(h, env.bcc)
+    h = fold_nstring(h, env.in_reply_to)
+    fold_nstring(h, env.message_id)
+}
+
+fn fold_body_params(h_in: u64, params: Vec<imap_smtp_wire.BodyParam>) -> u64 {
+    let h: u64 = mix(h_in, params.len())
+    for i in 0u64..params.len() {
+        if params.get_view(i) is .Some(p) {
+            h = fold_bytes(h, p.key.as_bytes())
+            h = fold_bytes(h, p.value.as_bytes())
+        }
+    }
+    h
+}
+
+fn fold_body_structure(h_in: u64, bs: imap_smtp_wire.BodyStructure) -> u64 {
+    match bs {
+        .Single { basic, specific, md5, .. } => {
+            let h: u64 = mix(h_in, 1u64)
+            h = match specific {
+                .Basic { media_type, subtype } => {
+                    fold_bytes(fold_bytes(mix(h, 1u64), media_type.as_bytes()), subtype.as_bytes())
+                },
+                .Text { subtype, lines } => {
+                    mix(fold_bytes(mix(h, 2u64), subtype.as_bytes()), lines.to_u64())
+                },
+                .Message { envelope, body, lines } => {
+                    let h1: u64 = fold_envelope(mix(h, 3u64), envelope.get())
+                    let h2: u64 = fold_body_structure(h1, body.get())
+                    mix(h2, lines.to_u64())
+                },
+            }
+            h = fold_body_params(h, basic.params)
+            h = fold_nstring(h, basic.id)
+            h = fold_nstring(h, basic.description)
+            h = fold_bytes(h, basic.encoding.as_bytes())
+            h = mix(h, basic.octets.to_u64())
+            match md5 {
+                .Some(m) => fold_nstring(mix(h, 1u64), m),
+                .None => mix(h, 0u64),
+            }
+        },
+        .Multi { parts, subtype, params, .. } => {
+            let h: u64 = mix(mix(h_in, 2u64), parts.len())
+            for i in 0u64..parts.len() {
+                if parts.get_view(i) is .Some(part) {
+                    h = fold_body_structure(h, part)
+                }
+            }
+            h = fold_bytes(h, subtype.as_bytes())
+            match params {
+                .Some(ps) => fold_body_params(mix(h, 1u64), ps),
+                .None => mix(h, 0u64),
+            }
+        },
+    }
+}
+
+fn fold_part_vec(h_in: u64, part: Vec<u32>) -> u64 {
+    let h: u64 = mix(h_in, part.len())
+    for i in 0u64..part.len() {
+        h = mix(h, part[i].to_u64())
+    }
+    h
+}
+
+fn fold_section(h_in: u64, sec: Option<imap_smtp_wire.Section>) -> u64 {
+    match sec {
+        .None => mix(h_in, 0u64),
+        .Some(.Part(ps)) => fold_part_vec(mix(h_in, 1u64), ps),
+        .Some(.Header { part }) => fold_part_vec(mix(h_in, 2u64), part),
+        .Some(.HeaderFields { part, fields }) => {
+            let h: u64 = fold_part_vec(mix(h_in, 3u64), part)
+            h = mix(h, fields.len())
+            for i in 0u64..fields.len() {
+                h = fold_bytes(h, fields[i].as_bytes())
+            }
+            h
+        },
+        .Some(.HeaderFieldsNot { part, fields }) => {
+            let h: u64 = fold_part_vec(mix(h_in, 4u64), part)
+            h = mix(h, fields.len())
+            for i in 0u64..fields.len() {
+                h = fold_bytes(h, fields[i].as_bytes())
+            }
+            h
+        },
+        .Some(.Text { part }) => fold_part_vec(mix(h_in, 5u64), part),
+        .Some(.Mime { part }) => fold_part_vec(mix(h_in, 6u64), part),
+    }
+}
+
+fn fold_fetch_item(h_in: u64, item: imap_smtp_wire.FetchDataItem) -> u64 {
+    match item {
+        .Flags(fls) => {
+            let h: u64 = mix(mix(h_in, 1u64), fls.len())
+            for i in 0u64..fls.len() {
+                h = fold_flag(h, fls[i])
+            }
+            h
+        },
+        .Uid(u) => mix(mix(h_in, 2u64), u.to_u64()),
+        .Rfc822Size(sz) => mix(mix(h_in, 3u64), sz.to_u64()),
+        .InternalDate(dt) => {
+            let tz_shifted: u64 = (dt.tz_offset_minutes.to_i64() * 60i64 + 86400i64).to_u64()
+            let h: u64 = mix(h_in, 4u64)
+            h = mix(h, dt.year.to_u64())
+            h = mix(h, dt.month.to_u64())
+            h = mix(h, dt.day.to_u64())
+            h = mix(h, dt.hour.to_u64())
+            h = mix(h, dt.minute.to_u64())
+            h = mix(h, dt.second.to_u64())
+            mix(h, tz_shifted)
+        },
+        .Envelope(env) => fold_envelope(mix(h_in, 5u64), env),
+        .Body(bs) => fold_body_structure(mix(h_in, 6u64), bs),
+        .BodyStructure(bs) => fold_body_structure(mix(h_in, 7u64), bs),
+        .BodySection { section, origin, data } => {
+            let h: u64 = fold_section(mix(h_in, 8u64), section)
+            h = match origin {
+                .Some(o) => mix(mix(h, 1u64), o.to_u64()),
+                .None => mix(h, 0u64),
+            }
+            fold_nstring(h, data)
+        },
+        .Rfc822(ns) => fold_nstring(mix(h_in, 9u64), ns),
+        .Rfc822Header(ns) => fold_nstring(mix(h_in, 10u64), ns),
+        .Rfc822Text(ns) => fold_nstring(mix(h_in, 11u64), ns),
+        .Binary { part, data } => fold_nstring(fold_part_vec(mix(h_in, 12u64), part), data),
+        .BinarySize { part, size } => mix(fold_part_vec(mix(h_in, 13u64), part), size.to_u64()),
+        .ModSeq(v) => mix(mix(h_in, 14u64), v),
+    }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return REJECTED
+    }
+    let h: u64 = FNV_OFFSET
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+
+    while pos < n {
+        let (resp, consumed): (imap_smtp_wire.ImapResponse, u64) = match try imap_smtp_wire.parse_imap_response_stream(data[pos..n]) {
+            .Ok(pair) => pair,
+            .Err(_) => return REJECTED,
+        }
+        if consumed == 0u64 {
+            return REJECTED
+        }
+        pos = pos + consumed
+        match resp {
+            .Tagged { tag, status } => {
+                h = fold_str(mix(h, 1u64), tag)
+                h = fold_status_kind(h, status.kind)
+                h = fold_code(h, status.code)
+                h = fold_str(h, status.text)
+            },
+            .UntaggedStatus(status) => {
+                h = mix(h, 2u64)
+                h = fold_status_kind(h, status.kind)
+                h = fold_code(h, status.code)
+                h = fold_str(h, status.text)
+            },
+            .Continuation(.Basic { code, text }) => {
+                h = mix(mix(h, 3u64), 1u64)
+                h = fold_code(h, code)
+                h = fold_str(h, text)
+            },
+            .Continuation(.Base64(bs)) => {
+                h = fold_bytes(mix(mix(h, 3u64), 2u64), bs.view_of())
+            },
+            .Data(d) => {
+                h = mix(h, 4u64)
+                match d {
+                    .Capability(caps) => {
+                        h = mix(mix(h, 1u64), caps.len())
+                        for i in 0u64..caps.len() {
+                            h = fold_str(h, caps[i])
+                        }
+                    },
+                    .List { attributes, delimiter, mailbox } => {
+                        h = mix(mix(h, 2u64), attributes.len())
+                        for i in 0u64..attributes.len() {
+                            h = fold_mbx_attr(h, attributes[i])
+                        }
+                        h = match delimiter {
+                            .Some(ch) => mix(mix(h, 1u64), ch.to_u64()),
+                            .None => mix(h, 0u64),
+                        }
+                        h = fold_mailbox(h, mailbox)
+                    },
+                    .Lsub { attributes, delimiter, mailbox } => {
+                        h = mix(mix(h, 3u64), attributes.len())
+                        for i in 0u64..attributes.len() {
+                            h = fold_mbx_attr(h, attributes[i])
+                        }
+                        h = match delimiter {
+                            .Some(ch) => mix(mix(h, 1u64), ch.to_u64()),
+                            .None => mix(h, 0u64),
+                        }
+                        h = fold_mailbox(h, mailbox)
+                    },
+                    .Status { mailbox, items } => {
+                        h = fold_mailbox(mix(h, 4u64), mailbox)
+                        h = mix(h, items.len())
+                        for i in 0u64..items.len() {
+                            h = match items[i] {
+                                .Messages(v) => mix(mix(h, 1u64), v.to_u64()),
+                                .Recent(v) => mix(mix(h, 2u64), v.to_u64()),
+                                .UidNext(v) => mix(mix(h, 3u64), v.to_u64()),
+                                .UidValidity(v) => mix(mix(h, 4u64), v.to_u64()),
+                                .Unseen(v) => mix(mix(h, 5u64), v.to_u64()),
+                                .Deleted(v) => mix(mix(h, 6u64), v.to_u64()),
+                                .DeletedStorage(v) => mix(mix(h, 7u64), v),
+                                .Size(v) => mix(mix(h, 8u64), v),
+                                .HighestModSeq(v) => mix(mix(h, 9u64), v),
+                            }
+                        }
+                    },
+                    .Search(ids) => {
+                        h = mix(mix(h, 5u64), ids.len())
+                        for i in 0u64..ids.len() {
+                            h = mix(h, ids[i].to_u64())
+                        }
+                    },
+                    .Flags(fls) => {
+                        h = mix(mix(h, 6u64), fls.len())
+                        for i in 0u64..fls.len() {
+                            h = fold_flag(h, fls[i])
+                        }
+                    },
+                    .Exists(v) => { h = mix(mix(h, 7u64), v.to_u64()) },
+                    .Recent(v) => { h = mix(mix(h, 8u64), v.to_u64()) },
+                    .Expunge(v) => { h = mix(mix(h, 9u64), v.to_u64()) },
+                    .Fetch { seq, items } => {
+                        h = mix(mix(mix(h, 10u64), seq.to_u64()), items.len())
+                        for i in 0u64..items.len() {
+                            if items.get_view(i) is .Some(it) {
+                                h = fold_fetch_item(h, it)
+                            }
+                        }
+                    },
+                    .Enabled(caps) => {
+                        h = mix(mix(h, 11u64), caps.len())
+                        for i in 0u64..caps.len() {
+                            h = fold_str(h, caps[i])
+                        }
+                    },
+                    .Id { .. } => { h = mix(h, 12u64) },
+                    .Namespace { .. } => { h = mix(h, 13u64) },
+                }
+            },
+        }
+        count = count + 1u64
+    }
+    mix(h, count)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let sample: [u8] = "* OK [CAPABILITY IMAP4REV1 AUTH=PLAIN IDLE LITERAL+ MOVE UIDPLUS] Ready\r\n* 12 EXISTS\r\n* 1 FETCH (UID 42 FLAGS (\\Seen) RFC822.SIZE 128 INTERNALDATE \"07-Feb-2024 21:52:25 -0800\" BODY[HEADER] {15}\r\nSubject: Hi\r\n\r\n)\r\nA001 OK [READ-WRITE] Done\r\n+ Ready for additional command text\r\n+ VGVzdA==\r\n"
+    let p: u64 = one_call(sample)
+    assert p != REJECTED
+    assert run_kernel(sample, 0u32, 1u32) == p
+    assert one_call([]) == REJECTED
+    assert one_call("bad line\r\n") == REJECTED
+}

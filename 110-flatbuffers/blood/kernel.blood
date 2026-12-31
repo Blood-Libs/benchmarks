@@ -1,0 +1,464 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+// FlatBuffers vtable slot byte offsets (identical between Blood and Rust kernels)
+const VT_WEAPON_NAME: u16 = 4u16
+const VT_WEAPON_DAMAGE: u16 = 6u16
+
+const VT_MONSTER_ID: u16 = 4u16
+const VT_MONSTER_POS: u16 = 6u16
+const VT_MONSTER_HP: u16 = 8u16
+const VT_MONSTER_MANA: u16 = 10u16
+const VT_MONSTER_NAME: u16 = 12u16
+const VT_MONSTER_INVENTORY: u16 = 14u16
+const VT_MONSTER_WEAPONS: u16 = 16u16
+const VT_MONSTER_TAGS: u16 = 18u16
+const VT_MONSTER_EQUIPPED_TYPE: u16 = 20u16
+const VT_MONSTER_EQUIPPED: u16 = 22u16
+
+const VT_BATCH_ID: u16 = 4u16
+const VT_BATCH_MONSTERS: u16 = 6u16
+
+const EQUIP_WEAPON: u8 = 1u8
+
+@inline(always)
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+fn fold_bytes(h0: u64, bs: [u8]) -> u64 {
+    let acc: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = bs.len()
+    while i < n {
+        acc = (acc ^ bs[i].to_u64()) * FNV_PRIME
+        i = i + 1u64
+    }
+    acc
+}
+
+@inline(always)
+fn verify_weapon(mut v: flatbuffers.Verifier, pos: u64) fails { flatbuffers.FlatBufferError } {
+    let tv: flatbuffers.TableVerifier = v.visit_table(pos)?
+    tv.visit_string(mut v, VT_WEAPON_NAME, true)?
+    tv.visit_i16(mut v, VT_WEAPON_DAMAGE, false)?
+    v.finish_table()
+}
+
+@inline(always)
+@overflow(wrap)
+fn verify_monster(mut v: flatbuffers.Verifier, pos: u64) fails { flatbuffers.FlatBufferError } {
+    let tv: flatbuffers.TableVerifier = v.visit_table(pos)?
+    tv.visit_u32(mut v, VT_MONSTER_ID, false)?
+    tv.visit_struct(mut v, VT_MONSTER_POS, 12u64, 4u64, false)?
+    tv.visit_i16(mut v, VT_MONSTER_HP, false)?
+    tv.visit_i16(mut v, VT_MONSTER_MANA, false)?
+    tv.visit_string(mut v, VT_MONSTER_NAME, true)?
+    tv.visit_vector_inline(mut v, VT_MONSTER_INVENTORY, 1u64, 1u64, false)?
+    match tv.deref_vector_tables(mut v, VT_MONSTER_WEAPONS, false)? {
+        .Some(wvec) => {
+            let wi: u64 = 0u64
+            while wi < wvec.len {
+                let wpos: u64 = v.deref_uoffset(wvec.loc + (wi << 2u64))?
+                verify_weapon(mut v, wpos)?
+                wi = wi + 1u64
+            }
+        },
+        .None => {},
+    }
+    tv.visit_vector_strings(mut v, VT_MONSTER_TAGS, false)?
+    match tv.visit_union_header(mut v, VT_MONSTER_EQUIPPED_TYPE, VT_MONSTER_EQUIPPED, false)? {
+        .Some(uh) => {
+            if uh.union_type == EQUIP_WEAPON {
+                let upos: u64 = v.deref_uoffset(uh.value_pos)?
+                verify_weapon(mut v, upos)?
+            }
+        },
+        .None => {},
+    }
+    v.finish_table()
+}
+
+@overflow(wrap)
+fn verify_batch(fb: [u8]) fails { flatbuffers.FlatBufferError } {
+    let v: flatbuffers.Verifier = flatbuffers.Verifier.default(fb)
+    v.verify_file_identifier("MONS", false)?
+    let rpos: u64 = v.verify_root_offset()?
+    let tv: flatbuffers.TableVerifier = v.visit_table(rpos)?
+    tv.visit_u32(mut v, VT_BATCH_ID, false)?
+    match tv.deref_vector_tables(mut v, VT_BATCH_MONSTERS, true)? {
+        .Some(mvec) => {
+            let mi: u64 = 0u64
+            while mi < mvec.len {
+                let mpos: u64 = v.deref_uoffset(mvec.loc + (mi << 2u64))?
+                verify_monster(mut v, mpos)?
+                mi = mi + 1u64
+            }
+        },
+        .None => {},
+    }
+    v.finish_table()
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 12u64 {
+        return REJECTED
+    }
+    // Magic "FBM1"
+    if data[0] != 0x46u8 || data[1] != 0x42u8 || data[2] != 0x4du8 || data[3] != 0x31u8 {
+        return REJECTED
+    }
+    let batch_id: u32 = std.bytes.load_u32_le(data, 4u64)
+    let num_recs: u64 = std.bytes.load_u32_le(data, 8u64).to_u64()
+    if num_recs == 0u64 {
+        return REJECTED
+    }
+
+    // Phase 1: Build complete FlatBuffer bottom-up with vtable deduplication + file_identifier "MONS"
+    let fbb: flatbuffers.FlatBufferBuilder = flatbuffers.FlatBufferBuilder.with_capacity(131072u64)
+    let m_offs: Vec<flatbuffers.WIPOffset> = Vec.with_capacity<flatbuffers.WIPOffset>(num_recs)
+    let w_offs: Vec<flatbuffers.WIPOffset> = Vec.with_capacity<flatbuffers.WIPOffset>(8u64)
+    let t_offs: Vec<flatbuffers.WIPOffset> = Vec.with_capacity<flatbuffers.WIPOffset>(8u64)
+
+    let pos: u64 = 12u64
+    let rec_i: u64 = 0u64
+    while rec_i < num_recs {
+        if pos + 10u64 > n {
+            return REJECTED
+        }
+        let id: u32 = std.bytes.load_u32_le(data, pos)
+        let flags: u8 = data[pos + 4u64]
+        let equipped_idx: u8 = data[pos + 5u64]
+        let hp: i16 = std.bytes.load_i16_le(data, pos + 6u64)
+        let mana: i16 = std.bytes.load_i16_le(data, pos + 8u64)
+        pos = pos + 10u64
+
+        let has_pos: bool = (flags & 1u8) != 0u8
+        let has_eq: bool = (flags & 2u8) != 0u8
+        let px: f32 = 0.0f32
+        let py: f32 = 0.0f32
+        let pz: f32 = 0.0f32
+        if has_pos {
+            if pos + 12u64 > n {
+                return REJECTED
+            }
+            px = std.f32.from_bits(std.bytes.load_u32_le(data, pos))
+            py = std.f32.from_bits(std.bytes.load_u32_le(data, pos + 4u64))
+            pz = std.f32.from_bits(std.bytes.load_u32_le(data, pos + 8u64))
+            pos = pos + 12u64
+        }
+
+        // name
+        if pos + 2u64 > n {
+            return REJECTED
+        }
+        let name_len: u64 = std.bytes.load_u16_le(data, pos).to_u64()
+        pos = pos + 2u64
+        if pos + name_len > n {
+            return REJECTED
+        }
+        let name_off: flatbuffers.WIPOffset = fbb.create_string_bytes(data[pos..(pos + name_len)])
+        pos = pos + name_len
+
+        // inventory [u8]
+        if pos + 2u64 > n {
+            return REJECTED
+        }
+        let inv_len: u64 = std.bytes.load_u16_le(data, pos).to_u64()
+        pos = pos + 2u64
+        if pos + inv_len > n {
+            return REJECTED
+        }
+        let inv_off: flatbuffers.WIPOffset = fbb.create_vector_u8(data[pos..(pos + inv_len)])
+        pos = pos + inv_len
+
+        // weapons [Weapon]
+        if pos + 1u64 > n {
+            return REJECTED
+        }
+        let num_weapons: u64 = data[pos].to_u64()
+        pos = pos + 1u64
+        w_offs.clear()
+        let wi: u64 = 0u64
+        while wi < num_weapons {
+            if pos + 2u64 > n {
+                return REJECTED
+            }
+            let wn_len: u64 = std.bytes.load_u16_le(data, pos).to_u64()
+            pos = pos + 2u64
+            if pos + wn_len + 2u64 > n {
+                return REJECTED
+            }
+            let wn_off: flatbuffers.WIPOffset = fbb.create_string_bytes(data[pos..(pos + wn_len)])
+            pos = pos + wn_len
+            let dmg: i16 = std.bytes.load_i16_le(data, pos)
+            pos = pos + 2u64
+
+            let ws: flatbuffers.TableStart = fbb.start_table()
+            fbb.push_slot_uoffset(VT_WEAPON_NAME, wn_off)
+            fbb.push_slot_i16(VT_WEAPON_DAMAGE, dmg, 0i16)
+            w_offs.push(fbb.end_table(ws))
+            wi = wi + 1u64
+        }
+        let weapons_off: flatbuffers.WIPOffset = fbb.create_vector_offsets(w_offs.view_of())
+
+        // tags [string]
+        if pos + 1u64 > n {
+            return REJECTED
+        }
+        let num_tags: u64 = data[pos].to_u64()
+        pos = pos + 1u64
+        t_offs.clear()
+        let ti: u64 = 0u64
+        while ti < num_tags {
+            if pos + 2u64 > n {
+                return REJECTED
+            }
+            let tl: u64 = std.bytes.load_u16_le(data, pos).to_u64()
+            pos = pos + 2u64
+            if pos + tl > n {
+                return REJECTED
+            }
+            t_offs.push(fbb.create_string_bytes(data[pos..(pos + tl)]))
+            pos = pos + tl
+            ti = ti + 1u64
+        }
+        let tags_off: flatbuffers.WIPOffset = fbb.create_vector_offsets(t_offs.view_of())
+
+        let eq_valid: bool = has_eq && (equipped_idx.to_u64() < num_weapons)
+        if has_eq && !eq_valid {
+            return REJECTED
+        }
+
+        // Assemble Monster table (exact same field order as Rust kernel)
+        let ms: flatbuffers.TableStart = fbb.start_table()
+        fbb.push_slot_uoffset(VT_MONSTER_TAGS, tags_off)
+        fbb.push_slot_uoffset(VT_MONSTER_WEAPONS, weapons_off)
+        fbb.push_slot_uoffset(VT_MONSTER_INVENTORY, inv_off)
+        fbb.push_slot_uoffset(VT_MONSTER_NAME, name_off)
+        if has_pos {
+            let p_at: u64 = fbb.alloc_struct_slot(VT_MONSTER_POS, 12u64, 4u64)
+            fbb.put_f32_le(p_at, px)
+            fbb.put_f32_le(p_at + 4u64, py)
+            fbb.put_f32_le(p_at + 8u64, pz)
+        }
+        if eq_valid {
+            fbb.push_slot_uoffset(VT_MONSTER_EQUIPPED, w_offs[equipped_idx.to_u64()])
+        }
+        fbb.push_slot_u32(VT_MONSTER_ID, id, 0u32)
+        fbb.push_slot_i16(VT_MONSTER_MANA, mana, 150i16)
+        fbb.push_slot_i16(VT_MONSTER_HP, hp, 100i16)
+        if eq_valid {
+            fbb.push_slot_u8(VT_MONSTER_EQUIPPED_TYPE, EQUIP_WEAPON, 0u8)
+        }
+        m_offs.push(fbb.end_table(ms))
+        rec_i = rec_i + 1u64
+    }
+
+    if pos != n {
+        return REJECTED
+    }
+
+    let monsters_off: flatbuffers.WIPOffset = fbb.create_vector_offsets(m_offs.view_of())
+    let bs: flatbuffers.TableStart = fbb.start_table()
+    fbb.push_slot_uoffset(VT_BATCH_MONSTERS, monsters_off)
+    fbb.push_slot_u32(VT_BATCH_ID, batch_id, 0u32)
+    let root_off: flatbuffers.WIPOffset = fbb.end_table(bs)
+    fbb.finish_with_file_identifier(root_off, "MONS")
+
+    let fb: [u8] = fbb.finished_data()
+
+    // Phase 2: Full memory-safe verification over the generated FlatBuffer
+    let verified: std.Result<(), flatbuffers.FlatBufferError> = try {
+        verify_batch(fb)?
+    }
+    if verified.is_err() {
+        return REJECTED
+    }
+
+    // Phase 3: Zero-copy read of every field folded into FNV-1a 64-bit
+    let h: u64 = FNV_OFFSET
+    h = mix(h, fb.len())
+    h = fold_bytes(h, fb[4u64..8u64])
+
+    let root: flatbuffers.Table = flatbuffers.root_unchecked(fb)
+    let rv: flatbuffers.TableView = root.view(fb)
+    h = mix(h, rv.get_u32(fb, VT_BATCH_ID, 0u32).to_u64())
+
+    let monsters: flatbuffers.Vector = match rv.get_vector(fb, VT_BATCH_MONSTERS) {
+        .Some(vv) => vv,
+        .None => return REJECTED,
+    }
+    h = mix(h, monsters.len)
+
+    let mi: u64 = 0u64
+    while mi < monsters.len {
+        let m: flatbuffers.Table = monsters.get_table(fb, mi)
+        let mv: flatbuffers.TableView = m.view(fb)
+        h = mix(h, mv.get_u32(fb, VT_MONSTER_ID, 0u32).to_u64())
+        h = mix(h, mv.get_i16(fb, VT_MONSTER_HP, 100i16).to_i64().to_u64())
+        h = mix(h, mv.get_i16(fb, VT_MONSTER_MANA, 150i16).to_i64().to_u64())
+
+        match mv.get_struct_loc(fb, VT_MONSTER_POS) {
+            .Some(ploc) => {
+                h = mix(h, 1u64)
+                h = mix(h, flatbuffers.read_u32(fb, ploc).to_u64())
+                h = mix(h, flatbuffers.read_u32(fb, ploc + 4u64).to_u64())
+                h = mix(h, flatbuffers.read_u32(fb, ploc + 8u64).to_u64())
+            },
+            .None => {
+                h = mix(h, 0u64)
+            },
+        }
+
+        let nm: [u8] = match mv.get_string_bytes(fb, VT_MONSTER_NAME) {
+            .Some(s) => s,
+            .None => return REJECTED,
+        }
+        h = mix(h, nm.len())
+        h = fold_bytes(h, nm)
+
+        let inv: [u8] = match mv.get_byte_vector(fb, VT_MONSTER_INVENTORY) {
+            .Some(iv) => iv,
+            .None => [],
+        }
+        h = mix(h, inv.len())
+        h = fold_bytes(h, inv)
+
+        let wvec: flatbuffers.Vector = match mv.get_vector(fb, VT_MONSTER_WEAPONS) {
+            .Some(wv) => wv,
+            .None => flatbuffers.Vector { loc: 0u64, len: 0u64 },
+        }
+        h = mix(h, wvec.len)
+        let wi: u64 = 0u64
+        while wi < wvec.len {
+            let wt: flatbuffers.Table = wvec.get_table(fb, wi)
+            let wtv: flatbuffers.TableView = wt.view(fb)
+            let wn: [u8] = match wtv.get_string_bytes(fb, VT_WEAPON_NAME) {
+                .Some(s) => s,
+                .None => return REJECTED,
+            }
+            h = mix(h, wn.len())
+            h = fold_bytes(h, wn)
+            h = mix(h, wtv.get_i16(fb, VT_WEAPON_DAMAGE, 0i16).to_i64().to_u64())
+            wi = wi + 1u64
+        }
+
+        let tvec: flatbuffers.Vector = match mv.get_vector(fb, VT_MONSTER_TAGS) {
+            .Some(tv2) => tv2,
+            .None => flatbuffers.Vector { loc: 0u64, len: 0u64 },
+        }
+        h = mix(h, tvec.len)
+        let ti: u64 = 0u64
+        while ti < tvec.len {
+            let tb: [u8] = tvec.get_string_bytes(fb, ti)
+            h = mix(h, tb.len())
+            h = fold_bytes(h, tb)
+            ti = ti + 1u64
+        }
+
+        let eq_t: u8 = mv.get_union_type(fb, VT_MONSTER_EQUIPPED_TYPE)
+        h = mix(h, eq_t.to_u64())
+        if eq_t == EQUIP_WEAPON {
+            let eq_tab: flatbuffers.Table = match mv.get_union_table(fb, VT_MONSTER_EQUIPPED) {
+                .Some(t) => t,
+                .None => return REJECTED,
+            }
+            let eqv: flatbuffers.TableView = eq_tab.view(fb)
+            let en: [u8] = match eqv.get_string_bytes(fb, VT_WEAPON_NAME) {
+                .Some(s) => s,
+                .None => return REJECTED,
+            }
+            h = mix(h, en.len())
+            h = fold_bytes(h, en)
+            h = mix(h, eqv.get_i16(fb, VT_WEAPON_DAMAGE, 0i16).to_i64().to_u64())
+        }
+
+        mi = mi + 1u64
+    }
+
+    h
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Header: "FBM1", batch_id = 42, num_recs = 2
+    out.push_str("FBM1")
+    out.push_u32_le(42u32)
+    out.push_u32_le(2u32)
+
+    // Record 0: has_pos + has_equipped, hp=80, mana=150 (default)
+    out.push_u32_le(1001u32)
+    out.push_byte(3u8) // flags = pos | equipped
+    out.push_byte(1u8) // equipped_idx = 1 ("Axe")
+    out.push_u16_le(80i16.to_u16())
+    out.push_u16_le(150i16.to_u16())
+    out.push_u32_le(1.5f32.to_bits())
+    out.push_u32_le((-2.25f32).to_bits())
+    out.push_u32_le(3.0f32.to_bits())
+    out.push_u16_le(3u16)
+    out.push_str("Orc")
+    out.push_u16_le(4u16)
+    out.push_bytes([1u8, 2u8, 3u8, 4u8])
+    out.push_byte(2u8) // 2 weapons
+    out.push_u16_le(5u16)
+    out.push_str("Sword")
+    out.push_u16_le(10i16.to_u16())
+    out.push_u16_le(3u16)
+    out.push_str("Axe")
+    out.push_u16_le(0i16.to_u16()) // default damage 0
+    out.push_byte(2u8) // 2 tags
+    out.push_u16_le(4u16)
+    out.push_str("boss")
+    out.push_u16_le(5u16)
+    out.push_str("melee")
+
+    // Record 1: no pos, no equipped, default hp=100, non-default mana=200
+    out.push_u32_le(0u32) // default id 0
+    out.push_byte(0u8)
+    out.push_byte(255u8)
+    out.push_u16_le(100i16.to_u16())
+    out.push_u16_le(200i16.to_u16())
+    out.push_u16_le(6u16)
+    out.push_str("Goblin")
+    out.push_u16_le(2u16)
+    out.push_bytes([9u8, 8u8])
+    out.push_byte(1u8)
+    out.push_u16_le(6u16)
+    out.push_str("Dagger")
+    out.push_u16_le(7i16.to_u16())
+    out.push_byte(1u8)
+    out.push_u16_le(5u16)
+    out.push_str("scout")
+
+    let sample: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    let p: u64 = one_call(sample.view_of())
+    assert p != REJECTED
+    assert run_kernel(sample.view_of(), 0u32, 1u32) == p
+    assert one_call([]) == REJECTED
+}
