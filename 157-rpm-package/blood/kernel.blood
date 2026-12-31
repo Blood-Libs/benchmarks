@@ -1,0 +1,201 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_slice(h0: u64, b: [u8]) -> u64 {
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+@overflow(wrap)
+priv fn fold_rpm_package(
+    h0: u64,
+    pkg_bytes: [u8],
+) -> (u64, u64, u64) fails { rpm_package.RpmError } {
+    let pkg: rpm_package.RpmPackageView = rpm_package.RpmPackageView.parse(pkg_bytes)?
+
+    let h: u64 = mix(h0, pkg_bytes.len())
+    h = fold_slice(h, pkg.name()?)
+    h = fold_slice(h, pkg.version()?)
+    h = fold_slice(h, pkg.release()?)
+    h = mix(h, pkg.epoch_or_zero()?.to_u64())
+    h = fold_slice(h, pkg.arch()?)
+    h = fold_slice(h, pkg.license()?)
+    h = mix(h, pkg.build_time()?)
+    h = mix(h, pkg.installed_size()?)
+
+    // Zero-alloc FileEntryIter streaming over every file entry
+    let fit: rpm_package.FileEntryIter = pkg.files()?
+    let file_count: u64 = 0u64
+    loop {
+        let .Some(f) = fit.next()? else { break }
+        h = fold_slice(h, f.dir)
+        h = fold_slice(h, f.basename)
+        h = mix(h, f.size)
+        h = mix(h, f.mode.raw_mode().to_u64())
+        h = fold_slice(h, f.digest)
+        file_count += 1u64
+    }
+    h = mix(h, file_count)
+
+    // Zero-alloc DependencyIter streaming over Requires
+    let rit: rpm_package.DependencyIter = pkg.requires()?
+    let req_count: u64 = 0u64
+    loop {
+        let .Some(d) = rit.next() else { break }
+        h = fold_slice(h, d.name)
+        h = fold_slice(h, d.version)
+        h = mix(h, d.flags.bits().to_u64())
+        req_count += 1u64
+    }
+    h = mix(h, req_count)
+
+    // Zero-alloc DependencyIter streaming over Provides
+    let pit: rpm_package.DependencyIter = pkg.provides()?
+    let prov_count: u64 = 0u64
+    loop {
+        let .Some(d) = pit.next() else { break }
+        h = fold_slice(h, d.name)
+        h = fold_slice(h, d.version)
+        h = mix(h, d.flags.bits().to_u64())
+        prov_count += 1u64
+    }
+    h = mix(h, prov_count)
+
+    (h, file_count, req_count + prov_count)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { rpm_package.RpmError } {
+    let h: u64 = FNV_OFFSET
+    let pos: u64 = 0u64
+    let n: u64 = data.len()
+    let pkg_count: u64 = 0u64
+    let total_files: u64 = 0u64
+    let total_deps: u64 = 0u64
+
+    while pos < n {
+        if n - pos < 4u64 {
+            fail rpm_package.RpmError.Truncated { needed: 4u64, available: n - pos }
+        }
+        let plen: u64 = std.bytes.load_u32_be(data, pos).to_u64()
+        pos += 4u64
+        if plen == 0u64 || plen > n - pos {
+            fail rpm_package.RpmError.Truncated { needed: plen, available: n - pos }
+        }
+        let pslice: [u8] = data[pos..pos + plen]
+        pos += plen
+
+        let (h_next, files_in_pkg, deps_in_pkg): (u64, u64, u64) = fold_rpm_package(h, pslice)?
+        h = h_next
+        total_files += files_in_pkg
+        total_deps += deps_in_pkg
+        pkg_count += 1u64
+    }
+
+    if pkg_count == 0u64 {
+        fail rpm_package.RpmError.Truncated { needed: 4u64, available: 0u64 }
+    }
+    h = mix(h, total_files)
+    h = mix(h, total_deps)
+    h = mix(h, pkg_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        _ => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_rpm_v4" {
+    let w1: rpm_package.RpmWriter = rpm_package.RpmWriter.new(
+        "nginx",
+        "1.26.2",
+        "2.el9",
+        "BSD-2-Clause",
+        "x86_64",
+        "HTTP server",
+    )?
+    w1.set_epoch(2u32)?
+    w1.set_build_time(1_730_000_000u32)?
+    w1.set_installed_size(1_245_000u32)?
+    w1.set_payload_info("cpio", "zstd", "19")?
+    let dg: [u8] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    w1.add_file("/usr/sbin/", "nginx", 1_240_000u32, rpm_package.FileMode.regular(0o755u16), 1_730_000_000u32, rpm_package.FileFlags.from_raw(0u32), dg, "", "root", "root")
+    w1.add_file("/etc/nginx/", "nginx.conf", 5_000u32, rpm_package.FileMode.regular(0o644u16), 1_730_000_000u32, rpm_package.FileFlags.from_raw(rpm_package.FILE_FLAG_CONFIG), dg, "", "nginx", "nginx")
+    w1.add_require("glibc", "2.34", rpm_package.DependencyFlags.from_raw(rpm_package.DEP_GE))
+    w1.add_provide("nginx", "2:1.26.2-2.el9", rpm_package.DependencyFlags.from_raw(rpm_package.DEP_EQUAL))
+    let p1: Vec<u8> = w1.finish("ZSTD-STUB-1")?
+
+    let w2: rpm_package.RpmWriter = rpm_package.RpmWriter.new(
+        "zlib",
+        "1.3.1",
+        "1.fc41",
+        "Zlib",
+        "x86_64",
+        "Compression library",
+    )?
+    w2.set_build_time(1_731_000_000u32)?
+    w2.set_installed_size(250_000u32)?
+    w2.add_file("/usr/lib64/", "libz.so.1.3.1", 250_000u32, rpm_package.FileMode.regular(0o755u16), 1_731_000_000u32, rpm_package.FileFlags.from_raw(0u32), dg, "", "root", "root")
+    w2.add_file("/usr/lib64/", "libz.so.1", 13u32, rpm_package.FileMode.symlink(0o777u16), 1_731_000_000u32, rpm_package.FileFlags.from_raw(0u32), "", "libz.so.1.3.1", "root", "root")
+    w2.add_require("libc.so.6(GLIBC_2.34)(64bit)", "", rpm_package.DependencyFlags.from_raw(rpm_package.DEP_ANY))
+    w2.add_provide("libz.so.1()(64bit)", "", rpm_package.DependencyFlags.from_raw(rpm_package.DEP_ANY))
+    let p2: Vec<u8> = w2.finish("ZSTD-STUB-2")?
+
+    let framed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    framed.push_u32_be(p1.len().to_u32())
+    framed.push_bytes(p1.view_of())
+    framed.push_u32_be(p2.len().to_u32())
+    framed.push_bytes(p2.view_of())
+
+    let cs: u64 = zero_alloc_one_call(framed.view_of())
+    assert cs != REJECTED
+    assert run_kernel(framed.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

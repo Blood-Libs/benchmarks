@@ -164,6 +164,17 @@ const ALL_SLUGS = [
   '146-las-lidar',
   '147-ebml-mkv',
   '148-modbus-wire',
+  '149-cfb-ole2',
+  '150-safetensors',
+  '151-ogg-container',
+  '152-python-pickle',
+  '153-npy-tensor',
+  '154-cab-archive',
+  '155-ktx2-dds',
+  '156-pdb-debug',
+  '157-rpm-package',
+  '158-dxf-cad',
+  '159-rtsp-wire',
 ];
 
 const P = 0x100000001b3n;

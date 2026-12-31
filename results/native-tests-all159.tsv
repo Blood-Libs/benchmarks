@@ -147,3 +147,14 @@ repo	exit_code	elapsed_s	summary
 146-las-lidar	0	0.89	ok listed=0 picked=35 executed=35 passed=35 failed=0 skipped=0 refused=0
 147-ebml-mkv	0	0.80	ok listed=0 picked=37 executed=37 passed=37 failed=0 skipped=0 refused=0
 148-modbus-wire	0	0.74	ok listed=0 picked=39 executed=39 passed=39 failed=0 skipped=0 refused=0
+149-cfb-ole2	0	0.93	ok listed=0 picked=39 executed=39 passed=39 failed=0 skipped=0 refused=0 
+150-safetensors	0	0.76	ok listed=0 picked=41 executed=41 passed=41 failed=0 skipped=0 refused=0
+151-ogg-container	0	0.83	ok listed=0 picked=35 executed=35 passed=35 failed=0 skipped=0 refused=0 
+152-python-pickle	0	0.82	ok listed=0 picked=39 executed=39 passed=39 failed=0 skipped=0 refused=0
+153-npy-tensor	0	0.89	ok listed=0 picked=37 executed=37 passed=37 failed=0 skipped=0 refused=0
+154-cab-archive	0	0.85	ok listed=0 picked=36 executed=36 passed=36 failed=0 skipped=0 refused=0
+155-ktx2-dds	0	0.79	ok listed=0 picked=38 executed=38 passed=38 failed=0 skipped=0 refused=0
+156-pdb-debug	0	0.81	ok listed=0 picked=46 executed=46 passed=46 failed=0 skipped=0 refused=0 
+157-rpm-package	0	0.76	ok listed=0 picked=40 executed=40 passed=40 failed=0 skipped=0 refused=0
+158-dxf-cad	0	1.06	ok listed=0 picked=36 executed=36 passed=36 failed=0 skipped=0 refused=0
+159-rtsp-wire	0	0.86	ok listed=0 picked=37 executed=37 passed=37 failed=0 skipped=0 refused=0

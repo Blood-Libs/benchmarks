@@ -1,0 +1,185 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01B3u64
+const FNV_OFFSET: u64 = 0xCBF2_9CE4_8422_2325u64
+const REJECTED: u64 = 0xDEAD_BEEF_DEAD_BEEFu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn decode_cab_block(
+    blk: [u8],
+    h0: u64,
+) -> (u64, u64) fails { cab_archive.CabError } {
+    let reader: cab_archive.CabinetReader = cab_archive.CabinetReader.open(blk)?
+    let h: u64 = h0
+    h = mix(h, reader.cabinet.header.set_id.to_u64())
+    h = mix(h, reader.cabinet.header.i_cabinet.to_u64())
+    let num_folders: u64 = reader.cabinet.folders.len()
+    h = mix(h, num_folders)
+
+    let cab_files: u64 = 0u64
+    let num_files: u64 = reader.cabinet.files.len()
+    let fi: u64 = 0u64
+    while fi < num_folders {
+        let folder: cab_archive.FolderEntry = reader.cabinet.folders[fi]
+        let ctype_tag: u64 = match folder.compression {
+            .None => 0u64,
+            .MsZip => 1u64,
+            .Quantum { .. } | .Lzx { .. } => {
+                fail cab_archive.CabError.UnsupportedCompression { compression: folder.compression }
+            },
+        }
+        h = mix(h, ctype_tag)
+        h = mix(h, folder.num_cfdata.to_u64())
+
+        let fi_u16: u16 = fi.to_u16()
+        let j: u64 = 0u64
+        while j < num_files {
+            let file: cab_archive.FileEntry = reader.cabinet.files[j]
+            if file.folder_index == fi_u16 {
+                let name_slice: [u8] = file.name.slice(blk)
+                h = mix(h, name_slice.len())
+                h = fold_bytes(h, name_slice)
+                h = mix(h, file.uncompressed_size.to_u64())
+                h = mix(h, file.canonical_attributes().to_u64())
+                h = reader.fold_file_entry(blk, file, h, fold_bytes)?
+                cab_files += 1u64
+            }
+            j += 1u64
+        }
+        fi += 1u64
+    }
+
+    if cab_files == 0u64 {
+        fail cab_archive.CabError.FileNotFound
+    }
+    h = mix(h, cab_files)
+    (h, cab_files)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { cab_archive.CabError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    let total_files: u64 = 0u64
+
+    // Block 0: Uncompressed (None) cabinet
+    if n - pos < 4u64 {
+        fail cab_archive.CabError.UnexpectedEof { offset: pos, needed: 4u64, available: n - pos }
+    }
+    let len0: u64 = std.bytes.load_u32_be(data, pos).to_u64()
+    pos += 4u64
+    if len0 == 0u64 || len0 > n - pos {
+        fail cab_archive.CabError.UnexpectedEof { offset: pos, needed: len0, available: n - pos }
+    }
+    let r0: (u64, u64) = decode_cab_block(data[pos..pos + len0], h)?
+    h = r0.0
+    total_files += r0.1
+    pos += len0
+
+    // Block 1: Solid MSZIP cabinet
+    if n - pos < 4u64 {
+        fail cab_archive.CabError.UnexpectedEof { offset: pos, needed: 4u64, available: n - pos }
+    }
+    let len1: u64 = std.bytes.load_u32_be(data, pos).to_u64()
+    pos += 4u64
+    if len1 == 0u64 || len1 > n - pos {
+        fail cab_archive.CabError.UnexpectedEof { offset: pos, needed: len1, available: n - pos }
+    }
+    let r1: (u64, u64) = decode_cab_block(data[pos..pos + len1], h)?
+    h = r1.0
+    total_files += r1.1
+    pos += len1
+
+    if pos != n {
+        fail cab_archive.CabError.InvalidSignature { offset: pos }
+    }
+    mix(h, total_files)
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        cab_archive.CabError.InvalidSignature { .. }
+        | cab_archive.CabError.UnexpectedEof { .. }
+        | cab_archive.CabError.InvalidCabinetSize { .. }
+        | cab_archive.CabError.UnsupportedVersion { .. }
+        | cab_archive.CabError.InvalidString { .. }
+        | cab_archive.CabError.InvalidCompressionType { .. }
+        | cab_archive.CabError.UnsupportedCompression { .. }
+        | cab_archive.CabError.FolderIndexOutOfBounds { .. }
+        | cab_archive.CabError.InvalidDataBlockSize { .. }
+        | cab_archive.CabError.ChecksumMismatch { .. }
+        | cab_archive.CabError.FileNotFound
+        | cab_archive.CabError.FileOutOfBounds { .. }
+        | cab_archive.CabError.InvalidMsZipSignature { .. }
+        | cab_archive.CabError.InvalidDeflateBlock { .. }
+        | cab_archive.CabError.InvalidHuffmanTable
+        | cab_archive.CabError.InvalidHuffmanCode
+        | cab_archive.CabError.InvalidDeflateDistance { .. }
+        | cab_archive.CabError.UncompressedSizeMismatch { .. }
+        | cab_archive.CabError.InvalidWriterInput { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let w0: cab_archive.CabinetWriter = cab_archive.CabinetWriter.new()
+    w0.set_cabinet_id(0x1540u16, 0u16)
+    let f0: u16 = w0.add_folder(.None)?
+    let b0: Vec<u8> = std.bytes.of_str("firmware header none payload")
+    w0.add_file(f0, "fw/a.bin", b0.view_of())?
+    let cab0: Vec<u8> = w0.finish()?
+
+    let w1: cab_archive.CabinetWriter = cab_archive.CabinetWriter.new()
+    w1.set_cabinet_id(0x1541u16, 0u16)
+    let f1: u16 = w1.add_folder(.MsZip)?
+    let b1: Vec<u8> = std.bytes.of_str("mszip repeated repeated repeated solid folder test payload!")
+    let b2: Vec<u8> = std.bytes.of_str("second file in same solid mszip folder repeated repeated!")
+    w1.add_file(f1, "logs/one.log", b1.view_of())?
+    w1.add_file(f1, "logs/two.log", b2.view_of())?
+    let cab1: Vec<u8> = w1.finish()?
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_u32_be(cab0.len().to_u32())
+    stream.push_bytes(cab0.view_of())
+    stream.push_u32_be(cab1.len().to_u32())
+    stream.push_bytes(cab1.view_of())
+
+    let cs: u64 = one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

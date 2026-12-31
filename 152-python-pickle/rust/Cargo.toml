@@ -1,0 +1,25 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Pure-Rust Python Pickle (v0..v5) serializer & deserializer (`birkenfeld/serde-pickle 1.2.0`, MIT/Apache-2.0).
+# Runtime dependencies: `serde`, `byteorder`, `num-bigint`, `num-traits`, `iter-read` — 100% pure Rust,
+# compiling cleanly to native x86_64 and freestanding `wasm32-unknown-unknown` with 0 host imports.
+serde-pickle = "1.2.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

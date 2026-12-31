@@ -1,0 +1,8 @@
+Package {
+    name: "bench_kernel"
+    src: "."
+    deps: [
+        Dep { name: "pdb_debug", caps: [] }
+    ]
+    caps: []
+}

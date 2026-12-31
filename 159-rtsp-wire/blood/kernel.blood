@@ -1,0 +1,178 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes_lower(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        let ch: u8 = rtsp_wire.ascii_lower_byte(b[i])
+        h = (h ^ ch.to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_headers(h0: u64, it0: rtsp_wire.HeaderIter) -> u64 {
+    let h: u64 = h0
+    let it: rtsp_wire.HeaderIter = it0
+    let hdr_count: u64 = 0u64
+    loop {
+        let .Some(hdr) = it.next() else { break }
+        h = mix(h, hdr.name.len())
+        h = fold_bytes_lower(h, hdr.name)
+        h = mix(h, hdr.value.len())
+        h = fold_bytes(h, hdr.value)
+        hdr_count += 1u64
+    }
+    mix(h, hdr_count)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { rtsp_wire.RtspError } {
+    if data.len() == 0u64 {
+        fail rtsp_wire.RtspError.UnexpectedEndOfStream { offset: 0u64, needed: 1u64 }
+    }
+    let stream: rtsp_wire.MessageStreamIter = rtsp_wire.MessageStreamIter.new(data)
+    let h: u64 = FNV_OFFSET
+    let count: u64 = 0u64
+
+    loop {
+        let .Some(msg) = stream.next()? else { break }
+        match msg {
+            .Request(req) => {
+                h = mix(h, 1u64)
+                h = mix(h, req.version.to_u8().to_u64())
+                let m: [u8] = req.method_raw()
+                h = mix(h, m.len())
+                h = fold_bytes(h, m)
+                let uri: [u8] = req.uri()
+                h = mix(h, uri.len())
+                h = fold_bytes(h, uri)
+                h = fold_headers(h, req.headers())
+                let body: [u8] = req.body()
+                h = mix(h, body.len())
+                h = fold_bytes(h, body)
+            },
+            .Response(resp) => {
+                h = mix(h, 2u64)
+                h = mix(h, resp.version.to_u8().to_u64())
+                h = mix(h, resp.status.raw.to_u64())
+                let reason: [u8] = resp.reason()
+                h = mix(h, reason.len())
+                h = fold_bytes(h, reason)
+                h = fold_headers(h, resp.headers())
+                let body: [u8] = resp.body()
+                h = mix(h, body.len())
+                h = fold_bytes(h, body)
+            },
+            .Data(d) => {
+                h = mix(h, 3u64)
+                h = mix(h, d.channel_id.to_u64())
+                h = mix(h, d.payload.len())
+                h = fold_bytes(h, d.payload)
+            },
+        }
+        count += 1u64
+    }
+
+    if count == 0u64 || !stream.is_empty() {
+        fail rtsp_wire.RtspError.UnexpectedEndOfStream { offset: stream.position(), needed: 1u64 }
+    }
+    mix(h, count)
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        rtsp_wire.RtspError.InvalidStartLine { .. }
+        | rtsp_wire.RtspError.UnsupportedVersion { .. }
+        | rtsp_wire.RtspError.InvalidMethod { .. }
+        | rtsp_wire.RtspError.InvalidUri { .. }
+        | rtsp_wire.RtspError.InvalidStatusCode { .. }
+        | rtsp_wire.RtspError.InvalidHeaderLine { .. }
+        | rtsp_wire.RtspError.InvalidHeaderName { .. }
+        | rtsp_wire.RtspError.InvalidContentLength { .. }
+        | rtsp_wire.RtspError.ConflictingContentLength { .. }
+        | rtsp_wire.RtspError.InvalidUtf8 { .. }
+        | rtsp_wire.RtspError.UnexpectedEndOfStream { .. }
+        | rtsp_wire.RtspError.DataTooLarge { .. }
+        | rtsp_wire.RtspError.BufferTooSmall { .. }
+        | rtsp_wire.RtspError.ContentLengthMismatch { .. }
+        | rtsp_wire.RtspError.InvalidCSeq
+        | rtsp_wire.RtspError.InvalidSession
+        | rtsp_wire.RtspError.InvalidTransport { .. }
+        | rtsp_wire.RtspError.InvalidRange { .. }
+        | rtsp_wire.RtspError.InvalidRtpInfo { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_one_call_zero_alloc(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_and_zero_alloc" {
+    let w: rtsp_wire.RtspWriter = rtsp_wire.RtspWriter.with_capacity(512u64)
+
+    w.begin_request(.Options, "*", .V2_0)?
+    w.header_cseq(1u32)
+    w.header(.UserAgent, "SmokeClient/1.0")?
+    w.finish_empty()?
+
+    w.begin_response_default(.V2_0, rtsp_wire.STATUS_OK)?
+    w.header(.ContentType, "application/sdp")?
+    w.header_cseq(1u32)
+    w.header(.Public, "OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN")?
+    w.finish_body("v=0\r\ns=Smoke\r\n")?
+
+    w.write_data(0u8, [0x80u8, 0x60u8, 0x00u8, 0x01u8, 0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])?
+    w.write_data(1u8, [0x81u8, 0xC8u8, 0x00u8, 0x01u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8])?
+
+    let sample: [u8] = w.as_bytes()
+    let cs: u64 = run_one_call_zero_alloc(sample)
+    assert cs != REJECTED
+    assert run_kernel(sample, 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call(sample[0u64..sample.len() - 1u64]) == REJECTED
+}

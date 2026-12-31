@@ -1,0 +1,327 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_ktx2(h0: u64, blob: [u8]) -> u64 fails { ktx2_dds.TextureError } {
+    let view: ktx2_dds.Ktx2View = ktx2_dds.Ktx2View.parse(blob)?
+    let hdr: ktx2_dds.Ktx2Header = view.header()
+
+    let h: u64 = mix(h0, hdr.vk_format.to_u64())
+    h = mix(h, hdr.type_size.to_u64())
+    h = mix(h, hdr.pixel_width.to_u64())
+    h = mix(h, hdr.pixel_height.to_u64())
+    h = mix(h, hdr.pixel_depth.to_u64())
+    h = mix(h, hdr.layer_count.to_u64())
+    h = mix(h, hdr.face_count.to_u64())
+    h = mix(h, hdr.level_count.to_u64())
+    h = mix(h, hdr.supercompression_scheme.to_raw().to_u64())
+
+    // DFD blocks & samples (0 heap allocations)
+    let bit: ktx2_dds.DfdBlockIter = view.dfd_blocks()
+    let dfd_count: u64 = 0u64
+    loop {
+        let .Some(blk) = bit.next()? else { break }
+        if blk.as_basic()? is .Some(bv) {
+            h = mix(h, 1u64)
+            h = mix(h, bv.header.color_model.to_u64())
+            h = mix(h, bv.header.color_primaries.to_u64())
+            h = mix(h, bv.header.transfer_function.to_u64())
+            h = mix(h, bv.header.flags.to_u64())
+            let di: u64 = 0u64
+            while di < 4u64 {
+                h = mix(h, bv.header.texel_block_dims[di].to_u64())
+                di += 1u64
+            }
+            let pi: u64 = 0u64
+            while pi < 8u64 {
+                h = mix(h, bv.header.bytes_planes[pi].to_u64())
+                pi += 1u64
+            }
+            let sit: ktx2_dds.DfdSampleIter = bv.samples()
+            let s_count: u64 = 0u64
+            loop {
+                let .Some(s) = sit.next()? else { break }
+                h = mix(h, s.bit_offset.to_u64())
+                h = mix(h, s.bit_length.to_u64())
+                h = mix(h, s.channel_type.to_u64())
+                h = mix(h, s.qualifiers.to_u64())
+                let spi: u64 = 0u64
+                while spi < 4u64 {
+                    h = mix(h, s.sample_positions[spi].to_u64())
+                    spi += 1u64
+                }
+                h = mix(h, s.lower.to_u64())
+                h = mix(h, s.upper.to_u64())
+                s_count += 1u64
+            }
+            h = mix(h, s_count)
+        } else {
+            h = mix(h, 2u64)
+            h = mix(h, blk.header.vendor_id.to_u64())
+            h = mix(h, blk.header.descriptor_type.to_u64())
+            h = mix(h, blk.header.version_number.to_u64())
+            h = mix(h, blk.payload.len())
+            h = fold_bytes(h, blk.payload)
+        }
+        dfd_count += 1u64
+    }
+    h = mix(h, dfd_count)
+
+    // Key/Value Data (0 heap allocations)
+    let kit: ktx2_dds.KvdIter = view.kvd_entries()
+    let kvd_count: u64 = 0u64
+    loop {
+        let .Some(kv) = kit.next()? else { break }
+        h = mix(h, kv.key.len())
+        h = fold_bytes(h, kv.key)
+        h = mix(h, kv.value.len())
+        h = fold_bytes(h, kv.value)
+        kvd_count += 1u64
+    }
+    h = mix(h, kvd_count)
+
+    // Supercompression Global Data
+    let sgd: [u8] = view.sgd_bytes()
+    h = mix(h, sgd.len())
+    h = fold_bytes(h, sgd)
+
+    // All mipmap levels
+    let lit: ktx2_dds.LevelIter = view.levels()
+    let lvl_count: u64 = 0u64
+    loop {
+        let .Some(lv) = lit.next() else { break }
+        h = mix(h, lv.uncompressed_byte_length)
+        h = mix(h, lv.data.len())
+        h = fold_bytes(h, lv.data)
+        lvl_count += 1u64
+    }
+    mix(h, lvl_count)
+}
+
+@overflow(wrap)
+priv fn fold_dds(h0: u64, blob: [u8]) -> u64 fails { ktx2_dds.TextureError } {
+    let view: ktx2_dds.DdsView = ktx2_dds.DdsView.parse(blob)?
+    let num_layers: u32 = view.num_array_layers()
+
+    let h: u64 = mix(h0, view.width().to_u64())
+    h = mix(h, view.height().to_u64())
+    h = mix(h, view.depth().to_u64())
+    h = mix(h, view.mip_map_count().to_u64())
+    h = mix(h, num_layers.to_u64())
+
+    let dxgi_raw: u64 = match view.dxgi_format() {
+        .Some(f) => f.raw.to_u64(),
+        .None => 0u64,
+    }
+    let has_d3d: u64 = if view.d3d_format() is .Some(_) { 1u64 } else { 0u64 }
+    h = mix(h, dxgi_raw)
+    h = mix(h, has_d3d)
+
+    if view.header10 is .Some(h10) {
+        h = mix(h, 1u64)
+        h = mix(h, h10.dxgi_format.raw.to_u64())
+        h = mix(h, h10.resource_dimension.to_raw().to_u64())
+        h = mix(h, h10.misc_flag.to_u64())
+        h = mix(h, h10.array_size.to_u64())
+        h = mix(h, h10.alpha_mode.to_raw().to_u64())
+    } else {
+        let pf: ktx2_dds.DdsPixelFormat = view.header.pixel_format
+        let fcc: u64 = if pf.has_fourcc() { pf.fourcc.to_u64() } else { 0u64 }
+        let bpp: u64 = if pf.has_rgb() || pf.has_luminance() { pf.rgb_bit_count.to_u64() } else { 0u64 }
+        h = mix(h, 0u64)
+        h = mix(h, fcc)
+        h = mix(h, bpp)
+    }
+
+    let li: u32 = 0u32
+    while li < num_layers {
+        let layer_bytes: [u8] = view.layer_data(li)?
+        h = mix(h, layer_bytes.len())
+        h = fold_bytes(h, layer_bytes)
+        li += 1u32
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { ktx2_dds.TextureError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    let ktx2_count: u64 = 0u64
+    let dds_count: u64 = 0u64
+
+    while pos < n {
+        if n - pos < 5u64 {
+            fail ktx2_dds.TextureError.Truncated { needed: 5u64, available: n - pos }
+        }
+        let kind: u8 = data[pos]
+        let blen: u64 = std.bytes.load_u32_be(data, pos + 1u64).to_u64()
+        pos += 5u64
+        if blen == 0u64 || blen > n - pos {
+            fail ktx2_dds.TextureError.Truncated { needed: blen, available: n - pos }
+        }
+        let blob: [u8] = data[pos..pos + blen]
+        pos += blen
+
+        h = mix(h, kind.to_u64())
+        h = mix(h, blen)
+        if kind == 0u8 {
+            h = fold_ktx2(h, blob)?
+            ktx2_count += 1u64
+        } else if kind == 1u8 {
+            h = fold_dds(h, blob)?
+            dds_count += 1u64
+        } else {
+            fail ktx2_dds.TextureError.InvalidKtx2Magic
+        }
+    }
+
+    let total: u64 = ktx2_count + dds_count
+    if total == 0u64 {
+        fail ktx2_dds.TextureError.Truncated { needed: 5u64, available: 0u64 }
+    }
+    h = mix(h, ktx2_count)
+    h = mix(h, dds_count)
+    h = mix(h, total)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        ktx2_dds.TextureError.Truncated { .. }
+        | ktx2_dds.TextureError.IntegerOverflow
+        | ktx2_dds.TextureError.InvalidKtx2Magic
+        | ktx2_dds.TextureError.ZeroPixelWidth
+        | ktx2_dds.TextureError.InvalidFaceCount { .. }
+        | ktx2_dds.TextureError.InvalidDimensions { .. }
+        | ktx2_dds.TextureError.SectionOutOfBounds { .. }
+        | ktx2_dds.TextureError.InvalidDfdTotalSize { .. }
+        | ktx2_dds.TextureError.InvalidDfdBlockSize { .. }
+        | ktx2_dds.TextureError.InvalidDfdSampleLayout { .. }
+        | ktx2_dds.TextureError.InvalidTexelBlockDimension { .. }
+        | ktx2_dds.TextureError.InvalidSampleBitLength { .. }
+        | ktx2_dds.TextureError.InvalidKvdEntry { .. }
+        | ktx2_dds.TextureError.InvalidKvdKey
+        | ktx2_dds.TextureError.LevelOutOfBounds { .. }
+        | ktx2_dds.TextureError.InvalidDdsMagic { .. }
+        | ktx2_dds.TextureError.InvalidDdsHeaderSize { .. }
+        | ktx2_dds.TextureError.InvalidDdsPixelFormatSize { .. }
+        | ktx2_dds.TextureError.InvalidDxgiFormat { .. }
+        | ktx2_dds.TextureError.InvalidResourceDimension { .. }
+        | ktx2_dds.TextureError.InvalidAlphaMode { .. }
+        | ktx2_dds.TextureError.UnsupportedFormat
+        | ktx2_dds.TextureError.LayerOutOfBounds { .. }
+        | ktx2_dds.TextureError.MipOutOfBounds { .. }
+        | ktx2_dds.TextureError.DataOutOfBounds { .. }
+        | ktx2_dds.TextureError.InvalidWriterInput => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_ktx2_and_dds" {
+    // 1. Build a KTX2 2D RGBA8 with 2 mips + KVD + SGD
+    let kcfg: ktx2_dds.Ktx2WriterConfig = ktx2_dds.Ktx2WriterConfig.texture_2d(
+        ktx2_dds.VK_FORMAT_R8G8B8A8_UNORM, 4u32, 4u32,
+    )
+    kcfg.supercompression_scheme = .Zstandard
+    let kw: ktx2_dds.Ktx2Writer = ktx2_dds.Ktx2Writer.new(kcfg)?
+    kw.add_kvd("KTXwriter", "smoke\0")?
+    kw.add_kvd("KTXorientation", "rd\0")?
+    kw.set_sgd([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])
+    let kl0: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    let i: u64 = 0u64
+    while i < 64u64 {
+        kl0.push((i & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    kw.add_level(kl0.view_of(), 64u64)
+    kw.add_level([9u8, 8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8], 16u64)
+    let ktx2_raw: Vec<u8> = kw.finish()?
+
+    // 2. Build a legacy DDS DXT1 with 2 mips
+    let dw1: ktx2_dds.DdsWriter = ktx2_dds.DdsWriter.new_d3d(
+        8u32, 8u32, .None, .DXT1, .Some(2u32), 0u32,
+    )?
+    let d1_data: Vec<u8> = Vec.with_capacity<u8>(dw1.expected_data_len())
+    let j: u64 = 0u64
+    while j < dw1.expected_data_len() {
+        d1_data.push(((j * 5u64) & 0xFFu64).to_u8())
+        j += 1u64
+    }
+    dw1.push_data(d1_data.view_of())?
+    let dds1_raw: Vec<u8> = dw1.finish()?
+
+    // 3. Build a DX10 DDS BC7 Texture2DArray (2 layers x 2 mips)
+    let dw2: ktx2_dds.DdsWriter = ktx2_dds.DdsWriter.new_dxgi(
+        8u32, 8u32, .None, ktx2_dds.DxgiFormat { raw: ktx2_dds.DXGI_FORMAT_BC7_UNORM },
+        .Some(2u32), .Some(2u32), false, .Texture2D, .Straight, 0u32,
+    )?
+    let d2_data: Vec<u8> = Vec.with_capacity<u8>(dw2.expected_data_len())
+    let k: u64 = 0u64
+    while k < dw2.expected_data_len() {
+        d2_data.push(((k * 9u64) & 0xFFu64).to_u8())
+        k += 1u64
+    }
+    dw2.push_data(d2_data.view_of())?
+    let dds2_raw: Vec<u8> = dw2.finish()?
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_byte(0u8)
+    stream.push_u32_be(ktx2_raw.len().to_u32())
+    stream.push_bytes(ktx2_raw.view_of())
+    stream.push_byte(1u8)
+    stream.push_u32_be(dds1_raw.len().to_u32())
+    stream.push_bytes(dds1_raw.view_of())
+    stream.push_byte(1u8)
+    stream.push_u32_be(dds2_raw.len().to_u32())
+    stream.push_bytes(dds2_raw.view_of())
+
+    let cs: u64 = zero_alloc_one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

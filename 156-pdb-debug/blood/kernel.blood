@@ -1,0 +1,473 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+/// Convert `NumericValue` into the exact `u64` bit pattern matching `pdb 0.8.0`'s `Variant`.
+@inline(always)
+priv fn numeric_to_pdb08_u64(v: pdb_debug.NumericValue) -> u64 {
+    match v {
+        .U16 { value } => value.to_u64(),
+        .I8 { value } => value.to_u8().to_u64(),
+        .I16 { value } => value.to_i64().to_u64(),
+        .I32 { value } => value.to_i64().to_u64(),
+        .U32 { value } => value.to_u64(),
+        .I64 { value } => value.to_u64(),
+        .U64 { value } => value,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_name(h0: u64, opt: Option<[u8]>) -> u64 {
+    match opt {
+        .Some(nm) => {
+            let h: u64 = mix(h0, 1u64)
+            h = mix(h, nm.len())
+            fold_bytes(h, nm)
+        },
+        .None => mix(h0, 0u64),
+    }
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { pdb_debug.PdbError } {
+    let pdb: pdb_debug.PdbView = pdb_debug.PdbView.open(data)?
+    let h: u64 = FNV_OFFSET
+
+    // 1. Stream 1 — PDB Info (signature, age, RFC-4122 GUID, named streams)
+    let info: pdb_debug.PdbInfo = pdb.pdb_info()?
+    let guid_rfc: [u8; 16] = info.guid_rfc4122()
+    h = mix(h, info.signature.to_u64())
+    h = mix(h, info.age.to_u64())
+    h = fold_bytes(h, guid_rfc[0u64..16u64])
+    let ns_it: pdb_debug.NamedStreamIter = info.named_streams()
+    let ns_count: u64 = 0u64
+    loop {
+        match ns_it.next()? {
+            .Some(ns) => {
+                h = mix(h, ns.stream_index.to_u64())
+                h = fold_bytes(h, ns.name)
+                ns_count += 1u64
+            },
+            .None => break,
+        }
+    }
+    h = mix(h, ns_count)
+
+    // 2. Stream 3 — DBI (machine type, age, all ModInfo entries)
+    let dbi: pdb_debug.DbiStream = pdb.dbi()?
+    if dbi.header.machine_type() != .Amd64 {
+        fail pdb_debug.PdbError.InvalidDbiHeader
+    }
+    h = mix(h, 0x8664u64)
+    h = mix(h, dbi.header.age.to_u64())
+    let mod_it: pdb_debug.ModuleIter = dbi.modules()
+    let mod_count: u64 = 0u64
+    loop {
+        match mod_it.next()? {
+            .Some(m) => {
+                h = mix(h, m.module_name.len())
+                h = fold_bytes(h, m.module_name)
+                h = mix(h, m.object_file_name.len())
+                h = fold_bytes(h, m.object_file_name)
+                mod_count += 1u64
+            },
+            .None => break,
+        }
+    }
+    if mod_count == 0u64 {
+        fail pdb_debug.PdbError.InvalidDbiHeader
+    }
+    h = mix(h, mod_count)
+
+    // 3. Stream 2 — TPI (header length + decode all CodeView TypeData records & FieldLists)
+    let tpi: pdb_debug.TpiStream = pdb.tpi()?
+    h = mix(h, tpi.len().to_u64())
+    let type_it: pdb_debug.TypeIter = tpi.iter()
+    let type_count: u64 = 0u64
+    loop {
+        match type_it.next()? {
+            .Some(rec) => {
+                h = mix(h, rec.index.to_u64())
+                h = mix(h, rec.kind.to_u64())
+                let td: pdb_debug.TypeData = rec.parse()?
+                match td {
+                    .Modifier { underlying_type, flags } => {
+                        h = mix(h, 1u64)
+                        h = mix(h, underlying_type.to_u64())
+                        h = mix(h, (flags & 0x0007u16).to_u64())
+                    },
+                    .Pointer { underlying_type, attributes, containing_class } => {
+                        let mode: u8 = pdb_debug.ptr_attr_mode(attributes)
+                        let pflags: u64 = (if (attributes & 0x0400u32) != 0u32 { 1u64 } else { 0u64 })
+                            | (if (attributes & 0x0200u32) != 0u32 { 2u64 } else { 0u64 })
+                            | (if mode == 1u8 || mode == 4u8 { 4u64 } else { 0u64 })
+                        let cc: u64 = match containing_class {
+                            .Some(c) => c.to_u64(),
+                            .None => 0u64,
+                        }
+                        h = mix(h, 2u64)
+                        h = mix(h, underlying_type.to_u64())
+                        h = mix(h, pdb_debug.ptr_attr_size(attributes).to_u64())
+                        h = mix(h, pflags)
+                        h = mix(h, cc)
+                    },
+                    .Procedure { return_type, calling_convention, parameter_count, argument_list, .. } => {
+                        let rt: u64 = match return_type {
+                            .Some(r) => r.to_u64(),
+                            .None => 0u64,
+                        }
+                        h = mix(h, 3u64)
+                        h = mix(h, rt)
+                        h = mix(h, calling_convention.to_u64())
+                        h = mix(h, parameter_count.to_u64())
+                        h = mix(h, argument_list.to_u64())
+                    },
+                    .MemberFunction {
+                        return_type, class_type, this_pointer_type, calling_convention,
+                        parameter_count, argument_list, this_adjustment, ..
+                    } => {
+                        let tpt: u64 = match this_pointer_type {
+                            .Some(t) => t.to_u64(),
+                            .None => 0u64,
+                        }
+                        h = mix(h, 4u64)
+                        h = mix(h, return_type.to_u64())
+                        h = mix(h, class_type.to_u64())
+                        h = mix(h, tpt)
+                        h = mix(h, calling_convention.to_u64())
+                        h = mix(h, parameter_count.to_u64())
+                        h = mix(h, argument_list.to_u64())
+                        h = mix(h, this_adjustment.to_u64())
+                    },
+                    .ArgList { count, args_bytes } => {
+                        h = mix(h, 5u64)
+                        h = mix(h, count.to_u64())
+                        let ait: pdb_debug.ArgListIter = pdb_debug.ArgListIter.new(args_bytes)
+                        loop {
+                            match ait.next() {
+                                .Some(a) => h = mix(h, a.to_u64()),
+                                .None => break,
+                            }
+                        }
+                    },
+                    .Array { element_type, indexing_type, stride, dims_bytes, .. } => {
+                        let st: u64 = match stride {
+                            .Some(s) => s.to_u64(),
+                            .None => 0u64,
+                        }
+                        h = mix(h, 6u64)
+                        h = mix(h, element_type.to_u64())
+                        h = mix(h, indexing_type.to_u64())
+                        h = mix(h, st)
+                        // Count dimensions in one zero-alloc pass, then fold each
+                        let cnt_it: pdb_debug.ArrayDimIter = pdb_debug.ArrayDimIter.new(dims_bytes)
+                        let dcnt: u64 = 0u64
+                        loop {
+                            match cnt_it.next()? {
+                                .Some(_) => dcnt += 1u64,
+                                .None => break,
+                            }
+                        }
+                        h = mix(h, dcnt)
+                        let dit: pdb_debug.ArrayDimIter = pdb_debug.ArrayDimIter.new(dims_bytes)
+                        loop {
+                            match dit.next()? {
+                                .Some(d) => h = mix(h, d),
+                                .None => break,
+                            }
+                        }
+                    },
+                    .Bitfield { underlying_type, length, position } => {
+                        h = mix(h, 7u64)
+                        h = mix(h, underlying_type.to_u64())
+                        h = mix(h, length.to_u64())
+                        h = mix(h, position.to_u64())
+                    },
+                    .Class { kind, count, fields, size, name, unique_name, .. } => {
+                        let ck: u64 = match kind {
+                            .Class => 1u64,
+                            .Struct => 2u64,
+                            .Interface => 3u64,
+                        }
+                        let fl: u64 = match fields {
+                            .Some(f) => f.to_u64(),
+                            .None => 0u64,
+                        }
+                        h = mix(h, 8u64)
+                        h = mix(h, ck)
+                        h = mix(h, count.to_u64())
+                        h = mix(h, fl)
+                        h = mix(h, size)
+                        h = mix(h, name.len())
+                        h = fold_bytes(h, name)
+                        h = fold_opt_name(h, unique_name)
+                    },
+                    .Union { count, fields, size, name, unique_name, .. } => {
+                        h = mix(h, 9u64)
+                        h = mix(h, count.to_u64())
+                        h = mix(h, fields.to_u64())
+                        h = mix(h, size)
+                        h = mix(h, name.len())
+                        h = fold_bytes(h, name)
+                        h = fold_opt_name(h, unique_name)
+                    },
+                    .Enumeration { count, underlying_type, fields, name, unique_name, .. } => {
+                        h = mix(h, 10u64)
+                        h = mix(h, count.to_u64())
+                        h = mix(h, underlying_type.to_u64())
+                        h = mix(h, fields.to_u64())
+                        h = mix(h, name.len())
+                        h = fold_bytes(h, name)
+                        h = fold_opt_name(h, unique_name)
+                    },
+                    .FieldList { bytes } => {
+                        h = mix(h, 11u64)
+                        let fit: pdb_debug.FieldIter = pdb_debug.FieldIter.new(bytes)
+                        let fcnt: u64 = 0u64
+                        loop {
+                            match fit.next()? {
+                                .Some(fe) => {
+                                    match fe {
+                                        .Member { attributes, field_type, offset, name } => {
+                                            h = mix(h, 1u64)
+                                            h = mix(h, pdb_debug.field_attr_access(attributes).to_u64())
+                                            h = mix(h, field_type.to_u64())
+                                            h = mix(h, offset)
+                                            h = mix(h, name.len())
+                                            h = fold_bytes(h, name)
+                                        },
+                                        .Enumerate { attributes, value, name } => {
+                                            h = mix(h, 2u64)
+                                            h = mix(h, pdb_debug.field_attr_access(attributes).to_u64())
+                                            h = mix(h, numeric_to_pdb08_u64(value))
+                                            h = mix(h, name.len())
+                                            h = fold_bytes(h, name)
+                                        },
+                                        .StaticMember { attributes, field_type, name } => {
+                                            h = mix(h, 3u64)
+                                            h = mix(h, pdb_debug.field_attr_access(attributes).to_u64())
+                                            h = mix(h, field_type.to_u64())
+                                            h = mix(h, name.len())
+                                            h = fold_bytes(h, name)
+                                        },
+                                        .BaseClass { attributes, base_class, offset } => {
+                                            h = mix(h, 4u64)
+                                            h = mix(h, pdb_debug.field_attr_access(attributes).to_u64())
+                                            h = mix(h, base_class.to_u64())
+                                            h = mix(h, offset)
+                                        },
+                                        _ => fail pdb_debug.PdbError.InvalidTypeRecord { offset: 0u64, len: 0u16 },
+                                    }
+                                    fcnt += 1u64
+                                },
+                                .None => break,
+                            }
+                        }
+                        h = mix(h, fcnt)
+                    },
+                    _ => fail pdb_debug.PdbError.InvalidTypeRecord { offset: 0u64, len: rec.kind },
+                }
+                type_count += 1u64
+            },
+            .None => break,
+        }
+    }
+    if type_count == 0u64 {
+        fail pdb_debug.PdbError.InvalidTpiHeader
+    }
+    h = mix(h, type_count)
+
+    // 4. Stream 5 — Global Symbol Table (`dbi.header.sym_record_stream`)
+    let sym_it: pdb_debug.SymbolIter = pdb.symbols_stream(dbi.header.sym_record_stream.to_u32())?
+    let sym_count: u64 = 0u64
+    loop {
+        match sym_it.next()? {
+            .Some(sr) => {
+                h = mix(h, sr.byte_offset.to_u64())
+                h = mix(h, sr.kind.to_u64())
+                let sd: pdb_debug.SymbolData = sr.parse()?
+                match sd {
+                    .Public { flags, offset, section, name } => {
+                        h = mix(h, 1u64)
+                        h = mix(h, (flags & 0x0Fu32).to_u64())
+                        h = mix(h, section.to_u64())
+                        h = mix(h, offset.to_u64())
+                        h = mix(h, name.len())
+                        h = fold_bytes(h, name)
+                    },
+                    .Data { global, type_index, offset, section, name } => {
+                        h = mix(h, 2u64)
+                        h = mix(h, if global { 1u64 } else { 0u64 })
+                        h = mix(h, type_index.to_u64())
+                        h = mix(h, section.to_u64())
+                        h = mix(h, offset.to_u64())
+                        h = mix(h, name.len())
+                        h = fold_bytes(h, name)
+                    },
+                    .Procedure {
+                        global, code_len, dbg_start, dbg_end, type_index,
+                        offset, section, flags, name, ..
+                    } => {
+                        h = mix(h, 3u64)
+                        h = mix(h, if global { 1u64 } else { 0u64 })
+                        h = mix(h, code_len.to_u64())
+                        h = mix(h, dbg_start.to_u64())
+                        h = mix(h, dbg_end.to_u64())
+                        h = mix(h, type_index.to_u64())
+                        h = mix(h, section.to_u64())
+                        h = mix(h, offset.to_u64())
+                        h = mix(h, flags.to_u64())
+                        h = mix(h, name.len())
+                        h = fold_bytes(h, name)
+                    },
+                    .UserDefinedType { type_index, name } => {
+                        h = mix(h, 4u64)
+                        h = mix(h, type_index.to_u64())
+                        h = mix(h, name.len())
+                        h = fold_bytes(h, name)
+                    },
+                    .Constant { type_index, value, name } => {
+                        h = mix(h, 5u64)
+                        h = mix(h, type_index.to_u64())
+                        h = mix(h, numeric_to_pdb08_u64(value))
+                        h = mix(h, name.len())
+                        h = fold_bytes(h, name)
+                    },
+                    _ => fail pdb_debug.PdbError.InvalidSymbolRecord { offset: 0u64, len: sr.kind },
+                }
+                sym_count += 1u64
+            },
+            .None => break,
+        }
+    }
+    if sym_count == 0u64 {
+        fail pdb_debug.PdbError.InvalidSymbolRecord { offset: 0u64, len: 0u16 }
+    }
+    h = mix(h, sym_count)
+
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        pdb_debug.PdbError.TruncatedFile { .. }
+        | pdb_debug.PdbError.InvalidMagic
+        | pdb_debug.PdbError.InvalidBlockSize { .. }
+        | pdb_debug.PdbError.InvalidSuperBlock { .. }
+        | pdb_debug.PdbError.BlockOutOfBounds { .. }
+        | pdb_debug.PdbError.InvalidDirectory { .. }
+        | pdb_debug.PdbError.StreamNotFound { .. }
+        | pdb_debug.PdbError.StreamNil { .. }
+        | pdb_debug.PdbError.StreamNotContiguous { .. }
+        | pdb_debug.PdbError.BufferTooSmall { .. }
+        | pdb_debug.PdbError.InvalidPdbInfoHeader
+        | pdb_debug.PdbError.InvalidNamedStreamTable
+        | pdb_debug.PdbError.StreamNameNotFound
+        | pdb_debug.PdbError.InvalidDbiHeader
+        | pdb_debug.PdbError.UnsupportedDbiVersion { .. }
+        | pdb_debug.PdbError.InvalidModInfo { .. }
+        | pdb_debug.PdbError.InvalidTpiHeader
+        | pdb_debug.PdbError.InvalidTypeRecord { .. }
+        | pdb_debug.PdbError.InvalidNumericLeaf { .. }
+        | pdb_debug.PdbError.InvalidPadding { .. }
+        | pdb_debug.PdbError.InvalidSymbolRecord { .. }
+        | pdb_debug.PdbError.UnterminatedString { .. }
+        | pdb_debug.PdbError.InvalidInput => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_one_call_zero_alloc(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_and_zero_alloc" {
+    let guid: [u8; 16] = [
+        0x78u8, 0x56u8, 0x34u8, 0x12u8, 0xCDu8, 0xABu8, 0xEFu8, 0xBEu8,
+        0x90u8, 0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x9Au8, 0xBCu8, 0xDEu8,
+    ]
+    let ib: pdb_debug.PdbInfoBuilder = pdb_debug.PdbInfoBuilder.new(0x6688_AACCu32, 3u32, guid)
+    let s1: Vec<u8> = ib.build()
+
+    let tb: pdb_debug.TpiBuilder = pdb_debug.TpiBuilder.new()
+    let t_mod: u32 = tb.add_modifier(pdb_debug.T_INT4, 1u16)
+    let t_ptr: u32 = tb.add_pointer(t_mod, 0x0000_000Cu32 | (8u32 << 13u32), .None)
+    let fl: pdb_debug.FieldListBuilder = pdb_debug.FieldListBuilder.new()
+    fl.add_member(3u16, pdb_debug.T_INT4, 0u64, "x")
+    fl.add_member(3u16, t_ptr, 8u64, "p")
+    let fl_v: Vec<u8> = fl.finish()
+    let t_fl: u32 = tb.add_fieldlist(fl_v.view_of())
+    let t_st: u32 = tb.add_record_class(.Struct, 2u16, 0u16, t_fl, 0u32, 0u32, 16u64, "Point", .None)
+    let s2: Vec<u8> = tb.build()
+
+    let db: pdb_debug.DbiBuilder = pdb_debug.DbiBuilder.new(3u32, 0x8664u16, 5u16, 6u16, 7u16)
+    db.add_module(
+        pdb_debug.SectionContribution {
+            section: 1u16, offset: 0u32, size: 64u32, characteristics: 0x6000_0020u32,
+            module_index: 0u16, data_crc: 1u32, reloc_crc: 2u32,
+        },
+        pdb_debug.NIL_STREAM_INDEX, 0u32, 0u32, 0u32, 1u16, "main.obj", "main.obj",
+    )
+    let s3: Vec<u8> = db.build()
+
+    let ipi_b: pdb_debug.TpiBuilder = pdb_debug.TpiBuilder.new()
+    let s4: Vec<u8> = ipi_b.build()
+
+    let sb: pdb_debug.SymbolBuilder = pdb_debug.SymbolBuilder.new()
+    let _ = sb.add_public(pdb_debug.CVPSF_CODE | pdb_debug.CVPSF_FUNCTION, 0x100u32, 1u16, "main")
+    let _ = sb.add_udt(t_st, "Point")
+    let _ = sb.add_constant(pdb_debug.T_INT4, .I16 { value: -7i16 }, "NEG7")
+    let s5: Vec<u8> = sb.build()
+
+    let w: pdb_debug.MsfWriter = pdb_debug.MsfWriter.new_4096()
+    w.set_stream(0u32, "")
+    w.set_stream(1u32, s1.view_of())
+    w.set_stream(2u32, s2.view_of())
+    w.set_stream(3u32, s3.view_of())
+    w.set_stream(4u32, s4.view_of())
+    w.set_stream(5u32, s5.view_of())
+    w.set_stream(6u32, "")
+    w.set_stream(7u32, "")
+    let raw: Vec<u8> = w.finish()
+
+    let cs: u64 = run_one_call_zero_alloc(raw.view_of())
+    assert cs != REJECTED
+    assert run_kernel(raw.view_of(), 0u32, 1u32) == cs
+}

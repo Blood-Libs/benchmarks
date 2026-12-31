@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# NumPy .npy binary reader/writer (`ExpHP/npyz`, MIT, v0.9.1, 9.5M+ crates.io downloads).
+# With `default-features = false`, optional `npz`/`zip`, `derive`, `half`, `complex`, and
+# `arrayvec` features are disabled; runtime dependencies (`byteorder`, `py_literal`, `num-bigint`)
+# are 100% pure Rust and compile to freestanding `wasm32-unknown-unknown` with 0 host imports.
+npyz = { version = "0.9.1", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

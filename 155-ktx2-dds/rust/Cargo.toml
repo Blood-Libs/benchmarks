@@ -1,0 +1,25 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Khronos KTX2 parser (BVE-Reborn/ktx2, Apache-2.0, #![no_std] + alloc, only bitflags).
+ktx2 = { version = "0.5.0", default-features = false }
+# Microsoft DirectDraw Surface (DDS / DX10) parser (cwfitzgerald/ddsfile, MIT, in-memory Read, 0 host imports on wasm32).
+ddsfile = { version = "0.6.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Pure-Rust Microsoft Compound File Binary Format (MS-CFB / OLE2 v3 & v4) reader/writer
+# (`mdsteele/rust-cfb`, MIT, 115.9M+ downloads). Runtime deps: `fnv 1.0`, `uuid 1` (default
+# `std` feature only — no `v4`/`getrandom`), `web-time 1` (only used in timestamp/write paths,
+# completely dead-code-eliminated under fat LTO during read-only traversal & stream reading).
+cfb = "0.17.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

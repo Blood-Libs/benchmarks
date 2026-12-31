@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Pure-Rust Xiph.org Ogg container decoder & encoder (`RustAudio/ogg 0.9.2`, BSD-3-Clause, 15.6M+ dl).
+# With `default-features = false`, the optional `async` feature (tokio/futures) is disabled and
+# the sole runtime dependency is `byteorder = "1.0"`, compiling cleanly to native x86_64 and
+# freestanding `wasm32-unknown-unknown` with 0 host imports.
+ogg = { version = "0.9.2", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
