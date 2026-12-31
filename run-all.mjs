@@ -212,6 +212,10 @@ const ALL_SLUGS = [
   '194-makefile-ninja',
   '195-rdap-wire',
   '196-vobsub-pgs',
+  '197-cql-wire',
+  '198-proxy-protocol',
+  '199-sevenz-archive',
+  '200-ptp-ieee1588',
 ];
 
 const P = 0x100000001b3n;

@@ -1,0 +1,201 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix_bytes(h0: u64, bs: [u8]) -> u64 {
+    let h: u64 = h0
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    while i < n {
+        h = mix(h, bs[i].to_u64())
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { proxy_protocol.ProxyError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    let hdr_count: u64 = 0u64
+    let tlv_total: u64 = 0u64
+
+    while pos < n {
+        let hdr: proxy_protocol.ProxyHeaderView = proxy_protocol.parse_header(data[pos..n])?
+        let consumed: u64 = hdr.consumed()
+        match hdr {
+            .V1(v1) => {
+                h = mix(h, 1u64)
+                h = mix(h, consumed)
+                match v1.addresses {
+                    .Unknown => {
+                        h = mix(h, 0u64)
+                    }
+                    .Tcp4 { src_ip, dst_ip, src_port, dst_port } => {
+                        h = mix(h, 1u64)
+                        h = mix_bytes(h, src_ip)
+                        h = mix_bytes(h, dst_ip)
+                        h = mix(h, src_port.to_u64())
+                        h = mix(h, dst_port.to_u64())
+                    }
+                    .Tcp6 { src_ip, dst_ip, src_port, dst_port } => {
+                        h = mix(h, 2u64)
+                        h = mix_bytes(h, src_ip)
+                        h = mix_bytes(h, dst_ip)
+                        h = mix(h, src_port.to_u64())
+                        h = mix(h, dst_port.to_u64())
+                    }
+                }
+            }
+            .V2(v2) => {
+                h = mix(h, 2u64)
+                h = mix(h, consumed)
+                h = mix(h, v2.command.to_nibble().to_u64())
+                h = mix(h, v2.family.to_nibble().to_u64())
+                h = mix(h, v2.transport.to_nibble().to_u64())
+                match v2.addresses {
+                    .Unspec => ()
+                    .Ipv4 { src_ip, dst_ip, src_port, dst_port } => {
+                        h = mix_bytes(h, src_ip)
+                        h = mix_bytes(h, dst_ip)
+                        h = mix(h, src_port.to_u64())
+                        h = mix(h, dst_port.to_u64())
+                    }
+                    .Ipv6 { src_ip, dst_ip, src_port, dst_port } => {
+                        h = mix_bytes(h, src_ip)
+                        h = mix_bytes(h, dst_ip)
+                        h = mix(h, src_port.to_u64())
+                        h = mix(h, dst_port.to_u64())
+                    }
+                    .Unix { src, dst } => {
+                        h = mix_bytes(h, src)
+                        h = mix_bytes(h, dst)
+                    }
+                }
+                let tit: proxy_protocol.TlvIter = v2.tlvs()
+                let tlv_count: u64 = 0u64
+                loop {
+                    let .Some(tlv) = tit.next()? else { break }
+                    h = mix(h, tlv.tlv_type.to_u64())
+                    h = mix(h, tlv.value.len())
+                    h = mix_bytes(h, tlv.value)
+                    tlv_count += 1u64
+                }
+                h = mix(h, tlv_count)
+                tlv_total += tlv_count
+            }
+        }
+        pos += consumed
+        hdr_count += 1u64
+    }
+
+    if hdr_count == 0u64 {
+        fail proxy_protocol.ProxyError.Incomplete { needed: 1u64, available: 0u64 }
+    }
+    h = mix(h, hdr_count)
+    h = mix(h, tlv_total)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        proxy_protocol.ProxyError.Incomplete { .. }
+        | proxy_protocol.ProxyError.InvalidSignature
+        | proxy_protocol.ProxyError.InvalidVersion { .. }
+        | proxy_protocol.ProxyError.InvalidCommand { .. }
+        | proxy_protocol.ProxyError.InvalidProtocol
+        | proxy_protocol.ProxyError.InvalidAddressFamily { .. }
+        | proxy_protocol.ProxyError.InvalidTransportProtocol { .. }
+        | proxy_protocol.ProxyError.InvalidAddress
+        | proxy_protocol.ProxyError.InvalidPort
+        | proxy_protocol.ProxyError.InvalidSuffix
+        | proxy_protocol.ProxyError.InvalidUtf8
+        | proxy_protocol.ProxyError.HeaderTooLong { .. }
+        | proxy_protocol.ProxyError.InvalidTlv { .. }
+        | proxy_protocol.ProxyError.Crc32cMismatch { .. }
+        | proxy_protocol.ProxyError.BufferTooSmall { .. }
+        | proxy_protocol.ProxyError.PayloadTooLong { .. }
+        | proxy_protocol.ProxyError.InvalidWriterInput => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_proxy_protocol" {
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    // V1 TCP4 + TCP6 + UNKNOWN
+    stream.push_bytes(proxy_protocol.encode_v1(.Tcp4 {
+        src_ip: [192u8, 168u8, 1u8, 10u8],
+        dst_ip: [10u8, 0u8, 0u8, 1u8],
+        src_port: 54321u16,
+        dst_port: 443u16,
+    }).view_of())
+    stream.push_bytes(proxy_protocol.encode_v1(.Tcp6 {
+        src_ip: [0x20u8, 0x01u8, 0x0Du8, 0xB8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8],
+        dst_ip: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8, 192u8, 0u8, 2u8, 1u8],
+        src_port: 12345u16,
+        dst_port: 8443u16,
+    }).view_of())
+    stream.push_bytes(proxy_protocol.encode_v1(.Unknown).view_of())
+
+    // V2 LOCAL UNSPEC + PROXY IPv4 with SSL & CRC32C + PROXY UNIX
+    let b0: proxy_protocol.ProxyV2Builder = proxy_protocol.ProxyV2Builder.new(.Local, .Unspec, .Unspec)?
+    stream.push_bytes(b0.finish()?.view_of())
+
+    let b1: proxy_protocol.ProxyV2Builder = proxy_protocol.ProxyV2Builder.new(.Proxy, .Stream, .Ipv4 {
+        src_ip: [203u8, 0u8, 113u8, 7u8],
+        dst_ip: [198u8, 51u8, 100u8, 2u8],
+        src_port: 40000u16,
+        dst_port: 443u16,
+    })?
+    b1.alpn(std.bytes.of_str("h2").view_of())?
+    b1.authority(std.bytes.of_str("api.example.com").view_of())?
+    b1.begin_ssl(proxy_protocol.PP2_CLIENT_SSL, 0u32)?
+    b1.ssl_sub_tlv(proxy_protocol.PP2_TYPE_SSL_VERSION, std.bytes.of_str("TLSv1.3").view_of())?
+    b1.end_ssl()?
+    stream.push_bytes(b1.finish_with_crc32c()?.view_of())
+
+    let b2: proxy_protocol.ProxyV2Builder = proxy_protocol.ProxyV2Builder.new(.Proxy, .Stream, .Unix {
+        src: std.bytes.of_str("/run/a.sock").view_of(),
+        dst: std.bytes.of_str("/run/b.sock").view_of(),
+    })?
+    b2.netns(std.bytes.of_str("ns0").view_of())?
+    stream.push_bytes(b2.finish_with_crc32c()?.view_of())
+
+    let cs: u64 = zero_alloc_one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

@@ -195,3 +195,7 @@ repo	exit_code	elapsed_s	summary
 194-makefile-ninja	0	1.27	ok listed=0 picked=30 executed=30 passed=30 failed=0 skipped=0 refused=0
 195-rdap-wire	0	0.99	ok listed=0 picked=33 executed=33 passed=33 failed=0 skipped=0 refused=0
 196-vobsub-pgs	0	1.17	ok listed=0 picked=32 executed=32 passed=32 failed=0 skipped=0 refused=0
+197-cql-wire	0	1.11	ok listed=0 picked=31 executed=31 passed=31 failed=0 skipped=0 refused=0
+198-proxy-protocol	0	1.04	ok listed=0 picked=32 executed=32 passed=32 failed=0 skipped=0 refused=0
+199-sevenz-archive	0	0.90	ok listed=0 picked=33 executed=33 passed=33 failed=0 skipped=0 refused=0
+200-ptp-ieee1588	0	0.85	ok listed=0 picked=32 executed=32 passed=32 failed=0 skipped=0 refused=0

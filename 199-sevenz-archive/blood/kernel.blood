@@ -1,0 +1,160 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix_bytes(mut h: u64, src: [u8]) -> u64 {
+    let n: u64 = src.len()
+    h = mix(h, n)
+    let i: u64 = 0u64
+    while i < n {
+        h = mix(h, src[i].to_u64())
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix_str(mut h: u64, s: str) -> u64 {
+    let n: u64 = s.len()
+    h = mix(h, n)
+    let i: u64 = 0u64
+    while i < n {
+        h = mix(h, s.byte(i).to_u64())
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { sevenz_archive.SevenZError } {
+    if data.len() < sevenz_archive.SIGNATURE_HEADER_SIZE {
+        fail sevenz_archive.SevenZError.Truncated {
+            needed: sevenz_archive.SIGNATURE_HEADER_SIZE,
+            available: data.len(),
+        }
+    }
+
+    let ar: sevenz_archive.SevenZArchive = sevenz_archive.SevenZArchive.parse(data)?
+    let folder_buf: Vec<u8> = Vec.with_capacity_u8(262_144u64)
+
+    let h: u64 = FNV_OFFSET
+    let entry_count: u64 = 0u64
+
+    ar.for_each_entry_with_buf(data, mut folder_buf, |entry, body| {
+        if body.len() != entry.size {
+            fail sevenz_archive.SevenZError.SizeMismatch {
+                expected: entry.size,
+                actual: body.len(),
+            }
+        }
+        h = mix_str(mut h, entry.name)
+        h = mix(h, if entry.is_directory { 1u64 } else { 0u64 })
+        h = mix(h, entry.size)
+        h = mix(h, entry.crc.to_u64())
+        h = mix_bytes(mut h, body)
+        entry_count += 1u64
+        true
+    })?
+
+    if entry_count == 0u64 {
+        fail sevenz_archive.SevenZError.InvalidMetadata
+    }
+    h = mix(h, entry_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        sevenz_archive.SevenZError.Truncated { .. }
+        | sevenz_archive.SevenZError.BadSignature
+        | sevenz_archive.SevenZError.UnsupportedVersion { .. }
+        | sevenz_archive.SevenZError.StartHeaderCrcMismatch { .. }
+        | sevenz_archive.SevenZError.NextHeaderCrcMismatch { .. }
+        | sevenz_archive.SevenZError.StreamCrcMismatch { .. }
+        | sevenz_archive.SevenZError.InvalidPropertyId { .. }
+        | sevenz_archive.SevenZError.BadTerminatedSection { .. }
+        | sevenz_archive.SevenZError.InvalidVarint
+        | sevenz_archive.SevenZError.InvalidUtf16
+        | sevenz_archive.SevenZError.ExternalStreamUnsupported
+        | sevenz_archive.SevenZError.UnsupportedCoder
+        | sevenz_archive.SevenZError.EncryptedUnsupported
+        | sevenz_archive.SevenZError.InvalidCoderProperties
+        | sevenz_archive.SevenZError.InvalidCoderGraph
+        | sevenz_archive.SevenZError.CyclicCoderGraph
+        | sevenz_archive.SevenZError.CorruptCompressedData
+        | sevenz_archive.SevenZError.SizeMismatch { .. }
+        | sevenz_archive.SevenZError.HeaderDepthExceeded { .. }
+        | sevenz_archive.SevenZError.LimitExceeded { .. }
+        | sevenz_archive.SevenZError.IntegerOverflow
+        | sevenz_archive.SevenZError.InvalidMetadata
+        | sevenz_archive.SevenZError.EntryOutOfRange { .. }
+        | sevenz_archive.SevenZError.BufferTooSmall { .. }
+        | sevenz_archive.SevenZError.InvalidWriterInput => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke_three_solid_folders" {
+    let w: sevenz_archive.SevenZWriter = sevenz_archive.SevenZWriter.new(
+        sevenz_archive.WriterConfig.lzma2(true),
+    )
+    w.add_file("src/main.blood", "pub fn main() -> u8 { 0u8 }\n")?
+    w.add_directory("src/internal")
+    w.add_file("docs/relatório.md", "Pure Blood 7z benchmark smoke test!\n")?
+    w.flush_solid_block()?
+
+    w.set_compression(.DeltaLzma2 { distance: 4u16 })
+    let tbl: Vec<u8> = Vec.with_capacity_u8(256u64)
+    let k: u64 = 0u64
+    while k < 64u64 {
+        let v: u32 = (k * 17u64 + 100u64).to_u32()
+        tbl.push((v & 0xFFu32).to_u8())
+        tbl.push(((v >> 8u32) & 0xFFu32).to_u8())
+        tbl.push(((v >> 16u32) & 0xFFu32).to_u8())
+        tbl.push(((v >> 24u32) & 0xFFu32).to_u8())
+        k += 1u64
+    }
+    w.add_file("data/table.bin", tbl.view_of())?
+    w.add_empty_file("data/empty.dat")?
+    w.add_file("data/table2.bin", tbl.view_of())?
+    w.flush_solid_block()?
+
+    w.set_compression(.Copy)
+    w.add_file("assets/blob.bin", "raw stored bytes 0123456789ABCDEF")?
+    w.flush_solid_block()?
+    w.add_directory("logs")
+
+    let raw: Vec<u8> = w.finish()?
+    let cs: u64 = one_call(raw.view_of())
+    assert cs != REJECTED
+    assert run_kernel(raw.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call([0u8]) == REJECTED
+}

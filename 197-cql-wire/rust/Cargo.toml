@@ -1,0 +1,30 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# ScyllaDB / Apache Cassandra CQL binary protocol codec (scylladb/scylla-rust-driver,
+# MIT OR Apache-2.0, 13.37M+ downloads).
+# Dependency audit for freestanding wasm32-unknown-unknown (0 host imports):
+# - tokio 1.40 with features=["io-util"] pulls only pin-project-lite + bytes (no mio/net/rt/libc)
+# - uuid 1.0 default features = ["std"] (no rng/getrandom)
+# - chrono 0.4.32 default-features=false features=["alloc"] (no clock/wasmbind)
+# - lz4_flex, snap, yoke, stable_deref_trait, thiserror, itertools, byteorder, bytes: pure Rust.
+scylla-cql = { version = "3.0.0", default-features = false }
+bytes = "1.10"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

@@ -1,0 +1,376 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let n: u64 = b.len()
+    let h: u64 = mix(h0, n)
+    let i: u64 = 0u64
+    while i < n {
+        h = mix(h, b[i].to_u64())
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn schema_change_type_id(t: cql_wire.SchemaChangeType) -> u64 {
+    match t {
+        .Created => 1u64,
+        .Updated => 2u64,
+        .Dropped => 3u64,
+    }
+}
+
+@inline(always)
+priv fn schema_change_target_id(t: cql_wire.SchemaChangeTarget) -> u64 {
+    match t {
+        .Keyspace => 1u64,
+        .Table => 2u64,
+        .Type => 3u64,
+        .Function => 4u64,
+        .Aggregate => 5u64,
+    }
+}
+
+@overflow(wrap)
+priv fn fold_schema_change(h0: u64, sc: cql_wire.SchemaChangeView) -> u64 {
+    let h: u64 = mix(h0, schema_change_type_id(sc.change_type))
+    h = mix(h, schema_change_target_id(sc.target))
+    h = fold_bytes(h, sc.keyspace_bytes())
+    if sc.object_bytes() is .Some(obj) {
+        h = fold_bytes(h, obj)
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_inet_addr(h0: u64, addr: cql_wire.CqlInetAddr) -> u64 {
+    let h: u64 = match addr.ip {
+        .V4 { octets } => fold_bytes(h0, octets),
+        .V6 { octets } => fold_bytes(h0, octets),
+    }
+    mix(h, addr.port.to_u64())
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { cql_wire.CqlError } {
+    let lim: cql_wire.Limits = cql_wire.Limits.default()
+    let it: cql_wire.FrameIter = cql_wire.FrameIter.with_limits(data, lim)
+    let h: u64 = FNV_OFFSET
+    let frame_count: u64 = 0u64
+    let total_rows: u64 = 0u64
+    let total_cells: u64 = 0u64
+
+    loop {
+        let .Some(fv) = it.next()? else { break }
+        let hdr: cql_wire.FrameHeader = fv.header
+        if hdr.raw_version != 0x84u8 {
+            fail cql_wire.CqlError.UnsupportedVersion { version: hdr.version }
+        }
+
+        h = mix(h, hdr.raw_version.to_u64())
+        h = mix(h, hdr.flags.to_u64())
+        h = mix(h, hdr.stream.to_u16().to_u64())
+        h = mix(h, hdr.opcode.to_u64())
+        h = mix(h, hdr.length.to_u64())
+
+        // Response body extensions (tracing, warnings, custom_payload)
+        let ext: cql_wire.FrameExtensionsView = fv.extensions_with_limits(lim)?
+        match ext.tracing_id() {
+            .Some(tid) => {
+                h = mix(h, 1u64)
+                h = fold_bytes(h, tid)
+            }
+            .None => {
+                h = mix(h, 0u64)
+            }
+        }
+        let wit: cql_wire.StringListIter = ext.warnings()?
+        h = mix(h, wit.len().to_u64())
+        loop {
+            let .Some(ws) = wit.next()? else { break }
+            h = fold_bytes(h, ws)
+        }
+        let cit_ext: cql_wire.BytesMapIter = ext.custom_payload()?
+        h = mix(h, cit_ext.len().to_u64())
+
+        let payload: [u8] = ext.payload()
+        let op: cql_wire.ResponseOpcode = hdr.response_opcode()?
+
+        match op {
+            .Ready => {
+                if payload.len() != 0u64 {
+                    fail cql_wire.CqlError.TrailingBytes { remaining: payload.len() }
+                }
+                h = mix(h, 0x0200u64)
+            }
+            .Supported => {
+                h = mix(h, 0x0600u64)
+                let mit: cql_wire.StringMultimapIter = cql_wire.StringMultimapIter.parse(payload, lim.max_collection_elems)?
+                h = mix(h, mit.len().to_u64())
+                let acc_xor: u64 = 0u64
+                let acc_sum: u64 = 0u64
+                loop {
+                    let .Some(entry) = mit.next()? else { break }
+                    let eh: u64 = fold_bytes(FNV_OFFSET, entry.key)
+                    eh = mix(eh, entry.value_count.to_u64())
+                    let vit: cql_wire.StringListIter = entry.values()
+                    loop {
+                        let .Some(vs) = vit.next()? else { break }
+                        eh = fold_bytes(eh, vs)
+                    }
+                    acc_xor = acc_xor ^ eh
+                    acc_sum = acc_sum + eh
+                }
+                h = mix(h, acc_xor)
+                h = mix(h, acc_sum)
+            }
+            .Error => {
+                h = mix(h, 0x0000u64)
+                let ev: cql_wire.ErrorView = cql_wire.parse_error_view(payload, hdr.version, lim)?
+                h = mix(h, ev.code.to_u32().to_u64())
+                h = fold_bytes(h, ev.message_bytes())
+                if ev.code == cql_wire.ERR_UNAVAILABLE {
+                    let extra: [u8] = ev.extra_bytes()
+                    let ccur: cql_wire.Cursor = cql_wire.Cursor.new(extra)
+                    let cons: u16 = ccur.read_u16_be()?
+                    let req: u32 = ccur.read_u32_be()?
+                    let alive: u32 = ccur.read_u32_be()?
+                    h = mix(h, cons.to_u64())
+                    h = mix(h, req.to_u64())
+                    h = mix(h, alive.to_u64())
+                }
+            }
+            .Event => {
+                h = mix(h, 0x0C00u64)
+                let ev: cql_wire.EventView = cql_wire.parse_event_view(payload, lim)?
+                match ev {
+                    .TopologyChange { kind, addr } => {
+                        h = mix(h, 1u64)
+                        let ktag: u64 = match kind {
+                            .NewNode => 1u64,
+                            .RemovedNode => 2u64,
+                            .MovedNode => 3u64,
+                        }
+                        h = mix(h, ktag)
+                        h = fold_inet_addr(h, addr)
+                    }
+                    .StatusChange { kind, addr } => {
+                        h = mix(h, 2u64)
+                        let ktag: u64 = match kind {
+                            .Up => 1u64,
+                            .Down => 2u64,
+                        }
+                        h = mix(h, ktag)
+                        h = fold_inet_addr(h, addr)
+                    }
+                    .SchemaChange { schema } => {
+                        h = mix(h, 3u64)
+                        h = fold_schema_change(h, schema)
+                    }
+                    .ClientRoutesChange { .. } => {
+                        h = mix(h, 4u64)
+                    }
+                }
+            }
+            .Result => {
+                let rv: cql_wire.ResultView = cql_wire.parse_result_view(payload, lim)?
+                match rv {
+                    .Void => {
+                        h = mix(h, 0x0801u64)
+                    }
+                    .SetKeyspace { keyspace } => {
+                        h = mix(h, 0x0803u64)
+                        h = fold_bytes(h, keyspace)
+                    }
+                    .SchemaChange { schema } => {
+                        h = mix(h, 0x0805u64)
+                        h = fold_schema_change(h, schema)
+                    }
+                    .Prepared { .. } => {
+                        h = mix(h, 0x0804u64)
+                    }
+                    .Rows { metadata } => {
+                        h = mix(h, 0x0802u64)
+                        match metadata.paging_state() {
+                            .Some(ps) => {
+                                h = mix(h, 1u64)
+                                h = fold_bytes(h, ps)
+                            }
+                            .None => {
+                                h = mix(h, 0u64)
+                            }
+                        }
+                        let cit: cql_wire.ColumnSpecIter = metadata.columns()?
+                        h = mix(h, metadata.col_count.to_u64())
+                        loop {
+                            let .Some(spec) = cit.next()? else { break }
+                            h = fold_bytes(h, spec.keyspace_bytes())
+                            h = fold_bytes(h, spec.table_bytes())
+                            h = fold_bytes(h, spec.name_bytes())
+                            h = mix(h, spec.type_id.to_u64())
+                        }
+                        h = mix(h, metadata.row_count.to_u64())
+                        let rit: cql_wire.RowsIter = metadata.rows()
+                        loop {
+                            let .Some(row) = rit.next()? else { break }
+                            let cells: cql_wire.CellIter = row.cells()
+                            loop {
+                                let .Some(cell) = cells.next()? else { break }
+                                match cell {
+                                    .Null | .NotSet => {
+                                        h = mix(h, 0u64)
+                                    }
+                                    .Bytes { data: cb } => {
+                                        h = mix(h, 1u64)
+                                        h = fold_bytes(h, cb)
+                                    }
+                                }
+                                total_cells += 1u64
+                            }
+                            total_rows += 1u64
+                        }
+                    }
+                }
+            }
+            .Authenticate | .AuthChallenge | .AuthSuccess => {
+                fail cql_wire.CqlError.InvalidOpcode { opcode: hdr.opcode }
+            }
+        }
+
+        frame_count += 1u64
+    }
+
+    if frame_count == 0u64 {
+        fail cql_wire.CqlError.Truncated { needed: cql_wire.FRAME_HEADER_LEN, available: 0u64 }
+    }
+    h = mix(h, frame_count)
+    h = mix(h, total_rows)
+    h = mix(h, total_cells)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        cql_wire.CqlError.Truncated { .. }
+        | cql_wire.CqlError.BufferTooSmall { .. }
+        | cql_wire.CqlError.IntegerOverflow
+        | cql_wire.CqlError.UnsupportedVersion { .. }
+        | cql_wire.CqlError.InvalidDirection { .. }
+        | cql_wire.CqlError.InvalidOpcode { .. }
+        | cql_wire.CqlError.InvalidFrameFlags { .. }
+        | cql_wire.CqlError.FrameTooLarge { .. }
+        | cql_wire.CqlError.TooManyColumns { .. }
+        | cql_wire.CqlError.TooManyRows { .. }
+        | cql_wire.CqlError.NestingTooDeep { .. }
+        | cql_wire.CqlError.TooManyElements { .. }
+        | cql_wire.CqlError.InvalidSegmentHeader
+        | cql_wire.CqlError.SegmentHeaderCrcMismatch { .. }
+        | cql_wire.CqlError.SegmentPayloadCrcMismatch { .. }
+        | cql_wire.CqlError.SegmentTooLarge { .. }
+        | cql_wire.CqlError.InvalidUtf8
+        | cql_wire.CqlError.InvalidAscii
+        | cql_wire.CqlError.InvalidConsistency { .. }
+        | cql_wire.CqlError.InvalidSerialConsistency { .. }
+        | cql_wire.CqlError.InvalidBatchType { .. }
+        | cql_wire.CqlError.InvalidBatchStatementKind { .. }
+        | cql_wire.CqlError.InvalidQueryFlags { .. }
+        | cql_wire.CqlError.InvalidResultKind { .. }
+        | cql_wire.CqlError.InvalidResultFlags { .. }
+        | cql_wire.CqlError.InvalidColumnType { .. }
+        | cql_wire.CqlError.InvalidValueLength { .. }
+        | cql_wire.CqlError.InvalidFixedLength { .. }
+        | cql_wire.CqlError.InvalidInetLength { .. }
+        | cql_wire.CqlError.InvalidPort { .. }
+        | cql_wire.CqlError.InvalidTimeRange { .. }
+        | cql_wire.CqlError.InvalidDuration
+        | cql_wire.CqlError.InvalidVint
+        | cql_wire.CqlError.InvalidEventType
+        | cql_wire.CqlError.InvalidSchemaChangeType
+        | cql_wire.CqlError.InvalidSchemaChangeTarget
+        | cql_wire.CqlError.InvalidTopologyChangeType
+        | cql_wire.CqlError.InvalidStatusChangeType
+        | cql_wire.CqlError.CompressedFrameBody
+        | cql_wire.CqlError.TrailingBytes { .. }
+        | cql_wire.CqlError.FrameNotOpen
+        | cql_wire.CqlError.FrameAlreadyOpen
+        | cql_wire.CqlError.InvalidWriterInput => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_cql" {
+    let w: cql_wire.CqlWriter = cql_wire.CqlWriter.new()
+    let _ = w.write_supported(cql_wire.PROTOCOL_V4, 1i16, [
+        cql_wire.SupportedOption { key: "CQL_VERSION", values: ["3.4.5"] },
+    ])?
+    let _ = w.write_ready(cql_wire.PROTOCOL_V4, 2i16)?
+    let _ = w.write_result_set_keyspace(cql_wire.PROTOCOL_V4, 3i16, "telemetry")?
+    let _ = w.write_result_schema_change(cql_wire.PROTOCOL_V4, 4i16, cql_wire.SchemaChangeEvent {
+        change_type: .Created,
+        target: .Table,
+        keyspace: "telemetry",
+        object_name: .Some("sensor_readings"),
+        arguments: [],
+    })?
+    let _ = w.write_event(cql_wire.PROTOCOL_V4, .StatusChange {
+        kind: .Up,
+        addr: cql_wire.CqlInetAddr { ip: .V4 { octets: [10u8, 42u8, 0u8, 7u8] }, port: 9042u16 },
+    })?
+    let _ = w.write_error(cql_wire.PROTOCOL_V4, 5i16, cql_wire.CqlErrorPayload {
+        code: cql_wire.ERR_UNAVAILABLE,
+        message: "unavail",
+        error: .Unavailable { consistency: .LocalQuorum, required: 2i32, alive: 1i32 },
+    })?
+
+    let specs: Vec<cql_wire.ColumnSpec> = [
+        cql_wire.ColumnSpec { keyspace: "telemetry", table: "sensor_readings", name: "event_id", col_type: .Native { native: .BigInt } },
+        cql_wire.ColumnSpec { keyspace: "telemetry", table: "sensor_readings", name: "region", col_type: .Native { native: .Text } },
+    ]
+    w.begin_frame(cql_wire.PROTOCOL_V4, true, 0u8, 10i16, cql_wire.OP_RESULT)?
+    w.write_result_rows_header(2u32, specs.view_of(), cql_wire.RowsHeaderOptions.global_spec(), .Some([1u8, 2u8]), .None, 2u32)?
+    w.write_i32_be(8i32)
+    w.write_i64_be(42i64)
+    w.write_bytes([117u8, 115u8])?
+    w.write_i32_be(8i32)
+    w.write_i64_be(43i64)
+    w.write_null()
+    let _ = w.end_frame()?
+
+    let cs: u64 = zero_alloc_one_call(w.as_bytes())
+    assert cs != REJECTED
+    assert run_kernel(w.as_bytes(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}
