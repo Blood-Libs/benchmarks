@@ -1,0 +1,302 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h: u64, bs: [u8]) -> u64 {
+    let acc: u64 = h
+    let i: u64 = 0u64
+    let n: u64 = bs.len()
+    while i < n {
+        acc = (acc ^ bs[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    acc
+}
+
+fn fold_str(h: u64, s: str) -> u64 {
+    let bs: [u8] = s
+    fold_bytes(mix(h, bs.len()), bs)
+}
+
+fn fold_opt_str(h: u64, opt: Option<str>) -> u64 {
+    match opt {
+        .Some(s) => fold_str(mix(h, 1u64), s),
+        .None => mix(h, 0u64),
+    }
+}
+
+fn q1e6(v: f64) -> u64 {
+    (v * 1_000_000.0).round().to_i64().cast_unsigned()
+}
+
+fn fold_opt_q1e6(h: u64, opt: Option<f64>) -> u64 {
+    match opt {
+        .Some(v) => mix(mix(h, 1u64), q1e6(v)),
+        .None => mix(h, 0u64),
+    }
+}
+
+fn fold_opt_time(h: u64, opt: Option<gpx_kml.IsoTimestamp>) -> u64 {
+    match opt {
+        .Some(ts) => mix(mix(mix(h, 1u64), ts.unix_secs.cast_unsigned()), ts.nanos.to_u64()),
+        .None => mix(h, 0u64),
+    }
+}
+
+fn fold_opt_u64(h: u64, opt: Option<u64>) -> u64 {
+    match opt {
+        .Some(v) => mix(mix(h, 1u64), v),
+        .None => mix(h, 0u64),
+    }
+}
+
+fn fold_opt_u32(h: u64, opt: Option<u32>) -> u64 {
+    match opt {
+        .Some(v) => mix(mix(h, 1u64), v.to_u64()),
+        .None => mix(h, 0u64),
+    }
+}
+
+fn fold_opt_i32(h: u64, opt: Option<i32>) -> u64 {
+    match opt {
+        .Some(v) => mix(mix(h, 1u64), v.to_i64().cast_unsigned()),
+        .None => mix(h, 0u64),
+    }
+}
+
+fn fold_fix(h: u64, opt: Option<gpx_kml.Fix>) -> u64 {
+    match opt {
+        .None => mix(h, 0u64),
+        .Some(fx) => match fx {
+            .NoFix => mix(h, 1u64),
+            .Fix2d => mix(h, 2u64),
+            .Fix3d => mix(h, 3u64),
+            .Dgps => mix(h, 4u64),
+            .Pps => mix(h, 5u64),
+            .Other(s) => fold_str(mix(h, 6u64), s),
+        },
+    }
+}
+
+fn fold_waypoint(h_in: u64, wp: gpx_kml.Waypoint) -> u64 {
+    let h: u64 = mix(h_in, q1e6(wp.lat))
+    h = mix(h, q1e6(wp.lon))
+    h = fold_opt_q1e6(h, wp.elevation)
+    h = fold_opt_time(h, wp.time)
+    h = fold_opt_str(h, wp.name)
+    h = fold_opt_str(h, wp.description)
+    h = fold_opt_str(h, wp.symbol)
+    h = fold_fix(h, wp.fix)
+    h = fold_opt_u64(h, wp.sat)
+    h = fold_opt_q1e6(h, wp.hdop)
+    h = fold_opt_q1e6(h, wp.vdop)
+    h = fold_opt_q1e6(h, wp.pdop)
+    h
+}
+
+fn read_u32_le(data: [u8], pos: u64) -> u64 {
+    data[pos].to_u64()
+        | (data[pos + 1u64].to_u64() << 8u64)
+        | (data[pos + 2u64].to_u64() << 16u64)
+        | (data[pos + 3u64].to_u64() << 24u64)
+}
+
+fn fold_gpx(h_in: u64, gpx: gpx_kml.Gpx) -> u64 {
+    let ver_tag: u64 = match gpx.version {
+        .Gpx10 => 10u64,
+        .Gpx11 => 11u64,
+    }
+    let h: u64 = mix(h_in, ver_tag)
+    h = fold_opt_str(h, gpx.creator)
+
+    // Metadata
+    match gpx.metadata {
+        .None => {
+            h = mix(h, 0u64)
+        },
+        .Some(meta) => {
+            h = mix(h, 1u64)
+            h = fold_opt_str(h, meta.name)
+            h = fold_opt_str(h, meta.description)
+            match meta.author {
+                .None => {
+                    h = mix(h, 0u64)
+                },
+                .Some(auth) => {
+                    h = mix(h, 1u64)
+                    h = fold_opt_str(h, auth.name)
+                    h = fold_opt_str(h, auth.email)
+                    match auth.link {
+                        .None => {
+                            h = mix(h, 0u64)
+                        },
+                        .Some(lk) => {
+                            h = fold_str(mix(h, 1u64), lk.href)
+                        },
+                    }
+                },
+            }
+            match meta.copyright {
+                .None => {
+                    h = mix(h, 0u64)
+                },
+                .Some(cr) => {
+                    h = mix(h, 1u64)
+                    h = fold_opt_str(h, cr.author)
+                    h = fold_opt_i32(h, cr.year)
+                    h = fold_opt_str(h, cr.license)
+                },
+            }
+            h = mix(h, meta.links.len())
+            for lk in meta.links {
+                h = fold_str(h, lk.href)
+                h = fold_opt_str(h, lk.text)
+                h = fold_opt_str(h, lk.link_type)
+            }
+            h = fold_opt_time(h, meta.time)
+            h = fold_opt_str(h, meta.keywords)
+            match meta.bounds {
+                .None => {
+                    h = mix(h, 0u64)
+                },
+                .Some(b) => {
+                    h = mix(h, 1u64)
+                    h = mix(h, q1e6(b.min_lat))
+                    h = mix(h, q1e6(b.min_lon))
+                    h = mix(h, q1e6(b.max_lat))
+                    h = mix(h, q1e6(b.max_lon))
+                },
+            }
+        },
+    }
+
+    // Waypoints
+    h = mix(h, gpx.waypoints.len())
+    for wp in gpx.waypoints {
+        h = fold_waypoint(h, wp)
+    }
+
+    // Tracks
+    h = mix(h, gpx.tracks.len())
+    for trk in gpx.tracks {
+        h = fold_opt_str(h, trk.name)
+        h = fold_opt_str(h, trk.track_type)
+        h = fold_opt_u32(h, trk.number)
+        h = mix(h, trk.segments.len())
+        for seg in trk.segments {
+            h = mix(h, seg.points.len())
+            for pt in seg.points {
+                h = fold_waypoint(h, pt)
+            }
+        }
+    }
+
+    // Routes
+    h = mix(h, gpx.routes.len())
+    for rte in gpx.routes {
+        h = fold_opt_str(h, rte.name)
+        h = fold_opt_str(h, rte.route_type)
+        h = fold_opt_u32(h, rte.number)
+        h = mix(h, rte.points.len())
+        for pt in rte.points {
+            h = fold_waypoint(h, pt)
+        }
+    }
+
+    h
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 8u64 {
+        return REJECTED
+    }
+    let n_docs: u64 = read_u32_le(data, 0u64)
+    if n_docs == 0u64 {
+        return REJECTED
+    }
+
+    let h: u64 = mix(FNV_OFFSET, n_docs)
+    let pos: u64 = 4u64
+    let d: u64 = 0u64
+    while d < n_docs {
+        if pos + 4u64 > n {
+            return REJECTED
+        }
+        let doc_len: u64 = read_u32_le(data, pos)
+        pos += 4u64
+        if doc_len == 0u64 || pos + doc_len > n {
+            return REJECTED
+        }
+        let gpx: gpx_kml.Gpx = try {
+            gpx_kml.parse_gpx(data[pos..(pos + doc_len)])?
+        } catch {
+            _ => return REJECTED,
+        }
+        pos += doc_len
+        h = fold_gpx(h, gpx)
+        d += 1u64
+    }
+    if pos != n {
+        return REJECTED
+    }
+    mix(h, n_docs)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i += 1u64
+    }
+    h
+}
+
+fn push_u32_le(mut buf: Vec<u8>, v: u64) {
+    buf.push((v & 0xffu64).to_u8())
+    buf.push(((v >> 8u64) & 0xffu64).to_u8())
+    buf.push(((v >> 16u64) & 0xffu64).to_u8())
+    buf.push(((v >> 24u64) & 0xffu64).to_u8())
+}
+
+test "bench_kernel_smoke" {
+    let xml: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        .concat("<gpx version=\"1.1\" creator=\"smoke\" xmlns=\"http://www.topografix.com/GPX/1/1\">")
+        .concat("<metadata><name>Smoke</name><time>2025-06-14T06:00:00Z</time>")
+        .concat("<bounds minlat=\"47.40000\" minlon=\"10.90000\" maxlat=\"47.50000\" maxlon=\"11.00000\"/></metadata>")
+        .concat("<wpt lat=\"47.45000\" lon=\"10.95000\"><ele>850.25</ele><name>Camp</name><fix>3d</fix><sat>9</sat><hdop>1.25</hdop></wpt>")
+        .concat("<trk><name>T1</name><number>1</number><type>hiking</type><trkseg>")
+        .concat("<trkpt lat=\"47.48448\" lon=\"10.97568\"><ele>860.00</ele><time>2025-06-14T06:00:05Z</time></trkpt>")
+        .concat("<trkpt lat=\"47.48470\" lon=\"10.97578\"><ele>856.55</ele><time>2025-06-14T06:00:10Z</time></trkpt>")
+        .concat("</trkseg></trk></gpx>")
+
+    let xml_bs: [u8] = xml
+    let buf: Vec<u8> = Vec.with_capacity<u8>(8u64 + xml_bs.len())
+    push_u32_le(mut buf, 1u64)
+    push_u32_le(mut buf, xml_bs.len())
+    for b in xml_bs {
+        buf.push(b)
+    }
+
+    let p: u64 = one_call(buf.view_of())
+    assert p != REJECTED
+    assert run_kernel(buf.view_of(), 0u32, 1u32) == p
+    assert one_call([]) == REJECTED
+    assert one_call([1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]) == REJECTED
+}

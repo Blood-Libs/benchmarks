@@ -117,6 +117,13 @@ const ALL_SLUGS = [
   '99-chess-pgn-fen',
   '100-wasmi',
   '101-bincode',
+  '102-hocon',
+  '103-rdf-turtle',
+  '104-sparql-parser',
+  '105-nmea-ais',
+  '106-gpx-kml',
+  '107-openpgp-wire',
+  '108-pcap-ether',
 ];
 
 const P = 0x100000001b3n;
@@ -461,7 +468,7 @@ function buildRust(slug) {
 }
 
 function runNativeOnce(bin, fixturePath, seed, iters, warmups) {
-  const r = runCmd(bin, [fixturePath, String(seed), String(iters), String(warmups)]);
+  const r = runCmd(bin, [fixturePath, String(seed), String(iters), String(warmups)], { timeout: 60000 });
   if (r.status !== 0) throw new Error(`native ${bin} exit=${r.status}: ${r.stderr || r.stdout}`);
   const m = /CHECKSUM=(\d+)\s+NS=(\d+)/.exec(r.stdout);
   if (!m) throw new Error(`native ${bin} bad output: ${r.stdout}`);
@@ -478,6 +485,7 @@ function measurePeakRssKb(bin, fixturePath) {
 function benchNative(slug, bloodBin, rustBin, fixturePath, fixtureBytesLen) {
   const pB = runNativeOnce(bloodBin, fixturePath, 0, 1, 0);
   const pR = runNativeOnce(rustBin, fixturePath, 0, 1, 0);
+  console.log(`  1-call smoke: blood=${(pB.ns / 1e6).toFixed(3)}ms rust=${(pR.ns / 1e6).toFixed(3)}ms`);
   if (pB.checksum === REJECTED) throw new Error(`${slug}: blood native returned REJECTED`);
   if (pR.checksum === REJECTED) throw new Error(`${slug}: rust native returned REJECTED`);
   if (pB.checksum !== pR.checksum) {
@@ -485,8 +493,9 @@ function benchNative(slug, bloodBin, rustBin, fixturePath, fixtureBytesLen) {
   }
   const payload = pB.checksum;
 
-  // Tune iters so both sides run >= 25 ms per sample
+  // Tune iters so both sides run >= 25 ms per sample without letting a very slow side blow past 1.2s/sample
   const MIN_MS = 25;
+  const MAX_SAMPLE_MS = 1200;
   let iters = 1;
   for (let g = 0; g < 12; g++) {
     const tB = runNativeOnce(bloodBin, fixturePath, 0, iters, 1);
@@ -496,8 +505,12 @@ function benchNative(slug, bloodBin, rustBin, fixturePath, fixtureBytesLen) {
       throw new Error(`${slug}: tuning fold mismatch (iters=${iters} blood=${tB.checksum} rust=${tR.checksum} want=${want})`);
     }
     const minMs = Math.min(tB.ns, tR.ns) / 1e6;
-    if (minMs >= MIN_MS || Math.max(tB.ns, tR.ns) / 1e6 >= 2000) break;
-    const scale = Math.max(2, Math.ceil((MIN_MS * 1.5) / Math.max(minMs, 0.05)));
+    const maxMs = Math.max(tB.ns, tR.ns) / 1e6;
+    if (minMs >= MIN_MS || maxMs >= MAX_SAMPLE_MS) break;
+    const wantScale = Math.max(2, Math.ceil((MIN_MS * 1.5) / Math.max(minMs, 0.05)));
+    const safeMaxScale = Math.max(1, Math.floor(MAX_SAMPLE_MS / Math.max(maxMs, 0.05)));
+    const scale = Math.min(wantScale, safeMaxScale);
+    if (scale <= 1) break;
     iters = Math.min(iters * scale, 1 << 18);
   }
 
