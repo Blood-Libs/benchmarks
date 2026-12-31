@@ -116,6 +116,7 @@ const ALL_SLUGS = [
   '98-sip-sdp',
   '99-chess-pgn-fen',
   '100-wasmi',
+  '101-bincode',
 ];
 
 const P = 0x100000001b3n;

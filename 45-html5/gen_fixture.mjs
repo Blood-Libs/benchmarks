@@ -320,7 +320,7 @@ function buildPage(pageIdx) {
       includeCatalog: true,
     },
     {
-      site: "CorpPane Telemetria",
+      site: "CorpMesh Telemetria",
       slug: "telemetry",
       lang: "pt-BR",
       title: `Relat&oacute;rio de Lat&ecirc;ncia p50/p99 #${pageIdx + 1} &mdash; Telemetria`,
