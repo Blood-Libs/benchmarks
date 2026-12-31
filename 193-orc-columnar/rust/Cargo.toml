@@ -1,0 +1,28 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Apache ORC reader (datafusion-contrib/orc-rust 0.9.0, Apache-2.0).
+# default-features = false disables async (tokio/futures), cli, and opendal.
+# Note: orc-rust 0.9.0 unconditionally depends on zstd 0.13 (C zstd-sys) and lzokay-native
+# with no feature flag to disable them, so freestanding wasm32-unknown-unknown is unsupported upstream.
+orc-rust = { version = "0.9.0", default-features = false }
+arrow = { version = "59.0", default-features = false }
+bytes = "1.10.1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

@@ -1,0 +1,327 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix_bytes(mut h: u64, src: [u8], off: u64, len: u64) -> u64 {
+    h = mix(h, len)
+    let i: u64 = 0u64
+    while i < len {
+        h = mix(h, src[off + i].to_u64())
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { orc_columnar.OrcError } {
+    if data.len() == 0u64 {
+        fail orc_columnar.OrcError.Truncated { needed: 4u64, available: 0u64 }
+    }
+
+    let view: orc_columnar.OrcFileView = orc_columnar.OrcFileView.parse(
+        data,
+        orc_columnar.OrcLimits.default(),
+    )?
+    let stripes: orc_columnar.StripeInfoIter = view.stripes()
+
+    // Reusable zero-allocation scratch buffers (sized for stripes up to 4096 rows; ~228 KiB stack)
+    let id_vals: [i64; 4096] = [0i64; 4096]
+    let ts_vals: [i64; 4096] = [0i64; 4096]
+    let met_vals: [f64; 4096] = [0.0f64; 4096]
+    let sco_vals: [f32; 4096] = [0.0f32; 4096]
+    let flg_vals: [i32; 4096] = [0i32; 4096]
+    let act_vals: [bool; 4096] = [false; 4096]
+
+    let dict_off: [u32; 64] = [0u32; 64]
+    let dict_len: [u32; 64] = [0u32; 64]
+    let reg_idx: [u32; 4096] = [0u32; 4096]
+
+    let lbl_off: [u32; 4096] = [0u32; 4096]
+    let lbl_len: [u32; 4096] = [0u32; 4096]
+    let tmp_ints: [i32; 4096] = [0i32; 4096]
+
+    let p_id: [bool; 4096] = [false; 4096]
+    let p_ts: [bool; 4096] = [false; 4096]
+    let p_reg: [bool; 4096] = [false; 4096]
+    let p_met: [bool; 4096] = [false; 4096]
+    let p_sco: [bool; 4096] = [false; 4096]
+    let p_flg: [bool; 4096] = [false; 4096]
+    let p_act: [bool; 4096] = [false; 4096]
+    let p_lbl: [bool; 4096] = [false; 4096]
+
+    let h: u64 = FNV_OFFSET
+    let total_rows: u64 = 0u64
+
+    loop {
+        let .Some(si) = stripes.next()? else { break }
+        let rows: u64 = si.number_of_rows
+        if rows > 4096u64 {
+            fail orc_columnar.OrcError.BufferTooSmall { needed: rows, provided: 4096u64 }
+        }
+        let sv: orc_columnar.StripeView = view.open_stripe(si)?
+
+        // Col 1: id (LONG)
+        let c1: orc_columnar.ColumnStreams = sv.column_streams(1u32)?
+        let _ = orc_columnar.decode_i64_column_into(c1, rows, mut p_id, mut id_vals)?
+
+        // Col 2: ts_ms (LONG, PatchedBase)
+        let c2: orc_columnar.ColumnStreams = sv.column_streams(2u32)?
+        let _ = orc_columnar.decode_i64_column_into(c2, rows, mut p_ts, mut ts_vals)?
+
+        // Col 3: region (STRING DICTIONARY_V2)
+        let c3: orc_columnar.ColumnStreams = sv.column_streams(3u32)?
+        let (dict_bytes, _dict_sz, _reg_nn) = orc_columnar.decode_string_dict_into(
+            c3,
+            rows,
+            mut p_reg,
+            mut dict_off,
+            mut dict_len,
+            mut reg_idx,
+            mut tmp_ints,
+        )?
+
+        // Col 4: metric (DOUBLE)
+        let c4: orc_columnar.ColumnStreams = sv.column_streams(4u32)?
+        let _ = orc_columnar.decode_f64_column_into(c4, rows, mut p_met, mut met_vals)?
+
+        // Col 5: score (FLOAT)
+        let c5: orc_columnar.ColumnStreams = sv.column_streams(5u32)?
+        let _ = orc_columnar.decode_f32_column_into(c5, rows, mut p_sco, mut sco_vals)?
+
+        // Col 6: flags (INT)
+        let c6: orc_columnar.ColumnStreams = sv.column_streams(6u32)?
+        let _ = orc_columnar.decode_i32_column_into(c6, rows, mut p_flg, mut flg_vals)?
+
+        // Col 7: active (BOOLEAN)
+        let c7: orc_columnar.ColumnStreams = sv.column_streams(7u32)?
+        let _ = orc_columnar.decode_bool_column_into(c7, rows, mut p_act, mut act_vals)?
+
+        // Col 8: label (STRING DIRECT_V2)
+        let c8: orc_columnar.ColumnStreams = sv.column_streams(8u32)?
+        let (lbl_bytes, _lbl_nn) = orc_columnar.decode_string_direct_into(
+            c8,
+            rows,
+            mut p_lbl,
+            mut lbl_off,
+            mut lbl_len,
+            mut tmp_ints,
+        )?
+
+        let r: u64 = 0u64
+        while r < rows {
+            // 1. id
+            if p_id[r] {
+                h = mix(h, 1u64)
+                h = mix(h, id_vals[r].to_u64())
+            } else {
+                h = mix(h, 0u64)
+            }
+
+            // 2. ts_ms
+            if p_ts[r] {
+                h = mix(h, 1u64)
+                h = mix(h, ts_vals[r].to_u64())
+            } else {
+                h = mix(h, 0u64)
+            }
+
+            // 3. region (dictionary)
+            if p_reg[r] {
+                h = mix(h, 1u64)
+                let ix: u64 = reg_idx[r].to_u64()
+                h = mix_bytes(mut h, dict_bytes, dict_off[ix].to_u64(), dict_len[ix].to_u64())
+            } else {
+                h = mix(h, 0u64)
+            }
+
+            // 4. metric
+            if p_met[r] {
+                h = mix(h, 1u64)
+                h = mix(h, orc_columnar.f64_canonical_bits(met_vals[r]))
+            } else {
+                h = mix(h, 0u64)
+            }
+
+            // 5. score
+            if p_sco[r] {
+                h = mix(h, 1u64)
+                h = mix(h, orc_columnar.f32_canonical_bits(sco_vals[r]).to_u64())
+            } else {
+                h = mix(h, 0u64)
+            }
+
+            // 6. flags (zero-extended 32-bit two's complement pattern)
+            if p_flg[r] {
+                h = mix(h, 1u64)
+                h = mix(h, flg_vals[r].to_u32().to_u64())
+            } else {
+                h = mix(h, 0u64)
+            }
+
+            // 7. active
+            if p_act[r] {
+                h = mix(h, 1u64)
+                h = mix(h, if act_vals[r] { 1u64 } else { 0u64 })
+            } else {
+                h = mix(h, 0u64)
+            }
+
+            // 8. label (direct)
+            if p_lbl[r] {
+                h = mix(h, 1u64)
+                h = mix_bytes(mut h, lbl_bytes, lbl_off[r].to_u64(), lbl_len[r].to_u64())
+            } else {
+                h = mix(h, 0u64)
+            }
+
+            r += 1u64
+        }
+        total_rows += rows
+    }
+
+    if total_rows == 0u64 {
+        fail orc_columnar.OrcError.InvalidFileTail
+    }
+    h = mix(h, total_rows)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        orc_columnar.OrcError.Truncated { .. }
+        | orc_columnar.OrcError.IntegerOverflow
+        | orc_columnar.OrcError.InvalidMagic
+        | orc_columnar.OrcError.InvalidFileTail
+        | orc_columnar.OrcError.InvalidProtobuf
+        | orc_columnar.OrcError.MissingRequiredField { .. }
+        | orc_columnar.OrcError.InvalidEnumValue { .. }
+        | orc_columnar.OrcError.InvalidSchema
+        | orc_columnar.OrcError.UnsupportedCompression { .. }
+        | orc_columnar.OrcError.InvalidCompressedData
+        | orc_columnar.OrcError.LimitExceeded { .. }
+        | orc_columnar.OrcError.InvalidStripeBounds
+        | orc_columnar.OrcError.MissingColumn { .. }
+        | orc_columnar.OrcError.InvalidColumnEncoding { .. }
+        | orc_columnar.OrcError.InvalidRleStream
+        | orc_columnar.OrcError.InvalidUtf8
+        | orc_columnar.OrcError.BufferTooSmall { .. }
+        | orc_columnar.OrcError.InvalidTimestamp
+        | orc_columnar.OrcError.InvalidDecimal
+        | orc_columnar.OrcError.InvalidWriterInput => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_orc" {
+    let fields: Vec<orc_columnar.OrcFieldSpec> = Vec.new()
+    fields.push(orc_columnar.OrcFieldSpec.simple("id", .Long))
+    fields.push(orc_columnar.OrcFieldSpec.simple("ts_ms", .Long))
+    fields.push(orc_columnar.OrcFieldSpec.simple("region", .String))
+    fields.push(orc_columnar.OrcFieldSpec.simple("metric", .Double))
+    fields.push(orc_columnar.OrcFieldSpec.simple("score", .Float))
+    fields.push(orc_columnar.OrcFieldSpec.simple("flags", .Int))
+    fields.push(orc_columnar.OrcFieldSpec.simple("active", .Boolean))
+    fields.push(orc_columnar.OrcFieldSpec.simple("label", .String))
+
+    let w: orc_columnar.OrcWriter = orc_columnar.OrcWriter.new(
+        move fields,
+        orc_columnar.OrcWriterConfig.default(),
+    )?
+
+    let ids: Vec<Option<i64>> = Vec.new()
+    ids.push(.Some(100i64))
+    ids.push(.Some(101i64))
+    ids.push(.Some(102i64))
+    ids.push(.Some(103i64))
+
+    let ts_v: Vec<Option<i64>> = Vec.new()
+    ts_v.push(.Some(1_735_600_000_001i64))
+    ts_v.push(.None)
+    ts_v.push(.Some(1_735_600_000_050i64))
+    ts_v.push(.Some(1_735_600_500_000i64))
+
+    let reg_v: Vec<Option<str>> = Vec.new()
+    reg_v.push(.Some("us-east-1"))
+    reg_v.push(.Some("eu-west-1"))
+    reg_v.push(.None)
+    reg_v.push(.Some("ap-south-1"))
+
+    let met_v: Vec<Option<f64>> = Vec.new()
+    met_v.push(.Some(12.5f64))
+    met_v.push(.Some(-3.25f64))
+    met_v.push(.Some(0.0f64))
+    met_v.push(.None)
+
+    let sco_v: Vec<Option<f32>> = Vec.new()
+    sco_v.push(.Some(1.5f32))
+    sco_v.push(.Some(2.25f32))
+    sco_v.push(.Some(-0.5f32))
+    sco_v.push(.Some(4.0f32))
+
+    let flg_v: Vec<Option<i32>> = Vec.new()
+    flg_v.push(.Some(-42i32))
+    flg_v.push(.Some(0i32))
+    flg_v.push(.None)
+    flg_v.push(.Some(1024i32))
+
+    let act_v: Vec<Option<bool>> = Vec.new()
+    act_v.push(.Some(true))
+    act_v.push(.Some(false))
+    act_v.push(.Some(true))
+    act_v.push(.None)
+
+    let lbl_v: Vec<Option<str>> = Vec.new()
+    lbl_v.push(.Some("ok"))
+    lbl_v.push(.None)
+    lbl_v.push(.Some("hit"))
+    lbl_v.push(.Some("tx01"))
+
+    let cols: Vec<orc_columnar.ColumnInput> = Vec.new()
+    cols.push(.Long { values: move ids })
+    cols.push(.Long { values: move ts_v })
+    cols.push(.StringDictionary { values: move reg_v })
+    cols.push(.Double { values: move met_v })
+    cols.push(.Float { values: move sco_v })
+    cols.push(.Int { values: move flg_v })
+    cols.push(.Boolean { values: move act_v })
+    cols.push(.StringDirect { values: move lbl_v })
+    w.write_stripe(move cols)?
+
+    let raw: Vec<u8> = w.finish()?
+    let cs: u64 = zero_alloc_one_call(raw.view_of())
+    assert cs != REJECTED
+    assert run_kernel(raw.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call([0u8]) == REJECTED
+}

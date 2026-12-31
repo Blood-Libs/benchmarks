@@ -1,0 +1,186 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+priv fn fold_spirv_module(h0: u64, blob: [u8]) -> (u64, u64) fails { spirv_wire.SpirvError } {
+    let view: spirv_wire.SpirvModuleView = spirv_wire.SpirvModuleView.parse(blob)?
+    let hdr: spirv_wire.SpirvHeader = view.header
+
+    let h: u64 = mix(h0, blob.len())
+    h = mix(h, hdr.version_word.to_u64())
+    h = mix(h, hdr.generator_magic.to_u64())
+    h = mix(h, hdr.bound.to_u64())
+    h = mix(h, hdr.schema.to_u64())
+
+    let it: spirv_wire.InstIter = view.instructions()
+    let inst_count: u64 = 0u64
+    loop {
+        let .Some(inst) = it.next()? else { break }
+        let info: spirv_wire.OpcodeInfo = inst.info()
+        if !info.known {
+            fail spirv_wire.SpirvError.UnknownOpcode {
+                opcode: inst.opcode,
+                word_offset: inst.word_offset,
+            }
+        }
+        let rt: u64 = match inst.result_type() {
+            .Some(v) => v.to_u64(),
+            .None => 0u64,
+        }
+        let rid: u64 = match inst.result_id() {
+            .Some(v) => v.to_u64(),
+            .None => 0u64,
+        }
+        h = mix(h, inst.opcode.to_u64())
+        h = mix(h, rt)
+        h = mix(h, rid)
+
+        let op_cnt: u64 = inst.operand_word_count()
+        h = mix(h, op_cnt)
+        let cur: spirv_wire.OperandCursor = inst.operands()
+        while !cur.is_empty() {
+            h = mix(h, cur.next_word()?.to_u64())
+        }
+        inst_count += 1u64
+    }
+    h = mix(h, inst_count)
+    (h, inst_count)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { spirv_wire.SpirvError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    let mod_count: u64 = 0u64
+    let total_insts: u64 = 0u64
+
+    while pos < n {
+        if n - pos < 4u64 {
+            fail spirv_wire.SpirvError.Truncated { needed: 4u64, available: n - pos }
+        }
+        let blen: u64 = std.bytes.load_u32_be(data, pos).to_u64()
+        pos += 4u64
+        if blen == 0u64 || blen > n - pos {
+            fail spirv_wire.SpirvError.Truncated { needed: blen, available: n - pos }
+        }
+        let blob: [u8] = data[pos..pos + blen]
+        pos += blen
+
+        let (h_next, insts): (u64, u64) = fold_spirv_module(h, blob)?
+        h = h_next
+        total_insts += insts
+        mod_count += 1u64
+    }
+
+    if mod_count == 0u64 {
+        fail spirv_wire.SpirvError.Truncated { needed: 4u64, available: 0u64 }
+    }
+    h = mix(h, mod_count)
+    h = mix(h, total_insts)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        spirv_wire.SpirvError.Truncated { .. }
+        | spirv_wire.SpirvError.UnalignedLength { .. }
+        | spirv_wire.SpirvError.InvalidMagic { .. }
+        | spirv_wire.SpirvError.UnsupportedVersion { .. }
+        | spirv_wire.SpirvError.NonZeroSchema { .. }
+        | spirv_wire.SpirvError.ZeroWordCount { .. }
+        | spirv_wire.SpirvError.InstructionTruncated { .. }
+        | spirv_wire.SpirvError.OperandOutOfBounds { .. }
+        | spirv_wire.SpirvError.UnterminatedString { .. }
+        | spirv_wire.SpirvError.InvalidStringPadding { .. }
+        | spirv_wire.SpirvError.InvalidUtf8 { .. }
+        | spirv_wire.SpirvError.UnknownEnumValue { .. }
+        | spirv_wire.SpirvError.UnknownOpcode { .. }
+        | spirv_wire.SpirvError.InvalidResultId { .. }
+        | spirv_wire.SpirvError.InvalidResultType { .. }
+        | spirv_wire.SpirvError.DuplicateResultId { .. }
+        | spirv_wire.SpirvError.SectionOrderViolation { .. }
+        | spirv_wire.SpirvError.MissingMemoryModel
+        | spirv_wire.SpirvError.DuplicateMemoryModel { .. }
+        | spirv_wire.SpirvError.NestedFunction { .. }
+        | spirv_wire.SpirvError.UnclosedFunction
+        | spirv_wire.SpirvError.MismatchedFunctionEnd { .. }
+        | spirv_wire.SpirvError.DetachedFunctionParameter { .. }
+        | spirv_wire.SpirvError.ParameterAfterBlock { .. }
+        | spirv_wire.SpirvError.DetachedBlock { .. }
+        | spirv_wire.SpirvError.NestedBlock { .. }
+        | spirv_wire.SpirvError.UnclosedBlock { .. }
+        | spirv_wire.SpirvError.MismatchedTerminator { .. }
+        | spirv_wire.SpirvError.DetachedInstruction { .. }
+        | spirv_wire.SpirvError.InvalidBuilderState
+        | spirv_wire.SpirvError.WordCountOverflow { .. }
+        | spirv_wire.SpirvError.IntegerOverflow => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_spirv" {
+    let b: spirv_wire.SpirvBuilder = spirv_wire.SpirvBuilder.new()
+    b.capability(.Shader)
+    let glsl: u32 = b.ext_inst_import("GLSL.std.450")?
+    b.memory_model(.Logical, .GLSL450)
+    b.source(.GLSL, 450u32)
+
+    let void_t: u32 = b.type_void()
+    let f32_t: u32 = b.type_float(32u32)
+    let v4f_t: u32 = b.type_vector(f32_t, 4u32)
+    let fn_t: u32 = b.type_function(void_t, [])?
+    let c1: u32 = b.constant_f32(f32_t, 1.0f32)
+    let c2: u32 = b.constant_f32(f32_t, 2.0f32)
+
+    let f: u32 = b.begin_function(void_t, spirv_wire.FUNC_CTRL_NONE, fn_t)?
+    let _ = b.begin_block()?
+    let s: u32 = b.fadd(f32_t, c1, c2)?
+    let _ = b.ext_inst(f32_t, glsl, spirv_wire.GLSL_STD_450_SQRT, [s])?
+    let _ = b.composite_construct(v4f_t, [c1, c2, s, c1])?
+    b.ret()?
+    b.end_function()?
+
+    b.entry_point(.Vertex, f, "smoke_vs", [])?
+    b.name(f, "smoke_vs")?
+    let mod_bytes: Vec<u8> = b.finish_bytes()?
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_u32_be(mod_bytes.len().to_u32())
+    stream.push_bytes(mod_bytes.view_of())
+
+    let cs: u64 = zero_alloc_one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

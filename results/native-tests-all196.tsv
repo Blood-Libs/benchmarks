@@ -188,3 +188,10 @@ repo	exit_code	elapsed_s	summary
 187-iso9660	0	0.91	ok listed=0 picked=28 executed=28 passed=28 failed=0 skipped=0 refused=0
 188-srt-wire	0	1.57	ok listed=0 picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0
 189-shell-words	0	0.67	ok listed=0 picked=30 executed=30 passed=30 failed=0 skipped=0 refused=0
+190-spirv-wire	0	1.05	ok listed=0 picked=28 executed=28 passed=28 failed=0 skipped=0 refused=0
+191-wayland-wire	0	0.91	ok listed=0 picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0
+192-glsl-ast	0	0.98	ok listed=0 picked=23 executed=23 passed=23 failed=0 skipped=0 refused=0
+193-orc-columnar	0	1.02	ok listed=0 picked=31 executed=31 passed=31 failed=0 skipped=0 refused=0
+194-makefile-ninja	0	1.27	ok listed=0 picked=30 executed=30 passed=30 failed=0 skipped=0 refused=0
+195-rdap-wire	0	0.99	ok listed=0 picked=33 executed=33 passed=33 failed=0 skipped=0 refused=0
+196-vobsub-pgs	0	1.17	ok listed=0 picked=32 executed=32 passed=32 failed=0 skipped=0 refused=0

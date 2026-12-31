@@ -1,0 +1,504 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_str(h0: u64, s: str) -> u64 {
+    let bs: [u8] = s
+    fold_bytes(mix(h0, bs.len()), bs)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_str(h0: u64, opt: Option<str>) -> u64 {
+    match opt {
+        .None => mix(h0, 0u64),
+        .Some(s) => fold_str(mix(h0, 1u64), s),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_u64(h0: u64, opt: Option<u64>) -> u64 {
+    match opt {
+        .None => mix(h0, 0u64),
+        .Some(v) => mix(mix(h0, 1u64), v),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_u32(h0: u64, opt: Option<u32>) -> u64 {
+    match opt {
+        .None => mix(h0, 0u64),
+        .Some(v) => mix(mix(h0, 1u64), v.to_u64()),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_u16(h0: u64, opt: Option<u16>) -> u64 {
+    match opt {
+        .None => mix(h0, 0u64),
+        .Some(v) => mix(mix(h0, 1u64), v.to_u64()),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_u8(h0: u64, opt: Option<u8>) -> u64 {
+    match opt {
+        .None => mix(h0, 0u64),
+        .Some(v) => mix(mix(h0, 1u64), v.to_u64()),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_bool(h0: u64, opt: Option<bool>) -> u64 {
+    match opt {
+        .None => mix(h0, 0u64),
+        .Some(v) => mix(mix(h0, 1u64), if v { 1u64 } else { 0u64 }),
+    }
+}
+
+@overflow(wrap)
+priv fn fold_str_vec(h0: u64, list: Vec<str>) -> u64 {
+    let h: u64 = mix(h0, list.len())
+    let i: u64 = 0u64
+    while i < list.len() {
+        h = fold_str(h, list[i])
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_links(h0: u64, list: Vec<rdap_wire.Link>) -> u64 {
+    let h: u64 = mix(h0, list.len())
+    let i: u64 = 0u64
+    while i < list.len() {
+        let l: rdap_wire.Link = list[i]
+        h = fold_opt_str(h, l.value)
+        h = fold_opt_str(h, l.rel)
+        h = fold_opt_str(h, l.href)
+        h = fold_str_vec(h, l.hreflang)
+        h = fold_opt_str(h, l.title)
+        h = fold_opt_str(h, l.media)
+        h = fold_opt_str(h, l.link_type)
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_notices(h0: u64, list: Vec<rdap_wire.NoticeOrRemark>) -> u64 {
+    let h: u64 = mix(h0, list.len())
+    let i: u64 = 0u64
+    while i < list.len() {
+        let nr: rdap_wire.NoticeOrRemark = list[i]
+        h = fold_opt_str(h, nr.title)
+        h = fold_opt_str(h, nr.notice_type)
+        h = fold_str_vec(h, nr.description)
+        h = fold_links(h, nr.links)
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_events(h0: u64, list: Vec<rdap_wire.Event>) -> u64 {
+    let h: u64 = mix(h0, list.len())
+    let i: u64 = 0u64
+    while i < list.len() {
+        let ev: rdap_wire.Event = list[i]
+        h = fold_opt_str(h, ev.event_action)
+        h = fold_opt_str(h, ev.event_actor)
+        h = fold_opt_str(h, ev.event_date)
+        h = fold_links(h, ev.links)
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_public_ids(h0: u64, list: Vec<rdap_wire.PublicId>) -> u64 {
+    let h: u64 = mix(h0, list.len())
+    let i: u64 = 0u64
+    while i < list.len() {
+        let pid: rdap_wire.PublicId = list[i]
+        h = fold_opt_str(h, pid.id_type)
+        h = fold_opt_str(h, pid.identifier)
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_jcard(h0: u64, opt: Option<rdap_wire.JCard>) -> u64 {
+    match opt {
+        .None => mix(h0, 0u64),
+        .Some(jc) => {
+            if !jc.has_contact_data() {
+                return mix(h0, 0u64)
+            }
+            let h: u64 = mix(h0, 1u64)
+            h = fold_opt_str(h, jc.fn_name())
+            h = fold_opt_str(h, jc.kind())
+            h = fold_str_vec(h, jc.orgs())
+            h = fold_str_vec(h, jc.emails())
+            h = fold_str_vec(h, jc.tels())
+            h = fold_str_vec(h, jc.contact_uris())
+            let adrs: Vec<rdap_wire.PostalAddress> = jc.adrs()
+            h = mix(h, adrs.len())
+            let i: u64 = 0u64
+            while i < adrs.len() {
+                let a: rdap_wire.PostalAddress = adrs[i]
+                h = fold_opt_str(h, a.label)
+                h = if a.locality.is_empty() { mix(h, 0u64) } else { fold_str(mix(h, 1u64), a.locality) }
+                h = if a.postal_code.is_empty() { mix(h, 0u64) } else { fold_str(mix(h, 1u64), a.postal_code) }
+                i += 1u64
+            }
+            h
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn fold_entities(h0: u64, list: Vec<rdap_wire.Entity>) -> u64 {
+    let h: u64 = mix(h0, list.len())
+    let i: u64 = 0u64
+    while i < list.len() {
+        h = fold_entity(h, list[i])
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_entity(h0: u64, e: rdap_wire.Entity) -> u64 {
+    let h: u64 = fold_str_vec(h0, e.rdap_conformance)
+    h = fold_notices(h, e.notices)
+    h = fold_opt_str(h, e.handle)
+    h = fold_str_vec(h, e.status)
+    h = fold_opt_str(h, e.port43)
+    h = fold_events(h, e.events)
+    h = fold_links(h, e.links)
+    h = fold_notices(h, e.remarks)
+    h = fold_entities(h, e.entities)
+    h = fold_str_vec(h, e.roles)
+    h = fold_public_ids(h, e.public_ids)
+    h = fold_events(h, e.as_event_actor)
+    fold_jcard(h, e.vcard)
+}
+
+@overflow(wrap)
+priv fn fold_nameserver(h0: u64, ns: rdap_wire.Nameserver) -> u64 {
+    let h: u64 = fold_str_vec(h0, ns.rdap_conformance)
+    h = fold_notices(h, ns.notices)
+    h = fold_opt_str(h, ns.handle)
+    h = fold_str_vec(h, ns.status)
+    h = fold_opt_str(h, ns.port43)
+    h = fold_events(h, ns.events)
+    h = fold_links(h, ns.links)
+    h = fold_notices(h, ns.remarks)
+    h = fold_entities(h, ns.entities)
+    h = fold_opt_str(h, ns.ldh_name)
+    h = fold_opt_str(h, ns.unicode_name)
+    match ns.ip_addresses {
+        .None => mix(h, 0u64),
+        .Some(ips) => {
+            let h1: u64 = mix(h, 1u64)
+            let h2: u64 = fold_str_vec(h1, ips.v4)
+            fold_str_vec(h2, ips.v6)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn fold_secure_dns(h0: u64, opt: Option<rdap_wire.SecureDns>) -> u64 {
+    match opt {
+        .None => mix(h0, 0u64),
+        .Some(sd) => {
+            let h: u64 = mix(h0, 1u64)
+            h = fold_opt_bool(h, sd.zone_signed)
+            h = fold_opt_bool(h, sd.delegation_signed)
+            h = fold_opt_u64(h, sd.max_sig_life)
+            h = mix(h, sd.ds_data.len())
+            let i: u64 = 0u64
+            while i < sd.ds_data.len() {
+                let d: rdap_wire.DsData = sd.ds_data[i]
+                h = fold_opt_u32(h, d.key_tag)
+                h = fold_opt_u8(h, d.algorithm)
+                h = fold_opt_u8(h, d.digest_type)
+                h = fold_opt_str(h, d.digest)
+                i += 1u64
+            }
+            h = mix(h, sd.key_data.len())
+            let k: u64 = 0u64
+            while k < sd.key_data.len() {
+                let kd: rdap_wire.KeyData = sd.key_data[k]
+                h = fold_opt_u16(h, kd.flags)
+                h = fold_opt_u8(h, kd.protocol)
+                h = fold_opt_u8(h, kd.algorithm)
+                h = fold_opt_str(h, kd.public_key)
+                k += 1u64
+            }
+            h
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn fold_domain(h0: u64, d: rdap_wire.Domain) -> u64 {
+    let h: u64 = fold_str_vec(h0, d.rdap_conformance)
+    h = fold_notices(h, d.notices)
+    h = fold_opt_str(h, d.handle)
+    h = fold_str_vec(h, d.status)
+    h = fold_opt_str(h, d.port43)
+    h = fold_events(h, d.events)
+    h = fold_links(h, d.links)
+    h = fold_notices(h, d.remarks)
+    h = fold_entities(h, d.entities)
+    h = fold_opt_str(h, d.ldh_name)
+    h = fold_opt_str(h, d.unicode_name)
+    h = mix(h, d.variants.len())
+    let vi: u64 = 0u64
+    while vi < d.variants.len() {
+        let v: rdap_wire.Variant = d.variants[vi]
+        h = fold_str_vec(h, v.relations)
+        h = fold_opt_str(h, v.idn_table)
+        h = mix(h, v.variant_names.len())
+        let vni: u64 = 0u64
+        while vni < v.variant_names.len() {
+            let vn: rdap_wire.VariantName = v.variant_names[vni]
+            h = fold_opt_str(h, vn.ldh_name)
+            h = fold_opt_str(h, vn.unicode_name)
+            vni += 1u64
+        }
+        vi += 1u64
+    }
+    h = mix(h, d.nameservers.len())
+    let ni: u64 = 0u64
+    while ni < d.nameservers.len() {
+        h = fold_nameserver(h, d.nameservers[ni])
+        ni += 1u64
+    }
+    h = fold_secure_dns(h, d.secure_dns)
+    fold_public_ids(h, d.public_ids)
+}
+
+@overflow(wrap)
+priv fn fold_autnum(h0: u64, a: rdap_wire.Autnum) -> u64 {
+    let h: u64 = fold_str_vec(h0, a.rdap_conformance)
+    h = fold_notices(h, a.notices)
+    h = fold_opt_str(h, a.handle)
+    h = fold_str_vec(h, a.status)
+    h = fold_opt_str(h, a.port43)
+    h = fold_events(h, a.events)
+    h = fold_links(h, a.links)
+    h = fold_notices(h, a.remarks)
+    h = fold_entities(h, a.entities)
+    h = fold_opt_u32(h, a.start_autnum)
+    h = fold_opt_u32(h, a.end_autnum)
+    h = fold_opt_str(h, a.name)
+    h = fold_opt_str(h, a.autnum_type)
+    fold_opt_str(h, a.country)
+}
+
+@overflow(wrap)
+priv fn fold_ip_network(h0: u64, net: rdap_wire.IpNetwork) -> u64 {
+    let h: u64 = fold_str_vec(h0, net.rdap_conformance)
+    h = fold_notices(h, net.notices)
+    h = fold_opt_str(h, net.handle)
+    h = fold_str_vec(h, net.status)
+    h = fold_opt_str(h, net.port43)
+    h = fold_events(h, net.events)
+    h = fold_links(h, net.links)
+    h = fold_notices(h, net.remarks)
+    h = fold_entities(h, net.entities)
+    h = fold_opt_str(h, net.start_address)
+    h = fold_opt_str(h, net.end_address)
+    h = fold_opt_str(h, net.ip_version)
+    h = fold_opt_str(h, net.name)
+    h = fold_opt_str(h, net.network_type)
+    h = fold_opt_str(h, net.country)
+    h = fold_opt_str(h, net.parent_handle)
+    h = mix(h, net.cidr0_cidrs.len())
+    let ci: u64 = 0u64
+    while ci < net.cidr0_cidrs.len() {
+        let c: rdap_wire.Cidr0Cidr = net.cidr0_cidrs[ci]
+        match c.kind {
+            .V4 => h = fold_str(mix(h, 4u64), c.prefix),
+            .V6 => h = fold_str(mix(h, 6u64), c.prefix),
+        }
+        h = fold_opt_u8(h, c.length)
+        ci += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_response(h0: u64, resp: rdap_wire.RdapResponse) -> u64 {
+    match resp {
+        .Domain(d) => fold_domain(mix(h0, 1u64), d),
+        .Entity(e) => fold_entity(mix(h0, 2u64), e),
+        .Nameserver(ns) => fold_nameserver(mix(h0, 3u64), ns),
+        .Autnum(a) => fold_autnum(mix(h0, 4u64), a),
+        .IpNetwork(net) => fold_ip_network(mix(h0, 5u64), net),
+        .DomainSearchResults(sr) => {
+            let h: u64 = fold_str_vec(mix(h0, 6u64), sr.rdap_conformance)
+            h = fold_notices(h, sr.notices)
+            h = mix(h, sr.results.len())
+            let i: u64 = 0u64
+            while i < sr.results.len() {
+                h = fold_domain(h, sr.results[i])
+                i += 1u64
+            }
+            h
+        }
+        .EntitySearchResults(sr) => {
+            let h: u64 = fold_str_vec(mix(h0, 7u64), sr.rdap_conformance)
+            h = fold_notices(h, sr.notices)
+            fold_entities(h, sr.results)
+        }
+        .NameserverSearchResults(sr) => {
+            let h: u64 = fold_str_vec(mix(h0, 8u64), sr.rdap_conformance)
+            h = fold_notices(h, sr.notices)
+            h = mix(h, sr.results.len())
+            let i: u64 = 0u64
+            while i < sr.results.len() {
+                h = fold_nameserver(h, sr.results[i])
+                i += 1u64
+            }
+            h
+        }
+        .ErrorResponse(er) => {
+            let h: u64 = fold_str_vec(mix(h0, 9u64), er.rdap_conformance)
+            h = fold_notices(h, er.notices)
+            h = mix(h, er.error_code.to_u64())
+            h = fold_opt_str(h, er.title)
+            fold_str_vec(h, er.description)
+        }
+        .Help(hlp) => {
+            let h: u64 = fold_str_vec(mix(h0, 10u64), hlp.rdap_conformance)
+            fold_notices(h, hlp.notices)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { rdap_wire.RdapError } {
+    let n: u64 = data.len()
+    if n < 4u64 {
+        fail .UnexpectedEof { at: 0u64 }
+    }
+    let n_docs: u64 = std.bytes.load_u32_le(data, 0u64).to_u64()
+    if n_docs == 0u64 {
+        fail .EmptyInput
+    }
+    let pos: u64 = 4u64
+    let h: u64 = mix(FNV_OFFSET, n_docs)
+    let di: u64 = 0u64
+    while di < n_docs {
+        if n - pos < 4u64 {
+            fail .UnexpectedEof { at: pos }
+        }
+        let dlen: u64 = std.bytes.load_u32_le(data, pos).to_u64()
+        pos += 4u64
+        if dlen == 0u64 || dlen > n - pos {
+            fail .UnexpectedEof { at: pos }
+        }
+        let slice: [u8] = data[pos..pos + dlen]
+        pos += dlen
+        h = mix(h, dlen)
+        let resp: rdap_wire.RdapResponse = rdap_wire.parse_response(slice)?
+        h = fold_response(h, resp)
+        di += 1u64
+    }
+    if pos != n {
+        fail .UnexpectedToken { at: pos }
+    }
+    h = mix(h, n_docs)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        rdap_wire.RdapError.EmptyInput
+        | rdap_wire.RdapError.InvalidUtf8 { .. }
+        | rdap_wire.RdapError.MalformedJson { .. }
+        | rdap_wire.RdapError.UnexpectedEof { .. }
+        | rdap_wire.RdapError.UnexpectedToken { .. }
+        | rdap_wire.RdapError.DepthLimitExceeded { .. }
+        | rdap_wire.RdapError.InvalidEscape { .. }
+        | rdap_wire.RdapError.InvalidNumber { .. }
+        | rdap_wire.RdapError.IntegerOverflow { .. }
+        | rdap_wire.RdapError.WrongJsonType { .. }
+        | rdap_wire.RdapError.UnknownObjectClass { .. }
+        | rdap_wire.RdapError.UnknownResponseType { .. }
+        | rdap_wire.RdapError.InvalidVCard { .. }
+        | rdap_wire.RdapError.InvalidQuery { .. }
+        | rdap_wire.RdapError.InvalidPercentEncoding { .. }
+        | rdap_wire.RdapError.InvalidWriterInput => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke_rdap_wire" {
+    let d: rdap_wire.Domain = rdap_wire.Domain.new()
+    d.rdap_conformance.push(rdap_wire.RDAP_LEVEL_0.clone())
+    d.handle = .Some("SMOKE-1")
+    d.ldh_name = .Some("smoke.example.com")
+    d.status.push("active")
+    d.events.push(rdap_wire.Event.basic("registration", "2024-01-01T00:00:00Z"))
+    let wire: Vec<u8> = rdap_wire.write_response(.Domain(d))?
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_u32_le(1u32)
+    stream.push_u32_le(wire.len().to_u32())
+    stream.push_bytes(wire.view_of())
+
+    let cs: u64 = one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

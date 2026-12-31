@@ -1,0 +1,186 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+const TAG_VAR: u64 = 0x11u64
+const TAG_RULE: u64 = 0x22u64
+const TAG_TARGET: u64 = 0x31u64
+const TAG_PREREQ: u64 = 0x32u64
+const TAG_ORDER_ONLY: u64 = 0x33u64
+const TAG_RECIPE: u64 = 0x34u64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { makefile_ninja.MakeError, std.Malformed } {
+    if data.is_empty() {
+        fail makefile_ninja.MakeError.InvalidSyntax { offset: 0u64, line: 1u64 }
+    }
+    std.bytes.validate_utf8(data)?
+
+    // Fixed stack scratch buffer — 0 heap allocations across the entire Makefile!
+    let scratch: [u8; 4096] = [0u8; 4096]
+
+    let h_vars: u64 = FNV_OFFSET
+    let var_count: u64 = 0u64
+    let h_rules: u64 = FNV_OFFSET
+    let rule_count: u64 = 0u64
+    let total_targets: u64 = 0u64
+    let total_prereqs: u64 = 0u64
+    let total_order_only: u64 = 0u64
+    let total_recipes: u64 = 0u64
+
+    let it: makefile_ninja.MakeStreamIter = makefile_ninja.MakeStreamIter.new(data)
+    loop {
+        let .Some(item) = it.next()? else { break }
+        match item {
+            .Variable { var } => {
+                let name: [u8] = var.name.slice(data)
+                let op: str = var.op.as_str()
+                let rlen: u64 = makefile_ninja.write_raw_value_into(data, var, mut scratch)?
+                h_vars = mix(h_vars, TAG_VAR)
+                h_vars = mix(h_vars, name.len())
+                h_vars = fold_bytes(h_vars, name)
+                h_vars = mix(h_vars, op.len())
+                h_vars = fold_bytes(h_vars, op)
+                h_vars = mix(h_vars, rlen)
+                h_vars = fold_bytes(h_vars, scratch[0u64..rlen])
+                var_count += 1u64
+            },
+            .Rule { rule } => {
+                h_rules = mix(h_rules, TAG_RULE)
+
+                let tc: u64 = 0u64
+                let tit: makefile_ninja.MakeWordIter = makefile_ninja.MakeWordIter.targets(rule.targets, false)
+                loop {
+                    let .Some(wlen) = tit.next_into(data, mut scratch)? else { break }
+                    h_rules = mix(h_rules, TAG_TARGET)
+                    h_rules = mix(h_rules, wlen)
+                    h_rules = fold_bytes(h_rules, scratch[0u64..wlen])
+                    tc += 1u64
+                }
+                h_rules = mix(h_rules, tc)
+                total_targets += tc
+
+                let pc: u64 = 0u64
+                let pit: makefile_ninja.MakeWordIter = makefile_ninja.MakeWordIter.new(rule.prereqs)
+                loop {
+                    let .Some(wlen) = pit.next_into(data, mut scratch)? else { break }
+                    h_rules = mix(h_rules, TAG_PREREQ)
+                    h_rules = mix(h_rules, wlen)
+                    h_rules = fold_bytes(h_rules, scratch[0u64..wlen])
+                    pc += 1u64
+                }
+                h_rules = mix(h_rules, pc)
+                total_prereqs += pc
+
+                let oc: u64 = 0u64
+                if rule.has_order_only() {
+                    let oit: makefile_ninja.MakeWordIter = makefile_ninja.MakeWordIter.new(rule.order_only)
+                    loop {
+                        let .Some(wlen) = oit.next_into(data, mut scratch)? else { break }
+                        h_rules = mix(h_rules, TAG_ORDER_ONLY)
+                        h_rules = mix(h_rules, wlen)
+                        h_rules = fold_bytes(h_rules, scratch[0u64..wlen])
+                        oc += 1u64
+                    }
+                }
+                h_rules = mix(h_rules, oc)
+                total_order_only += oc
+
+                let rc: u64 = 0u64
+                let rit: makefile_ninja.MakeRecipeIter = makefile_ninja.MakeRecipeIter.new(rule)
+                loop {
+                    let .Some((rlen, _)) = rit.next_into(data, mut scratch)? else { break }
+                    h_rules = mix(h_rules, TAG_RECIPE)
+                    h_rules = mix(h_rules, rlen)
+                    h_rules = fold_bytes(h_rules, scratch[0u64..rlen])
+                    rc += 1u64
+                }
+                h_rules = mix(h_rules, rc)
+                total_recipes += rc
+
+                rule_count += 1u64
+            },
+            _ => {},
+        }
+    }
+
+    if var_count == 0u64 && rule_count == 0u64 {
+        fail makefile_ninja.MakeError.InvalidSyntax { offset: 0u64, line: 1u64 }
+    }
+
+    let h: u64 = mix(FNV_OFFSET, h_vars)
+    h = mix(h, var_count)
+    h = mix(h, h_rules)
+    h = mix(h, rule_count)
+    h = mix(h, total_targets)
+    h = mix(h, total_prereqs)
+    h = mix(h, total_order_only)
+    h = mix(h, total_recipes)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        makefile_ninja.MakeError.InvalidUtf8 { .. }
+        | makefile_ninja.MakeError.NestingTooDeep { .. }
+        | makefile_ninja.MakeError.UnterminatedDefine { .. }
+        | makefile_ninja.MakeError.UnmatchedEndif { .. }
+        | makefile_ninja.MakeError.UnmatchedElse { .. }
+        | makefile_ninja.MakeError.UnclosedConditional { .. }
+        | makefile_ninja.MakeError.BufferTooSmall { .. }
+        | makefile_ninja.MakeError.ExpansionLimitExceeded { .. }
+        | makefile_ninja.MakeError.InvalidSyntax { .. }
+        | std.Malformed { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_makefile" {
+    let sample: str = "# bench smoke\nCC := clang\nCFLAGS += -O3 \\\n\t-Wall # opt\n.PHONY: all clean\nall: app | build\n\t@echo building \\\n\t\tapp\n\t$(CC) $(CFLAGS) -o $@ $<\nclean:: ; -rm -rf build\n"
+    let cs: u64 = zero_alloc_one_call(sample)
+    assert cs != REJECTED
+    assert run_kernel(sample, 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

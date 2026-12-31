@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Pure-Rust Wayland XML protocol specification parser (MaxVerevkin/wayrs, MIT, 120.4K downloads).
+# Depends solely on quick-xml (0 OS/FD/FS/clock calls; 0 host imports on wasm32-unknown-unknown).
+# Note: wayland-scanner 0.31.11 is proc-macro-only and wayland-backend 0.31.17 keeps rs::wire
+# private and imports std::os::unix::io::{OwnedFd, BorrowedFd}, which cannot target wasm32.
+wayrs-proto-parser = "3.0.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

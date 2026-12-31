@@ -1,0 +1,25 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official DVD VobSub decoder (`emk/subtitles-rs`, crate `vobsub 0.2.3`, CC0-1.0, ~54K dl).
+# Uses pure in-memory `vobsub::subtitles(&[u8])` without disk I/O; `image 0.13` has
+# `default-features = false` inside `vobsub 0.2.3`.
+vobsub = "0.2.3"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

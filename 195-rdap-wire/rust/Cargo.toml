@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official ICANN RFC 9083 / RFC 9082 RDAP common data model (`icann/icann-rdap`, MIT OR Apache-2.0).
+# `default-features = false` disables `iana_registry_tests`; chrono inside `icann-rdap-common 1.0.1`
+# already disables default features (`features = ["alloc", "std", "clock", "serde"]`, no wasmbind).
+icann-rdap-common = { version = "1.0.1", default-features = false }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

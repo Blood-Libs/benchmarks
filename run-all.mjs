@@ -205,6 +205,13 @@ const ALL_SLUGS = [
   '187-iso9660',
   '188-srt-wire',
   '189-shell-words',
+  '190-spirv-wire',
+  '191-wayland-wire',
+  '192-glsl-ast',
+  '193-orc-columnar',
+  '194-makefile-ninja',
+  '195-rdap-wire',
+  '196-vobsub-pgs',
 ];
 
 const P = 0x100000001b3n;
