@@ -458,7 +458,7 @@ function buildFixture() {
     makeInfoText("IPRD", "OxiSynth / Blood Audio"),
     makeInfoText("ICOP", "MIT License (Synthetic PCM)"),
     makeInfoText("ICMT", "Deterministic SoundFont 2.01 benchmark bank: 24 waveforms, 24 instruments, 32 presets"),
-    makeInfoText("ISFT", "blood-sniper-sf2-gen 1.0"),
+    makeInfoText("ISFT", "blood-libs-sf2-gen 1.0"),
   ]);
 
   // Serialize sdta
