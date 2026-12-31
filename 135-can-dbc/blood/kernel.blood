@@ -1,0 +1,212 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_str(h0: u64, s: str) -> u64 {
+    let b: [u8] = s
+    let h: u64 = mix(h0, b.len())
+    fold_bytes(h, b)
+}
+
+@inline(always)
+priv fn read_u32_be(data: [u8], pos: u64) -> u64 {
+    (data[pos].to_u64() << 24u64) |
+        (data[pos + 1u64].to_u64() << 16u64) |
+        (data[pos + 2u64].to_u64() << 8u64) |
+        data[pos + 3u64].to_u64()
+}
+
+@overflow(wrap)
+priv fn fold_dbc(h0: u64, dbc: can_dbc.Dbc) -> u64 {
+    let h: u64 = fold_str(h0, dbc.version)
+    h = mix(h, dbc.nodes.len())
+    let ni: u64 = 0u64
+    while ni < dbc.nodes.len() {
+        h = fold_str(h, dbc.nodes[ni])
+        ni += 1u64
+    }
+
+    h = mix(h, dbc.messages.len())
+    let mi: u64 = 0u64
+    while mi < dbc.messages.len() {
+        let msg = dbc.messages[mi]
+        h = mix(h, msg.id.raw().to_u64())
+        h = fold_str(h, msg.name)
+        h = mix(h, msg.size)
+        match msg.transmitter {
+            .Some(tx) => {
+                h = mix(h, 1u64)
+                h = fold_str(h, tx)
+            }
+            .None => {
+                h = mix(h, 0u64)
+            }
+        }
+        h = mix(h, msg.signals.len())
+        let si: u64 = 0u64
+        while si < msg.signals.len() {
+            let sig = msg.signals[si]
+            h = fold_str(h, sig.name)
+            match sig.multiplexer_indicator {
+                .Plain => h = mix(h, 0u64),
+                .Multiplexor => h = mix(h, 1u64),
+                .MultiplexedSignal(n) => {
+                    h = mix(h, 2u64)
+                    h = mix(h, n)
+                }
+                .MultiplexorAndMultiplexedSignal(n) => {
+                    h = mix(h, 3u64)
+                    h = mix(h, n)
+                }
+            }
+            h = mix(h, sig.start_bit)
+            h = mix(h, sig.size)
+            let bo: u64 = match sig.byte_order {
+                .BigEndian => 0u64,
+                .LittleEndian => 1u64,
+            }
+            h = mix(h, bo)
+            let vt: u64 = match sig.value_type {
+                .Signed => 0u64,
+                .Unsigned => 1u64,
+            }
+            h = mix(h, vt)
+            h = mix(h, std.f64.to_bits(sig.factor))
+            h = mix(h, std.f64.to_bits(sig.offset))
+            h = fold_str(h, sig.unit)
+            h = mix(h, sig.receivers.len())
+            let ri: u64 = 0u64
+            while ri < sig.receivers.len() {
+                h = fold_str(h, sig.receivers[ri])
+                ri += 1u64
+            }
+            si += 1u64
+        }
+        mi += 1u64
+    }
+
+    h = mix(h, dbc.comments.len())
+    h = mix(h, dbc.attribute_definitions.len())
+    h = mix(h, dbc.attribute_defaults.len())
+    h = mix(h, dbc.total_attribute_values())
+    h = mix(h, dbc.value_descriptions.len())
+    h = mix(h, dbc.signal_extended_value_type_list.len())
+    h = mix(h, dbc.message_transmitters.len())
+    h = mix(h, dbc.signal_groups.len())
+    h = mix(h, dbc.extended_multiplex.len())
+    h
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let doc_count: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+
+    while pos < n {
+        if n - pos < 4u64 {
+            return REJECTED
+        }
+        let doc_len: u64 = read_u32_be(data, pos)
+        pos += 4u64
+        if doc_len == 0u64 || n - pos < doc_len {
+            return REJECTED
+        }
+        let doc_slice: [u8] = data[pos..pos + doc_len]
+        pos += doc_len
+
+        let parsed: Result<can_dbc.Dbc, can_dbc.DbcError> = try can_dbc.parse_dbc_bytes(doc_slice)
+        let .Ok(dbc) = parsed else {
+            return REJECTED
+        }
+        h = fold_dbc(h, dbc)
+        doc_count += 1u64
+    }
+
+    if doc_count == 0u64 {
+        return REJECTED
+    }
+    mix(h, doc_count)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let doc1: str = """
+VERSION "1.0"
+NS_ :
+    CM_
+    BA_DEF_
+    BA_
+    VAL_
+    SIG_VALTYPE_
+    BO_TX_BU_
+    SIG_GROUP_
+    SG_MUL_VAL_
+BS_:
+BU_: ECM GW
+BO_ 256 Engine: 8 ECM
+ SG_ Rpm : 0|16@1+ (0.25,0) [0|16000] "rpm" GW
+ SG_ Temp : 23|8@0- (1,-40) [-40|215] "degC" Vector__XXX
+BO_ 2147484160 MuxFrame: 8 Vector__XXX
+ SG_ Mux M : 0|8@1+ (1,0) [0|255] "" GW
+ SG_ Val0 m0 : 8|16@1+ (0.5,-12.5) [-12.5|1000] "V" ECM,GW
+BO_TX_BU_ 256 : ECM,GW;
+CM_ BO_ 256 "Engine frame";
+BA_DEF_ BO_ "GenMsgCycleTime" INT 0 10000;
+BA_DEF_DEF_ "GenMsgCycleTime" 20;
+BA_ "GenMsgCycleTime" BO_ 256 10;
+VAL_ 256 Temp 0 "Cold" 100 "Hot";
+SIG_GROUP_ 256 EngGrp 1 : Rpm Temp;
+SIG_VALTYPE_ 256 Rpm : 0;
+SG_MUL_VAL_ 2147484160 Val0 Mux 0-0;
+"""
+    let b1: [u8] = doc1
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_u32_be(b1.len().to_u32())
+    stream.push_bytes(b1)
+
+    let cs: u64 = one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    let bad: [u8; 6] = [0u8, 0u8, 0u8, 2u8, 66u8, 79u8]
+    assert one_call(bad) == REJECTED
+}

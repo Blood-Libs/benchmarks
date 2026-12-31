@@ -1,0 +1,454 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_str(h0: u64, b: [u8]) -> u64 {
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_text(h0: u64, arena: smtlib2.AstArena, src: [u8], tr: smtlib2.TextRef) -> u64 {
+    fold_str(h0, arena.text_bytes(src, tr))
+}
+
+@overflow(wrap)
+priv fn fold_constant(h0: u64, arena: smtlib2.AstArena, src: [u8], c: smtlib2.Constant) -> u64 {
+    let b: [u8] = arena.text_bytes(src, c.text)
+    match c.kind {
+        .Numeral => fold_str(mix(h0, 1u64), b),
+        .Decimal => fold_str(mix(h0, 2u64), b),
+        .Hexadecimal => {
+            let h: u64 = mix(mix(h0, 3u64), b.len())
+            let i: u64 = 0u64
+            let n: u64 = b.len()
+            while i < n {
+                h = (h ^ smtlib2.hex_nibble(b[i]).to_u64()) * FNV_PRIME
+                i += 1u64
+            }
+            h
+        },
+        .Binary => {
+            let h: u64 = mix(mix(h0, 4u64), b.len())
+            let i: u64 = 0u64
+            let n: u64 = b.len()
+            while i < n {
+                h = (h ^ (b[i] - '0').to_u64()) * FNV_PRIME
+                i += 1u64
+            }
+            h
+        },
+        .StringLit => fold_str(mix(h0, 5u64), b),
+    }
+}
+
+@overflow(wrap)
+priv fn fold_ident(h0: u64, arena: smtlib2.AstArena, src: [u8], id: smtlib2.IdentId) -> u64 {
+    match arena.identifiers[id.idx.to_u64()] {
+        .Simple { symbol } => fold_text(mix(h0, 1u64), arena, src, symbol),
+        .Indexed { symbol, indices } => {
+            let h: u64 = fold_text(mix(h0, 2u64), arena, src, symbol)
+            h = mix(h, indices.len.to_u64())
+            let i: u64 = indices.start.to_u64()
+            let end: u64 = i + indices.len.to_u64()
+            while i < end {
+                h = match arena.indices[i] {
+                    .Numeral(tr) => fold_text(mix(h, 1u64), arena, src, tr),
+                    .Symbol(tr) => fold_text(mix(h, 2u64), arena, src, tr),
+                }
+                i += 1u64
+            }
+            h
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn fold_sort(h0: u64, arena: smtlib2.AstArena, src: [u8], sid: smtlib2.SortId) -> u64 {
+    match arena.sorts[sid.idx.to_u64()] {
+        .Simple { ident } => fold_ident(mix(h0, 1u64), arena, src, ident),
+        .Parameterized { ident, params } => {
+            let h: u64 = fold_ident(mix(h0, 2u64), arena, src, ident)
+            h = mix(h, params.len.to_u64())
+            let i: u64 = params.start.to_u64()
+            let end: u64 = i + params.len.to_u64()
+            while i < end {
+                h = fold_sort(h, arena, src, arena.sort_lists[i])
+                i += 1u64
+            }
+            h
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn fold_qual_id(h0: u64, arena: smtlib2.AstArena, src: [u8], qid: smtlib2.QualIdId) -> u64 {
+    match arena.qual_ids[qid.idx.to_u64()] {
+        .Simple { ident } => fold_ident(mix(h0, 1u64), arena, src, ident),
+        .Sorted { ident, sort } => {
+            let h: u64 = fold_ident(mix(h0, 2u64), arena, src, ident)
+            fold_sort(h, arena, src, sort)
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn fold_sexpr(h0: u64, arena: smtlib2.AstArena, src: [u8], sx_id: smtlib2.SExprId) -> u64 {
+    match arena.sexprs[sx_id.idx.to_u64()] {
+        .Constant(c) => fold_constant(mix(h0, 1u64), arena, src, c),
+        .Symbol(tr) => fold_text(mix(h0, 2u64), arena, src, tr),
+        .Keyword(tr) => fold_text(mix(h0, 3u64), arena, src, tr),
+        .List(items) => {
+            let h: u64 = mix(mix(h0, 4u64), items.len.to_u64())
+            let i: u64 = items.start.to_u64()
+            let end: u64 = i + items.len.to_u64()
+            while i < end {
+                h = fold_sexpr(h, arena, src, arena.sexpr_lists[i])
+                i += 1u64
+            }
+            h
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn fold_attr_value(h0: u64, arena: smtlib2.AstArena, src: [u8], val: smtlib2.AttributeValue) -> u64 {
+    match val {
+        .None => mix(h0, 0u64),
+        .Constant(c) => fold_constant(mix(h0, 1u64), arena, src, c),
+        .Symbol(tr) => fold_text(mix(h0, 2u64), arena, src, tr),
+        .SExprs(items) => {
+            let h: u64 = mix(mix(h0, 3u64), items.len.to_u64())
+            let i: u64 = items.start.to_u64()
+            let end: u64 = i + items.len.to_u64()
+            while i < end {
+                h = fold_sexpr(h, arena, src, arena.sexpr_lists[i])
+                i += 1u64
+            }
+            h
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn fold_term(h0: u64, arena: smtlib2.AstArena, src: [u8], tid: smtlib2.TermId) -> u64 {
+    match arena.terms[tid.idx.to_u64()] {
+        .Constant(c) => fold_constant(mix(h0, 1u64), arena, src, c),
+        .QualId(qid) => fold_qual_id(mix(h0, 2u64), arena, src, qid),
+        .Application { qual_id, args } => {
+            let h: u64 = fold_qual_id(mix(h0, 3u64), arena, src, qual_id)
+            h = mix(h, args.len.to_u64())
+            let i: u64 = args.start.to_u64()
+            let end: u64 = i + args.len.to_u64()
+            while i < end {
+                h = fold_term(h, arena, src, arena.term_lists[i])
+                i += 1u64
+            }
+            h
+        },
+        .Let { bindings, body } => {
+            let h: u64 = mix(mix(h0, 4u64), bindings.len.to_u64())
+            let i: u64 = bindings.start.to_u64()
+            let end: u64 = i + bindings.len.to_u64()
+            while i < end {
+                let vb: smtlib2.VarBinding = arena.var_bindings[i]
+                h = fold_text(h, arena, src, vb.symbol)
+                h = fold_term(h, arena, src, vb.term)
+                i += 1u64
+            }
+            fold_term(h, arena, src, body)
+        },
+        .Forall { vars, body } => {
+            let h: u64 = mix(mix(h0, 5u64), vars.len.to_u64())
+            let i: u64 = vars.start.to_u64()
+            let end: u64 = i + vars.len.to_u64()
+            while i < end {
+                let sv: smtlib2.SortedVar = arena.sorted_vars[i]
+                h = fold_text(h, arena, src, sv.symbol)
+                h = fold_sort(h, arena, src, sv.sort)
+                i += 1u64
+            }
+            fold_term(h, arena, src, body)
+        },
+        .Exists { vars, body } => {
+            let h: u64 = mix(mix(h0, 6u64), vars.len.to_u64())
+            let i: u64 = vars.start.to_u64()
+            let end: u64 = i + vars.len.to_u64()
+            while i < end {
+                let sv: smtlib2.SortedVar = arena.sorted_vars[i]
+                h = fold_text(h, arena, src, sv.symbol)
+                h = fold_sort(h, arena, src, sv.sort)
+                i += 1u64
+            }
+            fold_term(h, arena, src, body)
+        },
+        .Match { scrutinee, cases } => {
+            let h: u64 = fold_term(mix(h0, 7u64), arena, src, scrutinee)
+            h = mix(h, cases.len.to_u64())
+            let i: u64 = cases.start.to_u64()
+            let end: u64 = i + cases.len.to_u64()
+            while i < end {
+                let mc: smtlib2.MatchCase = arena.match_cases[i]
+                h = mix(h, mc.pattern.len.to_u64())
+                let j: u64 = mc.pattern.start.to_u64()
+                let jend: u64 = j + mc.pattern.len.to_u64()
+                while j < jend {
+                    h = fold_text(h, arena, src, arena.symbol_lists[j])
+                    j += 1u64
+                }
+                h = fold_term(h, arena, src, mc.term)
+                i += 1u64
+            }
+            h
+        },
+        .Attributes { term, attrs } => {
+            let h: u64 = fold_term(mix(h0, 8u64), arena, src, term)
+            h = mix(h, attrs.len.to_u64())
+            let i: u64 = attrs.start.to_u64()
+            let end: u64 = i + attrs.len.to_u64()
+            while i < end {
+                let at: smtlib2.Attribute = arena.attributes[i]
+                h = fold_text(h, arena, src, at.keyword)
+                h = fold_attr_value(h, arena, src, at.value)
+                i += 1u64
+            }
+            h
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn fold_datatype_dec(h0: u64, arena: smtlib2.AstArena, src: [u8], dec: smtlib2.DatatypeDec) -> u64 {
+    let h: u64 = mix(h0, dec.params.len.to_u64())
+    let pi: u64 = dec.params.start.to_u64()
+    let pend: u64 = pi + dec.params.len.to_u64()
+    while pi < pend {
+        h = fold_text(h, arena, src, arena.symbol_lists[pi])
+        pi += 1u64
+    }
+    h = mix(h, dec.constructors.len.to_u64())
+    let ci: u64 = dec.constructors.start.to_u64()
+    let cend: u64 = ci + dec.constructors.len.to_u64()
+    while ci < cend {
+        let ctor: smtlib2.ConstructorDec = arena.constructors[ci]
+        h = fold_text(h, arena, src, ctor.symbol)
+        h = mix(h, ctor.selectors.len.to_u64())
+        let si: u64 = ctor.selectors.start.to_u64()
+        let send: u64 = si + ctor.selectors.len.to_u64()
+        while si < send {
+            let sel: smtlib2.SelectorDec = arena.selectors[si]
+            h = fold_text(h, arena, src, sel.symbol)
+            h = fold_sort(h, arena, src, sel.sort)
+            si += 1u64
+        }
+        ci += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_function_dec(h0: u64, arena: smtlib2.AstArena, src: [u8], sig: smtlib2.FunctionDec) -> u64 {
+    let h: u64 = fold_text(h0, arena, src, sig.name)
+    h = mix(h, sig.params.len.to_u64())
+    let i: u64 = sig.params.start.to_u64()
+    let end: u64 = i + sig.params.len.to_u64()
+    while i < end {
+        let sv: smtlib2.SortedVar = arena.sorted_vars[i]
+        h = fold_text(h, arena, src, sv.symbol)
+        h = fold_sort(h, arena, src, sv.sort)
+        i += 1u64
+    }
+    fold_sort(h, arena, src, sig.result)
+}
+
+@overflow(wrap)
+priv fn fold_command(h0: u64, arena: smtlib2.AstArena, src: [u8], cmd: smtlib2.Command) -> u64 {
+    match cmd {
+        .Assert { term } => fold_term(mix(h0, 1u64), arena, src, term),
+        .CheckSat => mix(h0, 2u64),
+        .CheckSatAssuming { literals } => {
+            let h: u64 = mix(mix(h0, 3u64), literals.len.to_u64())
+            let i: u64 = literals.start.to_u64()
+            let end: u64 = i + literals.len.to_u64()
+            while i < end {
+                let lit: smtlib2.PropLiteral = arena.prop_literals[i]
+                h = fold_text(h, arena, src, lit.symbol)
+                h = mix(h, if lit.positive { 1u64 } else { 0u64 })
+                i += 1u64
+            }
+            h
+        },
+        .DeclareConst { symbol, sort } => {
+            let h: u64 = fold_text(mix(h0, 4u64), arena, src, symbol)
+            fold_sort(h, arena, src, sort)
+        },
+        .DeclareDatatype { symbol, datatype } => {
+            let h: u64 = fold_text(mix(h0, 5u64), arena, src, symbol)
+            fold_datatype_dec(h, arena, src, datatype)
+        },
+        .DeclareDatatypes { datatypes } => {
+            let h: u64 = mix(mix(h0, 6u64), datatypes.len.to_u64())
+            let i: u64 = datatypes.start.to_u64()
+            let end: u64 = i + datatypes.len.to_u64()
+            while i < end {
+                let entry: smtlib2.DatatypeEntry = arena.datatype_entries[i]
+                h = fold_text(h, arena, src, entry.symbol)
+                h = fold_text(h, arena, src, entry.arity)
+                h = fold_datatype_dec(h, arena, src, entry.dec)
+                i += 1u64
+            }
+            h
+        },
+        .DeclareFun { symbol, params, result } => {
+            let h: u64 = fold_text(mix(h0, 7u64), arena, src, symbol)
+            h = mix(h, params.len.to_u64())
+            let i: u64 = params.start.to_u64()
+            let end: u64 = i + params.len.to_u64()
+            while i < end {
+                h = fold_sort(h, arena, src, arena.sort_lists[i])
+                i += 1u64
+            }
+            fold_sort(h, arena, src, result)
+        },
+        .DeclareSort { symbol, arity } => {
+            let h: u64 = fold_text(mix(h0, 8u64), arena, src, symbol)
+            fold_text(h, arena, src, arity)
+        },
+        .DefineFun { sig, body } => {
+            let h: u64 = fold_function_dec(mix(h0, 9u64), arena, src, sig)
+            fold_term(h, arena, src, body)
+        },
+        .DefineFunRec { sig, body } => {
+            let h: u64 = fold_function_dec(mix(h0, 10u64), arena, src, sig)
+            fold_term(h, arena, src, body)
+        },
+        .DefineFunsRec { defs } => {
+            let h: u64 = mix(mix(h0, 11u64), defs.len.to_u64())
+            let i: u64 = defs.start.to_u64()
+            let end: u64 = i + defs.len.to_u64()
+            while i < end {
+                let def: smtlib2.FunctionDef = arena.function_defs[i]
+                h = fold_function_dec(h, arena, src, def.sig)
+                h = fold_term(h, arena, src, def.body)
+                i += 1u64
+            }
+            h
+        },
+        .DefineSort { symbol, params, sort } => {
+            let h: u64 = fold_text(mix(h0, 12u64), arena, src, symbol)
+            h = mix(h, params.len.to_u64())
+            let i: u64 = params.start.to_u64()
+            let end: u64 = i + params.len.to_u64()
+            while i < end {
+                h = fold_text(h, arena, src, arena.symbol_lists[i])
+                i += 1u64
+            }
+            fold_sort(h, arena, src, sort)
+        },
+        .Echo { message } => fold_text(mix(h0, 13u64), arena, src, message),
+        .Exit => mix(h0, 14u64),
+        .GetAssertions => mix(h0, 15u64),
+        .GetAssignment => mix(h0, 16u64),
+        .GetInfo { flag } => fold_text(mix(h0, 17u64), arena, src, flag),
+        .GetModel => mix(h0, 18u64),
+        .GetOption { keyword } => fold_text(mix(h0, 19u64), arena, src, keyword),
+        .GetProof => mix(h0, 20u64),
+        .GetUnsatAssumptions => mix(h0, 21u64),
+        .GetUnsatCore => mix(h0, 22u64),
+        .GetValue { terms } => {
+            let h: u64 = mix(mix(h0, 23u64), terms.len.to_u64())
+            let i: u64 = terms.start.to_u64()
+            let end: u64 = i + terms.len.to_u64()
+            while i < end {
+                h = fold_term(h, arena, src, arena.term_lists[i])
+                i += 1u64
+            }
+            h
+        },
+        .Pop { level } => fold_text(mix(h0, 24u64), arena, src, level),
+        .Push { level } => fold_text(mix(h0, 25u64), arena, src, level),
+        .Reset => mix(h0, 26u64),
+        .ResetAssertions => mix(h0, 27u64),
+        .SetInfo { keyword, value } => {
+            let h: u64 = fold_text(mix(h0, 28u64), arena, src, keyword)
+            fold_attr_value(h, arena, src, value)
+        },
+        .SetLogic { symbol } => fold_text(mix(h0, 29u64), arena, src, symbol),
+        .SetOption { keyword, value } => {
+            let h: u64 = fold_text(mix(h0, 30u64), arena, src, keyword)
+            fold_attr_value(h, arena, src, value)
+        },
+    }
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let stream: smtlib2.CommandStream = smtlib2.CommandStream.new(data)
+    let arena: smtlib2.AstArena = smtlib2.AstArena.with_capacity(256u64)
+    let h: u64 = FNV_OFFSET
+    let cmd_count: u64 = 0u64
+    loop {
+        let step: Result<Option<smtlib2.Command>, smtlib2.ParseError> = try stream.next_into(mut arena)
+        match step {
+            .Err(_) => return REJECTED,
+            .Ok(.None) => break,
+            .Ok(.Some(cmd)) => {
+                h = fold_command(h, arena, data, cmd)
+                cmd_count += 1u64
+            },
+        }
+    }
+    if cmd_count == 0u64 {
+        return REJECTED
+    }
+    mix(h, cmd_count)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let sample: Vec<u8> = std.bytes.of_str(
+        "(set-logic ALL)\n(set-info :source \"test \"\"quoted\"\"\")\n(set-info :flag)\n(declare-const x (_ BitVec 32))\n(declare-datatype Opt ((None) (Some (val Int))))\n(define-fun f ((a Int)) Int (+ a 1))\n(assert (let ((z (bvadd x #x1Ae))) (! (= ((_ extract 7 0) z) #b10110011) :named c0 :pattern ((f a)))))\n(assert (forall ((y Real)) (>= y 1.25)))\n(check-sat-assuming (p1 (not p2)))\n(check-sat)\n(exit)\n"
+    )
+    let cs: u64 = one_call(sample.view_of())
+    assert cs != REJECTED
+    assert run_kernel(sample.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call(std.bytes.of_str("(assert (+ 1").view_of()) == REJECTED
+}

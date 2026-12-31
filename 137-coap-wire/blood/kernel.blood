@@ -1,0 +1,194 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { coap_wire.CoapError } {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        fail coap_wire.CoapError.TruncatedHeader { len: 0u64, needed: 2u64 }
+    }
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    let scratch: [u8; 1280] = [0u8; 1280]
+
+    while pos < n {
+        if n - pos < 2u64 {
+            fail coap_wire.CoapError.TruncatedHeader { len: n - pos, needed: 2u64 }
+        }
+        let pkt_len: u64 = std.bytes.load_u16_be(data, pos).to_u64()
+        pos += 2u64
+        if pkt_len == 0u64 || n - pos < pkt_len {
+            fail coap_wire.CoapError.TruncatedHeader { len: n - pos, needed: pkt_len }
+        }
+        let pkt_bytes: [u8] = data[pos..pos + pkt_len]
+        pos += pkt_len
+
+        let view: coap_wire.PacketView = coap_wire.PacketView.parse(pkt_bytes)?
+        h = mix(h, view.header.version.to_u64())
+        h = mix(h, view.header.msg_type.to_u8().to_u64())
+        h = mix(h, view.header.code.raw.to_u64())
+        h = mix(h, view.header.message_id.to_u64())
+
+        let tok: [u8] = view.token()
+        h = mix(h, tok.len())
+        h = fold_bytes(h, tok)
+
+        let opt_count: u64 = 0u64
+        let it: coap_wire.OptionIter = view.options()
+        loop {
+            match it.next()? {
+                .Some(ov) => {
+                    opt_count += 1u64
+                    h = mix(h, ov.number.to_u64())
+                    h = mix(h, ov.value.len())
+                    h = fold_bytes(h, ov.value)
+                },
+                .None => break,
+            }
+        }
+        h = mix(h, opt_count)
+
+        let pay: [u8] = view.payload()
+        h = mix(h, pay.len())
+        h = fold_bytes(h, pay)
+
+        if (count & 3u64) == 0u64 {
+            let out_len: u64 = coap_wire.reencode_view_into_slice(view, mut scratch)?
+            h = mix(h, out_len)
+            h = fold_bytes(h, scratch[0u64..out_len])
+        }
+        count += 1u64
+    }
+
+    if count == 0u64 {
+        fail coap_wire.CoapError.TruncatedHeader { len: 0u64, needed: 2u64 }
+    }
+    mix(h, count)
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        coap_wire.CoapError.TruncatedHeader { .. }
+        | coap_wire.CoapError.UnsupportedVersion { .. }
+        | coap_wire.CoapError.InvalidTokenLength { .. }
+        | coap_wire.CoapError.TruncatedToken { .. }
+        | coap_wire.CoapError.ReservedOptionDelta { .. }
+        | coap_wire.CoapError.ReservedOptionLength { .. }
+        | coap_wire.CoapError.OptionDeltaOverflow { .. }
+        | coap_wire.CoapError.OptionLengthOverflow { .. }
+        | coap_wire.CoapError.TruncatedOption { .. }
+        | coap_wire.CoapError.EmptyPayloadAfterMarker { .. }
+        | coap_wire.CoapError.PacketTooLarge { .. }
+        | coap_wire.CoapError.OptionOrderViolation { .. }
+        | coap_wire.CoapError.OptionValueTooLong { .. }
+        | coap_wire.CoapError.InvalidUintLength { .. }
+        | coap_wire.CoapError.InvalidBlockSzx { .. }
+        | coap_wire.CoapError.InvalidBlockSize { .. }
+        | coap_wire.CoapError.InvalidBlockNum { .. }
+        | coap_wire.CoapError.InvalidObserveValue { .. }
+        | coap_wire.CoapError.InvalidContentFormat { .. }
+        | coap_wire.CoapError.InvalidCodeFormat
+        | coap_wire.CoapError.InvalidUtf8 { .. }
+        | coap_wire.CoapError.InvalidTcpFrame { .. }
+        | coap_wire.CoapError.InvalidLinkFormat { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_one_call_zero_alloc(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_and_zero_alloc" {
+    // Build a 5-packet u16_be framed CoAP sample covering POST, GET, 2.05, Empty ACK, and delta 13/14
+    let p0: coap_wire.Packet = coap_wire.Packet.new(.Confirmable, coap_wire.MessageCode.post(), 0x1001u16)
+    p0.set_token([0x11u8, 0x22u8, 0x33u8, 0x44u8])?
+    p0.add_option_str(.UriHost, "iot.local")
+    p0.set_uri_path("/api/v1/temp")
+    p0.set_content_format(.ApplicationJson)
+    p0.add_option_uint(.NoResponse, 26u32)
+    p0.set_payload_bytes("{\"t\":23.5}")
+    let w0: Vec<u8> = coap_wire.encode_packet(p0)?
+
+    let p1: coap_wire.Packet = coap_wire.Packet.new(.Confirmable, coap_wire.MessageCode.get(), 0x1002u16)
+    p1.set_token([0xAAu8, 0xBBu8])?
+    p1.set_observe(0u32)?
+    p1.set_uri_path("/sensors/temp")
+    p1.set_block2(coap_wire.BlockValue.new(2u32, false, 4u8)?)
+    p1.add_option_bytes(.RequestTag, [0xDEu8, 0xADu8])
+    let w1: Vec<u8> = coap_wire.encode_packet(p1)?
+
+    let p2: coap_wire.Packet = coap_wire.Packet.new(.Acknowledgement, coap_wire.MessageCode.content(), 0x1002u16)
+    p2.set_token([0xAAu8, 0xBBu8])?
+    p2.add_option_bytes(.ETag, [0x01u8, 0x02u8, 0x03u8])
+    p2.set_observe(512u32)?
+    p2.set_content_format(.ApplicationCbor)
+    p2.add_option_str(.Unknown(600u16), "trace-2")
+    p2.set_payload_bytes([0xA1u8, 0x61u8, 0x76u8, 0x18u8, 0x19u8])
+    let w2: Vec<u8> = coap_wire.encode_packet(p2)?
+
+    let p3: coap_wire.Packet = coap_wire.Packet.new(.Acknowledgement, coap_wire.MessageCode.empty(), 0x1003u16)
+    let w3: Vec<u8> = coap_wire.encode_packet(p3)?
+
+    let p4: coap_wire.Packet = coap_wire.Packet.new(.NonConfirmable, coap_wire.MessageCode.put(), 0x1004u16)
+    p4.set_token([0xFEu8])?
+    p4.add_option_bytes(.IfNoneMatch, [])
+    p4.set_block1(coap_wire.BlockValue.new(0u32, true, 5u8)?)
+    p4.set_payload_bytes("chunk-0")
+    let w4: Vec<u8> = coap_wire.encode_packet(p4)?
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_u16_be(w0.len().to_u16())
+    stream.push_bytes(w0.view_of())
+    stream.push_u16_be(w1.len().to_u16())
+    stream.push_bytes(w1.view_of())
+    stream.push_u16_be(w2.len().to_u16())
+    stream.push_bytes(w2.view_of())
+    stream.push_u16_be(w3.len().to_u16())
+    stream.push_bytes(w3.view_of())
+    stream.push_u16_be(w4.len().to_u16())
+    stream.push_bytes(w4.view_of())
+
+    let cs: u64 = run_one_call_zero_alloc(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

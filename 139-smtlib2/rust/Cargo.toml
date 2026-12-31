@@ -1,0 +1,25 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official Meta / Facebook SMT-LIB 2.6 parser crate (MIT OR Apache-2.0, 0.6.1 has no feature flags).
+# Note: smt2parser 0.6.1 unconditionally depends on `rand = "0.8.0"` (default features -> getrandom 0.2),
+# which has no freestanding wasm32-unknown-unknown backend without JS host imports.
+smt2parser = "0.6.1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

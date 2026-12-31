@@ -1,0 +1,426 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_ipv6(h0: u64, ip: netflow_ipfix.Ipv6Addr) -> u64 {
+    let b: [u8; 16] = ip.to_bytes()
+    fold_bytes(h0, b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_mac(h0: u64, m: netflow_ipfix.MacAddr) -> u64 {
+    let b: [u8; 6] = m.to_bytes()
+    fold_bytes(h0, b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_field_view(h0: u64, field_id: u16, v: netflow_ipfix.FieldValueView) -> u64 {
+    let h: u64 = mix(h0, field_id.to_u64())
+    match v {
+        .U8(n) => mix(h, n.to_u64()),
+        .U16(n) => mix(h, n.to_u64()),
+        .U32(n) => mix(h, n.to_u64()),
+        .U64(n) => mix(h, n),
+        .Ipv4(ip) => mix(h, ip.to_u32().to_u64()),
+        .Ipv6(ip) => fold_ipv6(h, ip),
+        .Mac(m) => fold_mac(h, m),
+        .Bytes(s) => fold_bytes(h, s),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn process_v5(pkt: [u8], h0: u64) -> (u64, u64) fails { netflow_ipfix.NetflowError } {
+    let it: netflow_ipfix.V5FlowIter = netflow_ipfix.V5FlowIter.new(pkt)?
+    if it.packet_len() != pkt.len() {
+        fail .InvalidHeader { reason: "trailing bytes in v5 frame" }
+    }
+    let hdr: netflow_ipfix.V5Header = it.header()
+    let h: u64 = mix(h0, 5u64)
+    h = mix(h, hdr.count.to_u64())
+    h = mix(h, hdr.sys_uptime.to_u64())
+    h = mix(h, hdr.unix_secs.to_u64())
+    h = mix(h, hdr.unix_nsecs.to_u64())
+    h = mix(h, hdr.flow_sequence.to_u64())
+    h = mix(h, hdr.engine_type.to_u64())
+    h = mix(h, hdr.engine_id.to_u64())
+    h = mix(h, hdr.sampling_interval.to_u64())
+
+    let flows: u64 = 0u64
+    while true {
+        let .Some(f) = it.next() else { break }
+        h = mix(h, f.src_addr.to_u32().to_u64())
+        h = mix(h, f.dst_addr.to_u32().to_u64())
+        h = mix(h, f.next_hop.to_u32().to_u64())
+        h = mix(h, f.input.to_u64())
+        h = mix(h, f.output.to_u64())
+        h = mix(h, f.d_pkts.to_u64())
+        h = mix(h, f.d_octets.to_u64())
+        h = mix(h, f.first.to_u64())
+        h = mix(h, f.last.to_u64())
+        h = mix(h, f.src_port.to_u64())
+        h = mix(h, f.dst_port.to_u64())
+        h = mix(h, f.tcp_flags.to_u64())
+        h = mix(h, f.protocol.to_u64())
+        h = mix(h, f.tos.to_u64())
+        h = mix(h, f.src_as.to_u64())
+        h = mix(h, f.dst_as.to_u64())
+        h = mix(h, f.src_mask.to_u64())
+        h = mix(h, f.dst_mask.to_u64())
+        flows += 1u64
+    }
+    (h, flows)
+}
+
+@overflow(wrap)
+priv fn process_v9(
+    mut parser: netflow_ipfix.NetflowParser,
+    pkt: [u8],
+    h0: u64,
+) -> (u64, u64) fails { netflow_ipfix.NetflowError } {
+    let it: netflow_ipfix.V9FlowSetIter = netflow_ipfix.V9FlowSetIter.new(pkt, parser.limits.max_sets_per_packet)?
+    let hdr: netflow_ipfix.V9Header = it.header()
+    let h: u64 = mix(h0, 9u64)
+    h = mix(h, hdr.count.to_u64())
+    h = mix(h, hdr.sys_uptime.to_u64())
+    h = mix(h, hdr.unix_secs.to_u64())
+    h = mix(h, hdr.sequence_number.to_u64())
+    h = mix(h, hdr.source_id.to_u64())
+
+    let flows: u64 = 0u64
+    while true {
+        let .Some(fs) = it.next()? else { break }
+        if fs.flowset_id == netflow_ipfix.V9_TEMPLATE_FLOWSET_ID {
+            let _ = parser.ingest_v9_templates(fs.body, hdr.source_id)?
+            h = mix(h, 0u64)
+        } else if fs.flowset_id >= netflow_ipfix.MIN_TEMPLATE_ID {
+            let .Some(slot) = parser.v9_cache.lookup_data_slot(hdr.source_id, fs.flowset_id) else {
+                fail .UnknownTemplate { domain_id: hdr.source_id, template_id: fs.flowset_id }
+            }
+            h = mix(h, fs.flowset_id.to_u64())
+            let compiled: [netflow_ipfix.CompiledField] = parser.v9_cache.compiled_at(slot)
+            let rec_len: u64 = parser.v9_cache.record_length_at(slot)
+            let fc: u64 = compiled.len()
+            let body: [u8] = fs.body
+            let body_len: u64 = body.len()
+            let pos: u64 = 0u64
+            while body_len - pos >= rec_len {
+                let off: u64 = pos
+                let f_idx: u64 = 0u64
+                while f_idx < fc {
+                    let cf: netflow_ipfix.CompiledField = compiled[f_idx]
+                    let fl: u64 = cf.field_length.to_u64()
+                    let val: netflow_ipfix.FieldValueView =
+                        netflow_ipfix.decode_field_view_by_type(cf.data_type, body[off..off + fl])
+                    h = fold_field_view(h, cf.field_id, val)
+                    off += fl
+                    f_idx += 1u64
+                }
+                pos += rec_len
+                flows += 1u64
+            }
+        } else {
+            fail .InvalidSetLength { set_id: fs.flowset_id, length: fs.length, offset: 0u64 }
+        }
+    }
+    (h, flows)
+}
+
+@overflow(wrap)
+priv fn process_ipfix(
+    mut parser: netflow_ipfix.NetflowParser,
+    pkt: [u8],
+    h0: u64,
+) -> (u64, u64) fails { netflow_ipfix.NetflowError } {
+    let it: netflow_ipfix.IpfixSetIter = netflow_ipfix.IpfixSetIter.new(pkt, parser.limits.max_sets_per_packet)?
+    if it.packet_len() != pkt.len() {
+        fail .InvalidHeader { reason: "trailing bytes in IPFIX frame" }
+    }
+    let hdr: netflow_ipfix.IpfixHeader = it.header()
+    let h: u64 = mix(h0, 10u64)
+    h = mix(h, hdr.length.to_u64())
+    h = mix(h, hdr.export_time.to_u64())
+    h = mix(h, hdr.sequence_number.to_u64())
+    h = mix(h, hdr.observation_domain_id.to_u64())
+
+    let flows: u64 = 0u64
+    while true {
+        let .Some(s) = it.next()? else { break }
+        if s.set_id == netflow_ipfix.IPFIX_TEMPLATE_SET_ID {
+            let _ = parser.ingest_ipfix_templates(s.body, hdr.observation_domain_id)?
+            h = mix(h, 2u64)
+        } else if s.set_id >= netflow_ipfix.MIN_TEMPLATE_ID {
+            let .Some(slot) = parser.ipfix_cache.lookup_data_slot(hdr.observation_domain_id, s.set_id) else {
+                fail .UnknownTemplate { domain_id: hdr.observation_domain_id, template_id: s.set_id }
+            }
+            h = mix(h, s.set_id.to_u64())
+            let compiled: [netflow_ipfix.CompiledField] = parser.ipfix_cache.compiled_at(slot)
+            let has_vl: bool = parser.ipfix_cache.has_varlen_at(slot)
+            let min_len: u64 = parser.ipfix_cache.min_record_length_at(slot)
+            let fc: u64 = compiled.len()
+            let body: [u8] = s.body
+            let body_len: u64 = body.len()
+            let pos: u64 = 0u64
+            if !has_vl {
+                while body_len - pos >= min_len {
+                    let off: u64 = pos
+                    let f_idx: u64 = 0u64
+                    while f_idx < fc {
+                        let cf: netflow_ipfix.CompiledField = compiled[f_idx]
+                        let fl: u64 = cf.field_length.to_u64()
+                        let val: netflow_ipfix.FieldValueView =
+                            netflow_ipfix.decode_field_view_by_type(cf.data_type, body[off..off + fl])
+                        h = fold_field_view(h, cf.field_id, val)
+                        off += fl
+                        f_idx += 1u64
+                    }
+                    pos += min_len
+                    flows += 1u64
+                }
+            } else {
+                while body_len - pos >= min_len {
+                    let f_idx: u64 = 0u64
+                    while f_idx < fc {
+                        let cf: netflow_ipfix.CompiledField = compiled[f_idx]
+                        let fl: u64 = if cf.is_varlen {
+                            let (vlen, next_pos) = netflow_ipfix.decode_varlen(body, pos)?
+                            pos = next_pos
+                            vlen
+                        } else {
+                            cf.field_length.to_u64()
+                        }
+                        if body_len - pos < fl {
+                            fail .UnexpectedEof { offset: pos, needed: fl }
+                        }
+                        let val: netflow_ipfix.FieldValueView =
+                            netflow_ipfix.decode_field_view_by_type(cf.data_type, body[pos..pos + fl])
+                        h = fold_field_view(h, cf.field_id, val)
+                        pos += fl
+                        f_idx += 1u64
+                    }
+                    flows += 1u64
+                }
+            }
+        } else {
+            fail .InvalidSetLength { set_id: s.set_id, length: s.length, offset: 0u64 }
+        }
+    }
+    (h, flows)
+}
+
+@overflow(wrap)
+priv fn run_stream(data: [u8]) -> u64 fails { netflow_ipfix.NetflowError } {
+    let n: u64 = data.len()
+    if n < 2u64 {
+        fail .UnexpectedEof { offset: 0u64, needed: 2u64 }
+    }
+    let parser: netflow_ipfix.NetflowParser = netflow_ipfix.NetflowParser.new()
+    let h: u64 = FNV_OFFSET
+    let pos: u64 = 0u64
+    let pkt_count: u64 = 0u64
+    let total_flows: u64 = 0u64
+
+    while pos < n {
+        if n - pos < 2u64 {
+            fail .UnexpectedEof { offset: pos, needed: 2u64 }
+        }
+        let pkt_len: u64 = std.bytes.load_u16_be(data, pos).to_u64()
+        pos += 2u64
+        if pkt_len < 2u64 || n - pos < pkt_len {
+            fail .UnexpectedEof { offset: pos, needed: pkt_len }
+        }
+        let pkt: [u8] = data[pos..pos + pkt_len]
+        pos += pkt_len
+
+        let ver: u16 = netflow_ipfix.peek_version(pkt)?
+        if ver == netflow_ipfix.VERSION_V5 {
+            let (nh, nf) = process_v5(pkt, h)?
+            h = nh
+            total_flows += nf
+        } else if ver == netflow_ipfix.VERSION_V9 {
+            let (nh, nf) = process_v9(mut parser, pkt, h)?
+            h = nh
+            total_flows += nf
+        } else if ver == netflow_ipfix.VERSION_IPFIX {
+            let (nh, nf) = process_ipfix(mut parser, pkt, h)?
+            h = nh
+            total_flows += nf
+        } else {
+            fail .UnsupportedVersion { version: ver, offset: pos - pkt_len }
+        }
+        pkt_count += 1u64
+    }
+
+    if pkt_count == 0u64 {
+        fail .InvalidHeader { reason: "empty stream" }
+    }
+    h = mix(h, pkt_count)
+    h = mix(h, total_flows)
+    h
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    try {
+        run_stream(data)?
+    } catch {
+        netflow_ipfix.NetflowError.UnexpectedEof { .. }
+        | netflow_ipfix.NetflowError.UnsupportedVersion { .. }
+        | netflow_ipfix.NetflowError.InvalidHeader { .. }
+        | netflow_ipfix.NetflowError.InvalidFlowCount { .. }
+        | netflow_ipfix.NetflowError.InvalidSetLength { .. }
+        | netflow_ipfix.NetflowError.InvalidTemplate { .. }
+        | netflow_ipfix.NetflowError.InvalidVarLen { .. }
+        | netflow_ipfix.NetflowError.UnknownTemplate { .. }
+        | netflow_ipfix.NetflowError.LimitExceeded { .. }
+        | netflow_ipfix.NetflowError.EncodingError { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+test "bench_kernel_smoke_v5_v9_ipfix" {
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    // 1. V5 packet (1 flow)
+    let v5_pkt: netflow_ipfix.V5Packet = netflow_ipfix.V5Packet {
+        header: netflow_ipfix.V5Header {
+            version: netflow_ipfix.VERSION_V5,
+            count: 1u16,
+            sys_uptime: 1000u32,
+            unix_secs: 1_700_000_000u32,
+            unix_nsecs: 0u32,
+            flow_sequence: 1u32,
+            engine_type: 0u8,
+            engine_id: 0u8,
+            sampling_interval: 100u16,
+        },
+        flows: [
+            netflow_ipfix.V5Flow {
+                src_addr: netflow_ipfix.Ipv4Addr.new(10u8, 0u8, 0u8, 1u8),
+                dst_addr: netflow_ipfix.Ipv4Addr.new(10u8, 0u8, 0u8, 2u8),
+                next_hop: netflow_ipfix.Ipv4Addr.new(10u8, 0u8, 0u8, 254u8),
+                input: 1u16, output: 2u16, d_pkts: 10u32, d_octets: 1500u32,
+                first: 900u32, last: 999u32, src_port: 50000u16, dst_port: 443u16,
+                pad1: 0u8, tcp_flags: 0x18u8, protocol: 6u8, tos: 0u8,
+                src_as: 65001u16, dst_as: 13335u16, src_mask: 24u8, dst_mask: 24u8, pad2: 0u16,
+            },
+        ],
+    }
+    let w5: Vec<u8> = netflow_ipfix.encode_v5(v5_pkt)?
+    stream.push_u16_be(w5.len().to_u16())
+    stream.push_bytes(w5.view_of())
+
+    // 2. V9 template + data packet
+    let v9_tpl: netflow_ipfix.V9Template = netflow_ipfix.V9Template.new(256u16, [
+        netflow_ipfix.V9FieldSpec.new(1u16, 8u16),
+        netflow_ipfix.V9FieldSpec.new(8u16, 4u16),
+        netflow_ipfix.V9FieldSpec.new(4u16, 1u16),
+    ])
+    let v9_pkt: netflow_ipfix.V9Packet = netflow_ipfix.V9Packet {
+        header: netflow_ipfix.V9Header {
+            version: netflow_ipfix.VERSION_V9,
+            count: 2u16,
+            sys_uptime: 2000u32,
+            unix_secs: 1_700_000_001u32,
+            sequence_number: 1u32,
+            source_id: 1u32,
+        },
+        flowsets: [
+            .Template([v9_tpl]),
+            .Data {
+                template_id: 256u16,
+                records: [
+                    netflow_ipfix.V9DataRecord {
+                        fields: [
+                            netflow_ipfix.V9FieldEntry { field_type: 1u16, field_length: 8u16, ie: .InBytes, value: .U64(4096u64) },
+                            netflow_ipfix.V9FieldEntry { field_type: 8u16, field_length: 4u16, ie: .Ipv4SrcAddr, value: .Ipv4(netflow_ipfix.Ipv4Addr.new(192u8, 168u8, 1u8, 1u8)) },
+                            netflow_ipfix.V9FieldEntry { field_type: 4u16, field_length: 1u16, ie: .Protocol, value: .U8(6u8) },
+                        ],
+                    },
+                ],
+                padding_len: 0u16,
+            },
+        ],
+    }
+    let w9: Vec<u8> = netflow_ipfix.encode_v9(v9_pkt, true)?
+    stream.push_u16_be(w9.len().to_u16())
+    stream.push_bytes(w9.view_of())
+
+    // 3. IPFIX template + data packet
+    let ipfix_tpl: netflow_ipfix.IpfixTemplate = netflow_ipfix.IpfixTemplate.new(258u16, [
+        netflow_ipfix.IpfixFieldSpec.iana(1u16, 8u16),
+        netflow_ipfix.IpfixFieldSpec.iana(27u16, 16u16),
+        netflow_ipfix.IpfixFieldSpec.iana(6u16, 2u16),
+    ])
+    let ipfix_pkt: netflow_ipfix.IpfixPacket = netflow_ipfix.IpfixPacket {
+        header: netflow_ipfix.IpfixHeader {
+            version: netflow_ipfix.VERSION_IPFIX,
+            length: 0u16,
+            export_time: 1_700_000_002u32,
+            sequence_number: 1u32,
+            observation_domain_id: 100u32,
+        },
+        sets: [
+            .Template { templates: [ipfix_tpl], withdrawn_ids: [] },
+            .Data {
+                template_id: 258u16,
+                records: [
+                    netflow_ipfix.IpfixDataRecord {
+                        fields: [
+                            netflow_ipfix.IpfixFieldEntry { field_id: 1u16, enterprise_number: .None, field_length: 8u16, ie: .InBytes, value: .U64(8192u64) },
+                            netflow_ipfix.IpfixFieldEntry { field_id: 27u16, enterprise_number: .None, field_length: 16u16, ie: .Ipv6SrcAddr, value: .Ipv6(netflow_ipfix.Ipv6Addr.from_words(0x2001_0db8_0000_0001u64, 1u64)) },
+                            netflow_ipfix.IpfixFieldEntry { field_id: 6u16, enterprise_number: .None, field_length: 2u16, ie: .TcpFlags, value: .U16(0x0012u16) },
+                        ],
+                    },
+                ],
+                padding_len: 0u16,
+            },
+        ],
+    }
+    let w10: Vec<u8> = netflow_ipfix.encode_ipfix(ipfix_pkt, true)?
+    stream.push_u16_be(w10.len().to_u16())
+    stream.push_bytes(w10.view_of())
+
+    let cs: u64 = one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

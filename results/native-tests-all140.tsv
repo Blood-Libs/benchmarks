@@ -133,3 +133,9 @@ repo	exit_code	elapsed_s	summary
 132-snmp-ber	0	1.02	ok listed=0 picked=31 executed=31 passed=31 failed=0 skipped=0 refused=0
 133-ihex-srec	0	1.39	ok listed=0 picked=32 executed=32 passed=32 failed=0 skipped=0 refused=0
 134-stun-turn-wire	0	1.35	ok listed=0 picked=32 executed=32 passed=32 failed=0 skipped=0 refused=0
+135-can-dbc	0	0.83	ok listed=0 picked=32 executed=32 passed=32 failed=0 skipped=0 refused=0
+136-dhcp-wire	0	1.53	ok listed=0 picked=29 executed=29 passed=29 failed=0 skipped=0 refused=0
+137-coap-wire	0	1.13	ok listed=0 picked=30 executed=30 passed=30 failed=0 skipped=0 refused=0
+138-netflow-ipfix	0	1.22	ok listed=0 picked=31 executed=31 passed=31 failed=0 skipped=0 refused=0
+139-smtlib2	0	1.04	ok listed=0 picked=29 executed=29 passed=29 failed=0 skipped=0 refused=0
+140-vcd-waveform	0	1.62	ok listed=0 picked=33 executed=33 passed=33 failed=0 skipped=0 refused=0

@@ -150,6 +150,12 @@ const ALL_SLUGS = [
   '132-snmp-ber',
   '133-ihex-srec',
   '134-stun-turn-wire',
+  '135-can-dbc',
+  '136-dhcp-wire',
+  '137-coap-wire',
+  '138-netflow-ipfix',
+  '139-smtlib2',
+  '140-vcd-waveform',
 ];
 
 const P = 0x100000001b3n;

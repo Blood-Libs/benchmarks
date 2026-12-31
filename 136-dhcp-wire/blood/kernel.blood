@@ -1,0 +1,394 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_v4_packet(h0: u64, pkt: [u8]) -> u64 fails { dhcp_wire.DhcpError } {
+    let hdr: dhcp_wire.HeaderV4 = dhcp_wire.parse_header_v4(pkt)?
+    let h: u64 = h0
+    h = mix(h, hdr.op.to_u8().to_u64())
+    h = mix(h, hdr.htype.to_u8().to_u64())
+    h = mix(h, hdr.hlen.to_u64())
+    h = mix(h, hdr.hops.to_u64())
+    h = mix(h, hdr.xid.to_u64())
+    h = mix(h, hdr.secs.to_u64())
+    h = mix(h, hdr.flags.to_u16().to_u64())
+    h = mix(h, hdr.ciaddr.bits.to_u64())
+    h = mix(h, hdr.yiaddr.bits.to_u64())
+    h = mix(h, hdr.siaddr.bits.to_u64())
+    h = mix(h, hdr.giaddr.bits.to_u64())
+    let ch: [u8] = hdr.chaddr_view(pkt)
+    h = mix(h, ch.len())
+    h = fold_bytes(h, ch)
+
+    let it: dhcp_wire.OptionIterV4 = dhcp_wire.OptionIterV4.from_packet(pkt)?
+    let opt_count: u64 = 0u64
+    loop {
+        let .Some(opt) = it.next(pkt)? else { break }
+        h = mix(h, opt.code.to_u64())
+        match opt.code {
+            1u8 | 28u8 | 50u8 | 54u8 => {
+                let ip: dhcp_wire.Ipv4Addr = opt.as_ipv4(pkt)?
+                h = mix(h, ip.bits.to_u64())
+            },
+            3u8 | 6u8 | 42u8 => {
+                let iit: dhcp_wire.Ipv4ListIter = opt.as_ipv4_iter()?
+                h = mix(h, iit.count())
+                loop {
+                    let .Some(ip) = iit.next(pkt) else { break }
+                    h = mix(h, ip.bits.to_u64())
+                }
+            },
+            12u8 | 15u8 => {
+                opt.validate_utf8(pkt)?
+                let s: [u8] = opt.value(pkt)
+                h = mix(h, s.len())
+                h = fold_bytes(h, s)
+            },
+            51u8 | 58u8 | 59u8 => {
+                let v: u32 = opt.as_u32(pkt)?
+                h = mix(h, v.to_u64())
+            },
+            53u8 => {
+                let mt: dhcp_wire.MessageTypeV4 = opt.as_message_type(pkt)?
+                h = mix(h, mt.to_u8().to_u64())
+            },
+            55u8 | 60u8 | 61u8 => {
+                let b: [u8] = opt.value(pkt)
+                h = mix(h, b.len())
+                h = fold_bytes(h, b)
+            },
+            57u8 => {
+                let v: u16 = opt.as_u16(pkt)?
+                h = mix(h, v.to_u64())
+            },
+            82u8 => {
+                let sit: dhcp_wire.RelaySubOptIter = opt.as_relay_iter()
+                let sub_count: u64 = 0u64
+                loop {
+                    let .Some(sub) = sit.next(pkt)? else { break }
+                    h = mix(h, sub.code.to_u64())
+                    match sub.code {
+                        1u8 | 2u8 => {
+                            let sb: [u8] = sub.value(pkt)
+                            h = mix(h, sb.len())
+                            h = fold_bytes(h, sb)
+                        },
+                        5u8 => {
+                            let ip: dhcp_wire.Ipv4Addr = sub.as_ipv4(pkt)?
+                            h = mix(h, ip.bits.to_u64())
+                        },
+                        other => fail dhcp_wire.DhcpError.InvalidOptionLength { code: other.to_u16(), expected: 0u16, got: sub.val_len.to_u16() },
+                    }
+                    sub_count += 1u64
+                }
+                h = mix(h, sub_count)
+            },
+            other => fail dhcp_wire.DhcpError.InvalidOptionLength { code: other.to_u16(), expected: 0u16, got: opt.val_len.to_u16() },
+        }
+        opt_count += 1u64
+    }
+    mix(h, opt_count)
+}
+
+@overflow(wrap)
+priv fn fold_v6_packet(h0: u64, pkt: [u8]) -> u64 fails { dhcp_wire.DhcpError } {
+    let hdr: dhcp_wire.HeaderV6 = dhcp_wire.parse_header_v6(pkt)?
+    let h: u64 = h0
+    h = mix(h, hdr.msg_type.to_u8().to_u64())
+    h = mix(h, hdr.xid_u32().to_u64())
+
+    let it: dhcp_wire.OptionIterV6 = dhcp_wire.OptionIterV6.from_packet(pkt)?
+    let opt_count: u64 = 0u64
+    loop {
+        let .Some(opt) = it.next(pkt)? else { break }
+        h = mix(h, opt.code.to_u64())
+        match opt.code {
+            1u16 | 2u16 => {
+                let _ = opt.as_duid_view(pkt)?
+                let b: [u8] = opt.value(pkt)
+                h = mix(h, b.len())
+                h = fold_bytes(h, b)
+            },
+            3u16 => {
+                let ia: dhcp_wire.IaHeaderView = opt.as_ia_header_view(pkt)?
+                h = mix(h, ia.iaid.to_u64())
+                h = mix(h, ia.t1.to_u64())
+                h = mix(h, ia.t2.to_u64())
+                let sit: dhcp_wire.OptionIterV6 = ia.sub_options()
+                let scount: u64 = 0u64
+                loop {
+                    let .Some(sub) = sit.next(pkt)? else { break }
+                    h = mix(h, sub.code.to_u64())
+                    match sub.code {
+                        5u16 => {
+                            let av: dhcp_wire.IaAddrView = sub.as_ia_addr_view(pkt)?
+                            h = mix(h, av.addr.hi)
+                            h = mix(h, av.addr.lo)
+                            h = mix(h, av.preferred_lifetime.to_u64())
+                            h = mix(h, av.valid_lifetime.to_u64())
+                        },
+                        13u16 => {
+                            let sv: dhcp_wire.StatusCodeView = sub.as_status_code_view(pkt)?
+                            h = mix(h, sv.status.to_u16().to_u64())
+                            let mb: [u8] = sv.message_span.slice(pkt)
+                            h = mix(h, mb.len())
+                            h = fold_bytes(h, mb)
+                        },
+                        other => fail dhcp_wire.DhcpError.InvalidOptionLength { code: other, expected: 0u16, got: sub.val_len },
+                    }
+                    scount += 1u64
+                }
+                h = mix(h, scount)
+            },
+            6u16 => {
+                let oit: dhcp_wire.OroIter = opt.as_oro_iter()?
+                h = mix(h, oit.count())
+                loop {
+                    let .Some(c) = oit.next(pkt) else { break }
+                    h = mix(h, c.to_u64())
+                }
+            },
+            7u16 => {
+                let pref: u8 = opt.as_preference(pkt)?
+                h = mix(h, pref.to_u64())
+            },
+            8u16 => {
+                let et: u16 = opt.as_elapsed_time(pkt)?
+                h = mix(h, et.to_u64())
+            },
+            13u16 => {
+                let sv: dhcp_wire.StatusCodeView = opt.as_status_code_view(pkt)?
+                h = mix(h, sv.status.to_u16().to_u64())
+                let mb: [u8] = sv.message_span.slice(pkt)
+                h = mix(h, mb.len())
+                h = fold_bytes(h, mb)
+            },
+            14u16 => {
+                if opt.val_len != 0u16 {
+                    fail dhcp_wire.DhcpError.InvalidOptionLength { code: 14u16, expected: 0u16, got: opt.val_len }
+                }
+                h = mix(h, 1u64)
+            },
+            23u16 => {
+                let dit: dhcp_wire.Ipv6ListIter = opt.as_dns_servers_iter()?
+                h = mix(h, dit.count())
+                loop {
+                    let .Some(ip) = dit.next(pkt) else { break }
+                    h = mix(h, ip.hi)
+                    h = mix(h, ip.lo)
+                }
+            },
+            25u16 => {
+                let pd: dhcp_wire.IaHeaderView = opt.as_ia_header_view(pkt)?
+                h = mix(h, pd.iaid.to_u64())
+                h = mix(h, pd.t1.to_u64())
+                h = mix(h, pd.t2.to_u64())
+                let sit: dhcp_wire.OptionIterV6 = pd.sub_options()
+                let scount: u64 = 0u64
+                loop {
+                    let .Some(sub) = sit.next(pkt)? else { break }
+                    h = mix(h, sub.code.to_u64())
+                    match sub.code {
+                        13u16 => {
+                            let sv: dhcp_wire.StatusCodeView = sub.as_status_code_view(pkt)?
+                            h = mix(h, sv.status.to_u16().to_u64())
+                            let mb: [u8] = sv.message_span.slice(pkt)
+                            h = mix(h, mb.len())
+                            h = fold_bytes(h, mb)
+                        },
+                        26u16 => {
+                            let pv: dhcp_wire.IaPrefixView = sub.as_ia_prefix_view(pkt)?
+                            h = mix(h, pv.preferred_lifetime.to_u64())
+                            h = mix(h, pv.valid_lifetime.to_u64())
+                            h = mix(h, pv.prefix_len.to_u64())
+                            h = mix(h, pv.prefix.hi)
+                            h = mix(h, pv.prefix.lo)
+                        },
+                        other => fail dhcp_wire.DhcpError.InvalidOptionLength { code: other, expected: 0u16, got: sub.val_len },
+                    }
+                    scount += 1u64
+                }
+                h = mix(h, scount)
+            },
+            other => fail dhcp_wire.DhcpError.InvalidOptionLength { code: other, expected: 0u16, got: opt.val_len },
+        }
+        opt_count += 1u64
+    }
+    mix(h, opt_count)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { dhcp_wire.DhcpError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+
+    while pos < n {
+        if n - pos < 3u64 {
+            fail dhcp_wire.DhcpError.UnexpectedEof { offset: pos, needed: 3u64 }
+        }
+        let tag: u8 = data[pos]
+        let plen: u64 = std.bytes.load_u16_be(data, pos + 1u64).to_u64()
+        pos += 3u64
+        if plen == 0u64 || n - pos < plen {
+            fail dhcp_wire.DhcpError.UnexpectedEof { offset: pos, needed: plen }
+        }
+        let pkt: [u8] = data[pos..pos + plen]
+        pos += plen
+
+        h = mix(h, tag.to_u64())
+        h = mix(h, plen)
+        if tag == 4u8 {
+            h = fold_v4_packet(h, pkt)?
+        } else if tag == 6u8 {
+            h = fold_v6_packet(h, pkt)?
+        } else {
+            fail dhcp_wire.DhcpError.InvalidOpcode { raw: tag }
+        }
+        count += 1u64
+    }
+
+    if count == 0u64 {
+        fail dhcp_wire.DhcpError.UnexpectedEof { offset: 0u64, needed: 3u64 }
+    }
+    mix(h, count)
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        dhcp_wire.DhcpError.UnexpectedEof { .. }
+        | dhcp_wire.DhcpError.InvalidMagicCookie { .. }
+        | dhcp_wire.DhcpError.InvalidOpcode { .. }
+        | dhcp_wire.DhcpError.InvalidHlen { .. }
+        | dhcp_wire.DhcpError.InvalidOptionLength { .. }
+        | dhcp_wire.DhcpError.InvalidUtf8 { .. }
+        | dhcp_wire.DhcpError.InvalidBool { .. }
+        | dhcp_wire.DhcpError.InvalidPrefixLength { .. }
+        | dhcp_wire.DhcpError.InvalidDomainName { .. }
+        | dhcp_wire.DhcpError.InvalidRelayMessage { .. }
+        | dhcp_wire.DhcpError.DepthLimitExceeded { .. }
+        | dhcp_wire.DhcpError.OptionTooLarge { .. }
+        | dhcp_wire.DhcpError.FieldTooLarge { .. }
+        | dhcp_wire.DhcpError.InvalidDuid { .. }
+        | dhcp_wire.DhcpError.TrailingBytes { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call_proof(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_and_zero_alloc" {
+    // Build a 2-packet framed stream (1 DHCPv4 Offer + 1 DHCPv6 Reply)
+    let m4: dhcp_wire.MessageV4 = dhcp_wire.MessageV4.new(.BootReply, 0x1234_5678u32)
+    m4.hlen = 6u8
+    m4.chaddr = [0x02u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    m4.yiaddr = dhcp_wire.Ipv4Addr.from_octets(10u8, 10u8, 0u8, 42u8)
+    m4.opts = [
+        .SubnetMask(dhcp_wire.Ipv4Addr.from_octets(255u8, 255u8, 255u8, 0u8)),
+        .Router([dhcp_wire.Ipv4Addr.from_octets(10u8, 10u8, 0u8, 1u8)]),
+        .DomainNameServer([dhcp_wire.Ipv4Addr.from_octets(1u8, 1u8, 1u8, 1u8)]),
+        .Hostname("smoke-v4"),
+        .DomainName("corp.lan"),
+        .AddressLeaseTime(3600u32),
+        .MessageType(.Offer),
+        .ServerIdentifier(dhcp_wire.Ipv4Addr.from_octets(10u8, 10u8, 0u8, 1u8)),
+        .RelayAgentInformation([
+            .CircuitId([1u8, 2u8, 3u8]),
+            .RemoteId([4u8, 5u8]),
+            .LinkSelection(dhcp_wire.Ipv4Addr.from_octets(10u8, 10u8, 0u8, 0u8)),
+        ]),
+    ]
+    let p4: Vec<u8> = dhcp_wire.encode_v4(m4)?
+
+    let m6: dhcp_wire.MessageV6 = dhcp_wire.MessageV6.new(.Reply, [0x10u8, 0x20u8, 0x30u8])
+    m6.opts = [
+        .ClientId(dhcp_wire.Duid.Llt { hw_type: 1u16, time: 100u32, link_layer: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8] }.to_bytes()),
+        .ServerId(dhcp_wire.Duid.En { enterprise_num: 32473u32, id: [7u8, 8u8] }.to_bytes()),
+        .IaNa(dhcp_wire.IaNa {
+            iaid: 1u32,
+            t1: 600u32,
+            t2: 1200u32,
+            opts: [
+                .IaAddr(dhcp_wire.IaAddr {
+                    addr: dhcp_wire.Ipv6Addr.from_segments(0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16),
+                    preferred_lifetime: 1800u32,
+                    valid_lifetime: 3600u32,
+                    opts: [],
+                }),
+                .StatusCode(dhcp_wire.StatusCodeV6 { status: .Success, message: "ok" }),
+            ],
+        }),
+        .Preference(255u8),
+        .RapidCommit,
+        .DnsServers([dhcp_wire.Ipv6Addr.from_segments(0x2606u16, 0x4700u16, 0x4700u16, 0u16, 0u16, 0u16, 0u16, 0x1111u16)]),
+        .IaPd(dhcp_wire.IaPd {
+            iaid: 2u32,
+            t1: 300u32,
+            t2: 600u32,
+            opts: [
+                .StatusCode(dhcp_wire.StatusCodeV6 { status: .Success, message: "pd" }),
+                .IaPrefix(dhcp_wire.IaPrefix {
+                    preferred_lifetime: 900u32,
+                    valid_lifetime: 1800u32,
+                    prefix_len: 56u8,
+                    prefix: dhcp_wire.Ipv6Addr.from_segments(0x2001u16, 0x0DB8u16, 0x8000u16, 0u16, 0u16, 0u16, 0u16, 0u16),
+                    opts: [],
+                }),
+            ],
+        }),
+    ]
+    let p6: Vec<u8> = dhcp_wire.encode_v6(m6)?
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_byte(4u8)
+    stream.push_u16_be(p4.len().to_u16())
+    stream.push_bytes(p4.view_of())
+    stream.push_byte(6u8)
+    stream.push_u16_be(p6.len().to_u16())
+    stream.push_bytes(p6.view_of())
+
+    let cs: u64 = zero_alloc_one_call_proof(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

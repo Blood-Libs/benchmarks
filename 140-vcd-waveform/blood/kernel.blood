@@ -1,0 +1,224 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_scope_items(h0: u64, items: [vcd_waveform.ScopeItem], mut var_count: u64) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = items.len()
+    while i < n {
+        match items[i] {
+            .Scope(sc) => {
+                let idb: [u8] = sc.identifier
+                h = mix(h, 1u64)
+                h = mix(h, idb.len())
+                h = fold_bytes(h, idb)
+                h = fold_scope_items(h, sc.items.view_of(), mut var_count)
+            },
+            .Var(v) => {
+                var_count += 1u64
+                let refb: [u8] = v.reference
+                h = mix(h, 2u64)
+                h = mix(h, v.code.to_u64())
+                h = mix(h, v.size.to_u64())
+                h = mix(h, refb.len())
+                h = fold_bytes(h, refb)
+            },
+            .Comment(c) => {
+                let cb: [u8] = c
+                h = mix(h, 3u64)
+                h = mix(h, cb.len())
+            },
+        }
+        i += 1u64
+    }
+    h
+}
+
+@inline
+@overflow(wrap)
+priv fn fold_body_stream(mut p: vcd_waveform.Parser, h0: u64) -> u64 fails { vcd_waveform.VcdError } {
+    let h: u64 = h0
+    let cmd_count: u64 = 0u64
+    loop {
+        let .Some(cmd) = p.next_command()? else { break }
+        match cmd {
+            .Timestamp(ts) => {
+                h = mix(h, 10u64)
+                h = mix(h, ts)
+            },
+            .ChangeScalar(id, val) => {
+                h = mix(h, 11u64)
+                h = mix(h, id.to_u64())
+                h = mix(h, val.to_u8().to_u64())
+            },
+            .ChangeVector(id, bits) => {
+                h = mix(h, 12u64)
+                h = mix(h, id.to_u64())
+                let blen: u64 = bits.len()
+                h = mix(h, blen)
+                let i: u64 = 0u64
+                while i < blen {
+                    h = (h ^ vcd_waveform.decode_value_byte(bits[i]).to_u64()) * FNV_PRIME
+                    i += 1u64
+                }
+            },
+            .ChangeReal(id, val) => {
+                h = mix(h, 13u64)
+                h = mix(h, id.to_u64())
+                h = mix(h, val.to_bits())
+            },
+            .ChangeString(id, s) => {
+                h = mix(h, 14u64)
+                h = mix(h, id.to_u64())
+                h = mix(h, s.len())
+                h = fold_bytes(h, s)
+            },
+            .Begin(sc) => {
+                let tag: u64 = sc.to_u8().to_u64()
+                if tag > 3u64 {
+                    fail vcd_waveform.VcdError.new(.UnknownCommand)
+                }
+                h = mix(h, 15u64)
+                h = mix(h, tag)
+            },
+            .End(sc) => {
+                let tag: u64 = sc.to_u8().to_u64()
+                if tag > 3u64 {
+                    fail vcd_waveform.VcdError.new(.UnknownCommand)
+                }
+                h = mix(h, 16u64)
+                h = mix(h, tag)
+            },
+            .Comment(c) => {
+                h = mix(h, 17u64)
+                h = mix(h, c.len())
+            },
+            _ => fail vcd_waveform.VcdError.new(.UnexpectedHeaderCommand),
+        }
+        cmd_count += 1u64
+    }
+    if cmd_count == 0u64 {
+        fail vcd_waveform.VcdError.new(.UnexpectedEof)
+    }
+    mix(h, cmd_count)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { vcd_waveform.VcdError } {
+    let p: vcd_waveform.Parser = vcd_waveform.Parser.new(data)
+    let header: vcd_waveform.Header = p.parse_header()?
+
+    let h: u64 = FNV_OFFSET
+    match header.timescale {
+        .Some(ts) => {
+            h = mix(h, 1u64)
+            h = mix(h, ts.magnitude.to_u64())
+            h = mix(h, ts.unit.to_u8().to_u64())
+        },
+        .None => h = mix(h, 0u64),
+    }
+
+    let var_count: u64 = 0u64
+    h = fold_scope_items(h, header.items.view_of(), mut var_count)
+    if var_count == 0u64 {
+        fail vcd_waveform.VcdError.new(.UnexpectedEof)
+    }
+    h = mix(h, var_count)
+
+    fold_body_stream(mut p, h)?
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        vcd_waveform.VcdError { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fold_body_zero_alloc(body: [u8]) -> u64 fails { vcd_waveform.VcdError } {
+    let p: vcd_waveform.Parser = vcd_waveform.Parser.new(body)
+    fold_body_stream(mut p, FNV_OFFSET)?
+}
+
+test "bench_kernel_smoke_and_zero_alloc_stream" {
+    let w: vcd_waveform.VcdWriter = vcd_waveform.VcdWriter.with_capacity(512u64)
+    w.date("2026-12-31")
+    w.version("vcd_waveform 0.1.0")
+    w.timescale(1u32, .NS)
+    w.add_module("tb")
+    let clk: vcd_waveform.IdCode = w.add_wire(1u32, "clk")
+    let bus: vcd_waveform.IdCode = w.add_var(.Reg, 8u32, "bus", .Some(.Range(7i32, 0i32)))
+    let flt: vcd_waveform.IdCode = w.add_var(.Real, 64u32, "flt", .None)
+    let st: vcd_waveform.IdCode = w.add_var(.String, 0u32, "state", .None)
+    w.upscope()?
+    w.enddefinitions()?
+
+    let body_start: u64 = w.len()
+    w.begin(.Dumpvars)
+    w.change_scalar(clk, .V0)
+    w.change_vector(bus, [.X, .X, .V0, .V1])
+    w.change_real(flt, 1.5)
+    w.change_string(st, "BOOT")
+    w.end()
+    w.timestamp(50u64)
+    w.change_scalar(clk, .V1)
+    w.change_vector_u64(bus, 0xA5u64, 8u32)
+    w.change_real(flt, -0.25)
+    w.change_string(st, "RUN")
+    w.comment("checkpoint")
+    w.begin(.Dumpoff)
+    w.change_scalar(clk, .X)
+    w.end()
+    w.timestamp(100u64)
+    w.begin(.Dumpon)
+    w.change_scalar(clk, .V0)
+    w.end()
+
+    let full: [u8] = w.as_bytes()
+    let cs: u64 = one_call(full)
+    assert cs != REJECTED
+    assert run_kernel(full, 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+
+    // Zero-alloc proof on the full value-change streaming loop
+    let body_cs: u64 = fold_body_zero_alloc(full[body_start..full.len()])?
+    assert body_cs != REJECTED
+}
