@@ -276,6 +276,16 @@ const ALL_SLUGS = [
   '258-ublox-ubx',
   '259-edid-display',
   '260-someip-wire',
+  '261-fb2-ebook',
+  '262-alpm-pkg',
+  '263-mt940-swift',
+  '264-musicxml',
+  '265-ipnet-cidr',
+  '266-humantime',
+  '267-borsh-codec',
+  '268-http-range',
+  '269-bytesize',
+  '270-scale-codec',
 ];
 
 const P = 0x100000001b3n;

@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official Borsh 1.0 Rust codec (`near/borsh-rs`, MIT OR Apache-2.0, 309M+ downloads).
+# `default-features = false, features = ["derive"]` enables `#![no_std]` + `alloc` +
+# `borsh::nostd_io` (`Read` for `&[u8]`, `Write` for `Vec<u8>`), compiling cleanly to
+# both Linux x86_64 and freestanding `wasm32-unknown-unknown` with 0 host imports.
+borsh = { version = "1.9.0", default-features = false, features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

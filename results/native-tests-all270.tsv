@@ -259,3 +259,13 @@ repo	exit_code	elapsed_s	summary
 258-ublox-ubx	0	1.33	ok listed=0 picked=54 executed=54 passed=54 failed=0 skipped=0 refused=0
 259-edid-display	0	1.06	ok listed=0 picked=52 executed=52 passed=52 failed=0 skipped=0 refused=0
 260-someip-wire	0	0.99	ok listed=0 picked=48 executed=48 passed=48 failed=0 skipped=0 refused=0
+261-fb2-ebook	0	1.31	ok listed=0 picked=54 executed=54 passed=54 failed=0 skipped=0 refused=0 
+262-alpm-pkg	0	1.03	ok listed=0 picked=52 executed=52 passed=52 failed=0 skipped=0 refused=0 
+263-mt940-swift	0	1.51	ok listed=0 picked=50 executed=50 passed=50 failed=0 skipped=0 refused=0 
+264-musicxml	0	1.32	ok listed=0 picked=59 executed=59 passed=59 failed=0 skipped=0 refused=0 
+265-ipnet-cidr	0	1.02	ok listed=0 picked=55 executed=55 passed=55 failed=0 skipped=0 refused=0 
+266-humantime	0	0.91	ok listed=0 picked=53 executed=53 passed=53 failed=0 skipped=0 refused=0 
+267-borsh-codec	0	1.13	ok listed=0 picked=52 executed=52 passed=52 failed=0 skipped=0 refused=0 
+268-http-range	0	1.03	ok listed=0 picked=58 executed=58 passed=58 failed=0 skipped=0 refused=0 
+269-bytesize	0	0.96	ok listed=0 picked=55 executed=55 passed=55 failed=0 skipped=0 refused=0 
+270-scale-codec	0	0.96	ok listed=0 picked=50 executed=50 passed=50 failed=0 skipped=0 refused=0 

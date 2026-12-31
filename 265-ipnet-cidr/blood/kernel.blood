@@ -1,0 +1,366 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_v4(h: u64, ip: ipnet_cidr.Ipv4Addr) -> u64 {
+    mix(h, ip.bits.to_u64())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_v6(h: u64, ip: ipnet_cidr.Ipv6Addr) -> u64 {
+    mix(mix(h, ip.hi), ip.lo)
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u32 {
+    data[at].to_u32()
+        | (data[at + 1u64].to_u32() << 8u32)
+        | (data[at + 2u64].to_u32() << 16u32)
+        | (data[at + 3u64].to_u32() << 24u32)
+}
+
+@inline
+priv fn upper_bound_v4(agg: [ipnet_cidr.Ipv4Net], target: u32) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = agg.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        if agg[mid].addr.bits <= target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+@inline
+priv fn upper_bound_v6(agg: [ipnet_cidr.Ipv6Net], target: ipnet_cidr.Ipv6Addr) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = agg.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        if agg[mid].addr.cmp(target) != Ordering.Greater {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { ipnet_cidr.AddrParseError, ipnet_cidr.PrefixLenError } {
+    let n: u64 = data.len()
+    if n < 24u64 {
+        return REJECTED
+    }
+    if data[0u64] != 0x49u8 || data[1u64] != 0x50u8 || data[2u64] != 0x4Eu8 || data[3u64] != 0x31u8 {
+        return REJECTED
+    }
+    let n_v4_cidrs: u64 = read_u32_le(data, 4u64).to_u64()
+    let n_v6_cidrs: u64 = read_u32_le(data, 8u64).to_u64()
+    let n_v4_addrs: u64 = read_u32_le(data, 12u64).to_u64()
+    let n_v6_addrs: u64 = read_u32_le(data, 16u64).to_u64()
+    let subnet_delta: u8 = data[20u64]
+    let host_take: u64 = data[21u64].to_u64()
+    let subnet_stride: u64 = data[22u64].to_u64()
+    let host_stride: u64 = data[23u64].to_u64()
+    if n_v4_cidrs == 0u64 || n_v6_cidrs == 0u64 || subnet_stride == 0u64 || host_stride == 0u64 {
+        return REJECTED
+    }
+
+    let pos: u64 = 24u64
+    let h: u64 = FNV_OFFSET
+
+    // Phase 1a: Parse IPv4 CIDRs and fold properties
+    let v4_nets: Vec<ipnet_cidr.Ipv4Net> = Vec.with_capacity<ipnet_cidr.Ipv4Net>(n_v4_cidrs)
+    let i: u64 = 0u64
+    while i < n_v4_cidrs {
+        if pos >= n { return REJECTED }
+        let rlen: u64 = data[pos].to_u64()
+        pos += 1u64
+        if pos + rlen > n { return REJECTED }
+        let net: ipnet_cidr.Ipv4Net = ipnet_cidr.parse_ipv4_net_bytes(data, pos, pos + rlen)?
+        pos += rlen
+        v4_nets.push(net)
+        h = fold_v4(h, net.addr())
+        h = mix(h, net.prefix_len().to_u64())
+        h = fold_v4(h, net.network())
+        h = fold_v4(h, net.broadcast())
+        h = fold_v4(h, net.netmask())
+        h = fold_v4(h, net.hostmask())
+        if net.supernet() is .Some(sup) {
+            h = mix(h, 1u64)
+            h = fold_v4(h, sup.addr())
+            h = mix(h, sup.prefix_len().to_u64())
+        } else {
+            h = mix(h, 0u64)
+        }
+        i += 1u64
+    }
+
+    // Phase 1b: Parse IPv6 CIDRs and fold properties
+    let v6_nets: Vec<ipnet_cidr.Ipv6Net> = Vec.with_capacity<ipnet_cidr.Ipv6Net>(n_v6_cidrs)
+    let i6: u64 = 0u64
+    while i6 < n_v6_cidrs {
+        if pos >= n { return REJECTED }
+        let rlen: u64 = data[pos].to_u64()
+        pos += 1u64
+        if pos + rlen > n { return REJECTED }
+        let net: ipnet_cidr.Ipv6Net = ipnet_cidr.parse_ipv6_net_bytes(data, pos, pos + rlen)?
+        pos += rlen
+        v6_nets.push(net)
+        h = fold_v6(h, net.addr())
+        h = mix(h, net.prefix_len().to_u64())
+        h = fold_v6(h, net.network())
+        h = fold_v6(h, net.broadcast())
+        h = fold_v6(h, net.netmask())
+        h = fold_v6(h, net.hostmask())
+        if net.supernet() is .Some(sup) {
+            h = mix(h, 1u64)
+            h = fold_v6(h, sup.addr())
+            h = mix(h, sup.prefix_len().to_u64())
+        } else {
+            h = mix(h, 0u64)
+        }
+        i6 += 1u64
+    }
+
+    // Phase 2a: Aggregate IPv4
+    let agg_v4: Vec<ipnet_cidr.Ipv4Net> = ipnet_cidr.aggregate_v4(v4_nets.view_of())
+    let agg4_len: u64 = agg_v4.len()
+    if agg4_len == 0u64 { return REJECTED }
+    h = mix(h, agg4_len)
+    let a4i: u64 = 0u64
+    while a4i < agg4_len {
+        let anet: ipnet_cidr.Ipv4Net = agg_v4[a4i]
+        h = fold_v4(h, anet.addr())
+        h = mix(h, anet.prefix_len().to_u64())
+        a4i += 1u64
+    }
+
+    // Phase 2b: Aggregate IPv6
+    let agg_v6: Vec<ipnet_cidr.Ipv6Net> = ipnet_cidr.aggregate_v6(v6_nets.view_of())
+    let agg6_len: u64 = agg_v6.len()
+    if agg6_len == 0u64 { return REJECTED }
+    h = mix(h, agg6_len)
+    let a6i: u64 = 0u64
+    while a6i < agg6_len {
+        let anet: ipnet_cidr.Ipv6Net = agg_v6[a6i]
+        h = fold_v6(h, anet.addr())
+        h = mix(h, anet.prefix_len().to_u64())
+        a6i += 1u64
+    }
+
+    let agg4_s: [ipnet_cidr.Ipv4Net] = agg_v4.view_of()
+    let agg6_s: [ipnet_cidr.Ipv6Net] = agg_v6.view_of()
+
+    // Phase 3a: IPv4 contains_ip & contains_net
+    let v4_hits: u64 = 0u64
+    let q4: u64 = 0u64
+    while q4 < n_v4_addrs {
+        if pos >= n { return REJECTED }
+        let rlen: u64 = data[pos].to_u64()
+        pos += 1u64
+        if pos + rlen > n { return REJECTED }
+        let ip: ipnet_cidr.Ipv4Addr = ipnet_cidr.parse_ipv4_bytes(data, pos, pos + rlen)?
+        pos += rlen
+        let lo: u64 = upper_bound_v4(agg4_s, ip.bits)
+        if lo > 0u64 && agg4_s[lo - 1u64].contains_ip(ip) {
+            v4_hits += 1u64
+            h = mix(h, ((lo - 1u64) << 8u64) | agg4_s[lo - 1u64].prefix_len.to_u64())
+        } else {
+            h = mix(h, 0u64)
+        }
+        let mask: u64 = 0u64
+        let k: u64 = 0u64
+        while k < 8u64 {
+            let j: u64 = (q4 * 17u64 + k * 73u64) % agg4_len
+            if agg4_s[j].contains_ip(ip) {
+                mask |= (1u64 << k)
+            }
+            k += 1u64
+        }
+        h = mix(h, mask)
+        q4 += 1u64
+    }
+    h = mix(h, v4_hits)
+
+    let v4_net_hits: u64 = 0u64
+    let c4: u64 = 0u64
+    while c4 < n_v4_cidrs {
+        let orig: ipnet_cidr.Ipv4Net = v4_nets[c4]
+        let lo: u64 = upper_bound_v4(agg4_s, orig.network().bits)
+        if lo > 0u64 && agg4_s[lo - 1u64].contains_net(orig) {
+            v4_net_hits += 1u64
+        }
+        c4 += 1u64
+    }
+    h = mix(h, v4_net_hits)
+
+    // Phase 3b: IPv6 contains_ip & contains_net
+    let v6_hits: u64 = 0u64
+    let q6: u64 = 0u64
+    while q6 < n_v6_addrs {
+        if pos >= n { return REJECTED }
+        let rlen: u64 = data[pos].to_u64()
+        pos += 1u64
+        if pos + rlen > n { return REJECTED }
+        let ip: ipnet_cidr.Ipv6Addr = ipnet_cidr.parse_ipv6_bytes(data, pos, pos + rlen)?
+        pos += rlen
+        let lo: u64 = upper_bound_v6(agg6_s, ip)
+        if lo > 0u64 && agg6_s[lo - 1u64].contains_ip(ip) {
+            v6_hits += 1u64
+            h = mix(h, ((lo - 1u64) << 8u64) | agg6_s[lo - 1u64].prefix_len.to_u64())
+        } else {
+            h = mix(h, 0u64)
+        }
+        let mask: u64 = 0u64
+        let k: u64 = 0u64
+        while k < 8u64 {
+            let j: u64 = (q6 * 17u64 + k * 73u64) % agg6_len
+            if agg6_s[j].contains_ip(ip) {
+                mask |= (1u64 << k)
+            }
+            k += 1u64
+        }
+        h = mix(h, mask)
+        q6 += 1u64
+    }
+    h = mix(h, v6_hits)
+
+    let v6_net_hits: u64 = 0u64
+    let c6: u64 = 0u64
+    while c6 < n_v6_cidrs {
+        let orig: ipnet_cidr.Ipv6Net = v6_nets[c6]
+        let lo: u64 = upper_bound_v6(agg6_s, orig.network())
+        if lo > 0u64 && agg6_s[lo - 1u64].contains_net(orig) {
+            v6_net_hits += 1u64
+        }
+        c6 += 1u64
+    }
+    h = mix(h, v6_net_hits)
+
+    if pos != n {
+        return REJECTED
+    }
+
+    // Phase 3c: subnets(prefix + subnet_delta) sample
+    let s4: u64 = 0u64
+    while s4 < agg4_len {
+        let net: ipnet_cidr.Ipv4Net = agg4_s[s4]
+        if net.prefix_len <= 32u8 - subnet_delta {
+            for sub in net.subnets(net.prefix_len + subnet_delta)? {
+                h = fold_v4(h, sub.addr())
+                h = mix(h, sub.prefix_len().to_u64())
+            }
+        }
+        s4 += subnet_stride
+    }
+    let s6: u64 = 0u64
+    while s6 < agg6_len {
+        let net: ipnet_cidr.Ipv6Net = agg6_s[s6]
+        if net.prefix_len <= 128u8 - subnet_delta {
+            for sub in net.subnets(net.prefix_len + subnet_delta)? {
+                h = fold_v6(h, sub.addr())
+                h = mix(h, sub.prefix_len().to_u64())
+            }
+        }
+        s6 += subnet_stride
+    }
+
+    // Phase 3d: hosts().take(host_take) sample
+    let h4: u64 = 0u64
+    while h4 < agg4_len {
+        let cnt: u64 = 0u64
+        for ip in agg4_s[h4].hosts() {
+            if cnt >= host_take { break }
+            h = fold_v4(h, ip)
+            cnt += 1u64
+        }
+        h = mix(h, cnt)
+        h4 += host_stride
+    }
+    let h6: u64 = 0u64
+    while h6 < agg6_len {
+        let cnt: u64 = 0u64
+        for ip in agg6_s[h6].hosts() {
+            if cnt >= host_take { break }
+            h = fold_v6(h, ip)
+            cnt += 1u64
+        }
+        h = mix(h, cnt)
+        h6 += host_stride
+    }
+
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        ipnet_cidr.AddrParseError { .. } | ipnet_cidr.PrefixLenError {} => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+priv fn push_rec(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(s.len().to_u8())
+    out.push_str(s)
+}
+
+test "bench_kernel_smoke_ipnet_cidr" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("IPN1")
+    b.push_u32_le(3u32) // n_v4_cidrs
+    b.push_u32_le(3u32) // n_v6_cidrs
+    b.push_u32_le(2u32) // n_v4_addrs
+    b.push_u32_le(2u32) // n_v6_addrs
+    b.push_byte(2u8)    // subnet_delta
+    b.push_byte(4u8)    // host_take
+    b.push_byte(1u8)    // subnet_stride
+    b.push_byte(1u8)    // host_stride
+
+    push_rec(mut b, "10.0.0.0/24")
+    push_rec(mut b, "10.0.1.0/24")
+    push_rec(mut b, "192.168.1.0/31")
+    push_rec(mut b, "fd00::/48")
+    push_rec(mut b, "fd00:0:1::/48")
+    push_rec(mut b, "2001:db8::/126")
+    push_rec(mut b, "10.0.0.42")
+    push_rec(mut b, "8.8.8.8")
+    push_rec(mut b, "fd00::1")
+    push_rec(mut b, "2001:db9::1")
+
+    let cs: u64 = one_call(b.view_of())
+    assert cs != REJECTED
+    assert run_kernel(b.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

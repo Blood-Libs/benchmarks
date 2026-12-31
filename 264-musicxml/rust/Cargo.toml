@@ -1,0 +1,28 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official upstream Rust MusicXML 4.0 crate (`hedgetechllc/musicxml`, MIT).
+# With `default-features = false`, `musicxml 1.1.2` compiles in `#![no_std]` + `alloc`
+# mode (disabling `std::fs` and `SystemTime`), using only `musicxml_internal`,
+# `musicxml_macros`, `crc32fast`, `miniz_oxide` (`with-alloc`), and `regex` (`no_std`
+# without `std`/`perf-literal`). Compiles cleanly to both native Linux x86_64 and
+# freestanding `wasm32-unknown-unknown` with 0 host imports.
+musicxml = { version = "1.1.2", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

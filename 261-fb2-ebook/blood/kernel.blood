@@ -1,0 +1,690 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_i32(h0: u64, opt: Option<i32>) -> u64 {
+    match opt {
+        .Some(v) => mix(mix(h0, 1u64), v.to_u32().to_u64()),
+        .None => mix(h0, 0u64),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_xml_text(
+    h0: u64,
+    raw: [u8],
+    offset: u64,
+    is_cdata: bool,
+) -> u64 fails { fb2_ebook.Fb2Error } {
+    let n: u64 = raw.len()
+    if is_cdata || std.bytes.find_byte(raw, 0u64, n, '&') >= n {
+        return fold_bytes(mix(h0, n), raw)
+    }
+    let dec_len: u64 = fb2_ebook.decoded_xml_bytes_len(raw, offset)?
+    let h: u64 = mix(h0, dec_len)
+    let pos: u64 = 0u64
+    loop {
+        let .Some(seg) = fb2_ebook.next_decoded_segment(raw, mut pos, offset)? else { break }
+        match seg {
+            .Slice(sl) => { h = fold_bytes(h, sl) }
+            .Char { b0, b1, b2, b3, len } => {
+                h = (h ^ b0.to_u64()) * FNV_PRIME
+                if len >= 2u8 { h = (h ^ b1.to_u64()) * FNV_PRIME }
+                if len >= 3u8 { h = (h ^ b2.to_u64()) * FNV_PRIME }
+                if len >= 4u8 { h = (h ^ b3.to_u64()) * FNV_PRIME }
+            }
+        }
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_xml_text(
+    h0: u64,
+    opt: Option<[u8]>,
+    offset: u64,
+) -> u64 fails { fb2_ebook.Fb2Error } {
+    match opt {
+        .Some(raw) => fold_xml_text(mix(h0, 1u64), raw, offset, false)?,
+        .None => mix(h0, 0u64),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_elem_text(h0: u64, raw: [u8], offset: u64) -> u64 fails { fb2_ebook.Fb2Error } {
+    let n: u64 = raw.len()
+    if std.bytes.find_byte2(raw, 0u64, n, '<', '&') >= n {
+        return fold_bytes(mix(h0, n), raw)
+    }
+    let dec_len: u64 = fb2_ebook.decoded_element_content_len(raw, offset)?
+    let h: u64 = mix(h0, dec_len)
+    let pos: u64 = 0u64
+    loop {
+        let .Some(seg) = fb2_ebook.next_element_decoded_segment(raw, mut pos, offset)? else { break }
+        match seg {
+            .Slice(sl) => { h = fold_bytes(h, sl) }
+            .Char { b0, b1, b2, b3, len } => {
+                h = (h ^ b0.to_u64()) * FNV_PRIME
+                if len >= 2u8 { h = (h ^ b1.to_u64()) * FNV_PRIME }
+                if len >= 3u8 { h = (h ^ b2.to_u64()) * FNV_PRIME }
+                if len >= 4u8 { h = (h ^ b3.to_u64()) * FNV_PRIME }
+            }
+        }
+    }
+    h
+}
+
+@derive(Copy)
+priv struct OptSpan {
+    priv present: bool = false
+    priv start: u64 = 0u64
+    priv end: u64 = 0u64
+}
+
+@inline(always)
+priv fn make_span(raw: [u8], offset: u64) -> OptSpan {
+    OptSpan { present: true, start: offset, end: offset + raw.len() }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_span(h0: u64, xml: [u8], sp: OptSpan) -> u64 fails { fb2_ebook.Fb2Error } {
+    if !sp.present {
+        return mix(h0, 0u64)
+    }
+    fold_elem_text(mix(h0, 1u64), xml[sp.start..sp.end], sp.start)?
+}
+
+@overflow(wrap)
+priv fn fold_date_spans(
+    h0: u64,
+    xml: [u8],
+    present: bool,
+    iso_sp: OptSpan,
+    disp_sp: OptSpan,
+) -> u64 fails { fb2_ebook.Fb2Error } {
+    if !present {
+        return mix(h0, 0u64)
+    }
+    let h: u64 = mix(h0, 1u64)
+    let code: u64 = if iso_sp.present {
+        match fb2_ebook.parse_iso_date_opt(xml[iso_sp.start..iso_sp.end]) {
+            .Some(d) => d.to_ymd_code().to_u64(),
+            .None => 0u64,
+        }
+    } else {
+        0u64
+    }
+    h = mix(h, code)
+    fold_opt_span(h, xml, disp_sp)?
+}
+
+priv struct AuthorView {
+    priv first: OptSpan = OptSpan {}
+    priv middle: OptSpan = OptSpan {}
+    priv last: OptSpan = OptSpan {}
+    priv nick: OptSpan = OptSpan {}
+    priv email0: OptSpan = OptSpan {}
+    priv email1: OptSpan = OptSpan {}
+    priv email2: OptSpan = OptSpan {}
+    priv email3: OptSpan = OptSpan {}
+    priv email_count: u64 = 0u64
+    priv id: OptSpan = OptSpan {}
+}
+
+@overflow(wrap)
+priv fn fold_author_view(
+    h0: u64,
+    tag: u64,
+    xml: [u8],
+    av: AuthorView,
+) -> u64 fails { fb2_ebook.Fb2Error } {
+    let h: u64 = mix(h0, tag)
+    let is_verbose: bool = av.first.present || av.middle.present || av.last.present
+    h = mix(h, if is_verbose { 1u64 } else { 0u64 })
+    if is_verbose {
+        let f_sp: OptSpan = if av.first.present { av.first } else { OptSpan { present: true, start: 0u64, end: 0u64 } }
+        h = fold_elem_text(mix(h, 1u64), xml[f_sp.start..f_sp.end], f_sp.start)?
+        h = fold_opt_span(h, xml, av.middle)?
+        let l_sp: OptSpan = if av.last.present { av.last } else { OptSpan { present: true, start: 0u64, end: 0u64 } }
+        h = fold_elem_text(mix(h, 1u64), xml[l_sp.start..l_sp.end], l_sp.start)?
+    } else {
+        h = mix(mix(mix(h, 0u64), 0u64), 0u64)
+    }
+    h = fold_opt_span(h, xml, av.nick)?
+    h = mix(h, av.email_count)
+    if av.email_count >= 1u64 && av.email0.present {
+        h = fold_elem_text(h, xml[av.email0.start..av.email0.end], av.email0.start)?
+    }
+    if av.email_count >= 2u64 && av.email1.present {
+        h = fold_elem_text(h, xml[av.email1.start..av.email1.end], av.email1.start)?
+    }
+    if av.email_count >= 3u64 && av.email2.present {
+        h = fold_elem_text(h, xml[av.email2.start..av.email2.end], av.email2.start)?
+    }
+    if av.email_count >= 4u64 && av.email3.present {
+        h = fold_elem_text(h, xml[av.email3.start..av.email3.end], av.email3.start)?
+    }
+    fold_opt_span(h, xml, av.id)?
+}
+
+priv struct TitleInfoView {
+    priv book_title: OptSpan = OptSpan {}
+    priv keywords: OptSpan = OptSpan {}
+    priv has_date: bool = false
+    priv date_iso: OptSpan = OptSpan {}
+    priv date_disp: OptSpan = OptSpan {}
+    priv lang: OptSpan = OptSpan {}
+    priv src_lang: OptSpan = OptSpan {}
+}
+
+priv struct DocInfoView {
+    priv program_used: OptSpan = OptSpan {}
+    priv has_date: bool = false
+    priv date_iso: OptSpan = OptSpan {}
+    priv date_disp: OptSpan = OptSpan {}
+    priv id: OptSpan = OptSpan {}
+    priv version: Option<f64> = .None
+}
+
+priv struct PubInfoView {
+    priv book_name: OptSpan = OptSpan {}
+    priv publisher: OptSpan = OptSpan {}
+    priv city: OptSpan = OptSpan {}
+    priv year: Option<i32> = .None
+    priv isbn: OptSpan = OptSpan {}
+}
+
+@overflow(wrap)
+priv fn fold_one_book(h0: u64, book_xml: [u8], limits: fb2_ebook.Fb2Limits) -> u64 fails { fb2_ebook.Fb2Error } {
+    let stream: fb2_ebook.Fb2Stream = fb2_ebook.Fb2Stream.new(book_xml, limits)?
+    let h: u64 = mix(mix(h0, 0xfb20u64), book_xml.len())
+
+    let ss_count: u64 = 0u64
+    let bin_count: u64 = 0u64
+    let cur_meta: u8 = 0u8
+    let seen_doc_info: bool = false
+    let seen_pub_info: bool = false
+    let inline_container_depth: u64 = 0u64
+
+    let av: AuthorView = AuthorView {}
+    let ti: TitleInfoView = TitleInfoView {}
+    let di: DocInfoView = DocInfoView {}
+    let pi: PubInfoView = PubInfoView {}
+
+    loop {
+        let .Some(ev) = stream.next()? else { break }
+        match ev {
+            .Stylesheet { content_type, content_type_offset, content, content_offset } => {
+                ss_count += 1u64
+                h = mix(h, 0x0101u64)
+                h = fold_xml_text(h, content_type, content_type_offset, false)?
+                h = fold_elem_text(h, content, content_offset)?
+            }
+            .DescriptionStart => {
+                h = mix(mix(h, 0x01ffu64), ss_count)
+            }
+            .MetaStart { section } => {
+                match section {
+                    .TitleInfo => {
+                        cur_meta = 1u8
+                        ti = TitleInfoView {}
+                    }
+                    .SrcTitleInfo => {
+                        cur_meta = 2u8
+                    }
+                    .DocumentInfo => {
+                        cur_meta = 3u8
+                        seen_doc_info = true
+                        di = DocInfoView {}
+                        h = mix(h, 0x0301u64)
+                    }
+                    .PublishInfo => {
+                        if !seen_doc_info {
+                            seen_doc_info = true
+                            h = mix(h, 0x0300u64)
+                        }
+                        cur_meta = 4u8
+                        seen_pub_info = true
+                        pi = PubInfoView {}
+                        h = mix(h, 0x0401u64)
+                    }
+                }
+            }
+            .MetaEnd { section } => {
+                match section {
+                    .TitleInfo => {
+                        h = mix(h, 0x02ffu64)
+                        let bt: OptSpan = ti.book_title
+                        h = fold_elem_text(h, book_xml[bt.start..bt.end], bt.start)?
+                        h = fold_opt_span(h, book_xml, ti.keywords)?
+                        h = fold_date_spans(h, book_xml, ti.has_date, ti.date_iso, ti.date_disp)?
+                        let lg: OptSpan = ti.lang
+                        h = fold_elem_text(h, book_xml[lg.start..lg.end], lg.start)?
+                        h = fold_opt_span(h, book_xml, ti.src_lang)?
+                    }
+                    .DocumentInfo => {
+                        h = mix(h, 0x03ffu64)
+                        h = fold_opt_span(h, book_xml, di.program_used)?
+                        h = fold_date_spans(h, book_xml, di.has_date, di.date_iso, di.date_disp)?
+                        h = fold_opt_span(h, book_xml, di.id)?
+                        match di.version {
+                            .Some(vf) => { h = mix(mix(h, 1u64), vf.to_bits()) }
+                            .None => { h = mix(h, 0u64) }
+                        }
+                    }
+                    .PublishInfo => {
+                        h = mix(h, 0x04ffu64)
+                        h = fold_opt_span(h, book_xml, pi.book_name)?
+                        h = fold_opt_span(h, book_xml, pi.publisher)?
+                        h = fold_opt_span(h, book_xml, pi.city)?
+                        h = fold_opt_i32(h, pi.year)
+                        h = fold_opt_span(h, book_xml, pi.isbn)?
+                    }
+                    .SrcTitleInfo => {}
+                }
+                cur_meta = 0u8
+            }
+            .Genre { match_percentage, raw, offset } => {
+                if cur_meta == 1u8 {
+                    h = mix(mix(h, 0x0201u64), match_percentage.to_u32().to_u64())
+                    h = fold_elem_text(h, raw, offset)?
+                }
+            }
+            .AuthorStart { role: _ } => {
+                av = AuthorView {}
+            }
+            .AuthorField { kind, raw, offset } => {
+                let sp: OptSpan = make_span(raw, offset)
+                match kind {
+                    .FirstName => { av.first = sp }
+                    .MiddleName => { av.middle = sp }
+                    .LastName => { av.last = sp }
+                    .Nickname => { av.nick = sp }
+                    .Email => {
+                        if av.email_count == 0u64 { av.email0 = sp }
+                        else if av.email_count == 1u64 { av.email1 = sp }
+                        else if av.email_count == 2u64 { av.email2 = sp }
+                        else if av.email_count == 3u64 { av.email3 = sp }
+                        av.email_count += 1u64
+                    }
+                    .Id => { av.id = sp }
+                    .HomePage => {}
+                }
+            }
+            .AuthorEnd { role } => {
+                if cur_meta == 1u8 {
+                    let atag: u64 = match role {
+                        .Author => 0x0202u64,
+                        .Translator => 0x020au64,
+                        .Publisher => 0x0202u64,
+                    }
+                    h = fold_author_view(h, atag, book_xml, av)?
+                } else if cur_meta == 3u8 {
+                    let atag: u64 = match role {
+                        .Publisher => 0x0304u64,
+                        _ => 0x0302u64,
+                    }
+                    h = fold_author_view(h, atag, book_xml, av)?
+                }
+            }
+            .BookTitle { raw, offset } => {
+                if cur_meta == 1u8 {
+                    ti.book_title = make_span(raw, offset)
+                }
+            }
+            .Keywords { raw, offset } => {
+                if cur_meta == 1u8 {
+                    ti.keywords = make_span(raw, offset)
+                }
+            }
+            .Lang { raw, offset } => {
+                if cur_meta == 1u8 {
+                    ti.lang = make_span(raw, offset)
+                }
+            }
+            .SrcLang { raw, offset } => {
+                if cur_meta == 1u8 {
+                    ti.src_lang = make_span(raw, offset)
+                }
+            }
+            .Date { iso_raw, iso_offset, display_raw, display_offset } => {
+                let iso_sp: OptSpan = match iso_raw {
+                    .Some(ir) => make_span(ir, iso_offset),
+                    .None => OptSpan {},
+                }
+                let disp_sp: OptSpan = match display_raw {
+                    .Some(dr) => make_span(dr, display_offset),
+                    .None => OptSpan {},
+                }
+                if cur_meta == 1u8 {
+                    ti.has_date = true
+                    ti.date_iso = iso_sp
+                    ti.date_disp = disp_sp
+                } else if cur_meta == 3u8 {
+                    di.has_date = true
+                    di.date_iso = iso_sp
+                    di.date_disp = disp_sp
+                } else if cur_meta == 0u8 {
+                    h = fold_date_spans(mix(h, 0x064eu64), book_xml, true, iso_sp, disp_sp)?
+                }
+            }
+            .Sequence { depth, name, name_offset, number } => {
+                if cur_meta == 1u8 {
+                    h = mix(mix(h, 0x020bu64), depth)
+                    h = fold_opt_xml_text(h, name, name_offset)?
+                    h = fold_opt_i32(h, number)
+                } else if cur_meta == 4u8 {
+                    h = mix(mix(h, 0x0402u64), depth)
+                    h = fold_opt_xml_text(h, name, name_offset)?
+                    h = fold_opt_i32(h, number)
+                }
+            }
+            .ProgramUsed { raw, offset } => {
+                if cur_meta == 3u8 {
+                    di.program_used = make_span(raw, offset)
+                }
+            }
+            .SrcUrl { raw, offset } => {
+                if cur_meta == 3u8 {
+                    h = fold_elem_text(mix(h, 0x0303u64), raw, offset)?
+                }
+            }
+            .DocId { raw, offset } => {
+                if cur_meta == 3u8 {
+                    di.id = make_span(raw, offset)
+                }
+            }
+            .DocVersion { raw, offset: _ } => {
+                if cur_meta == 3u8 {
+                    di.version = fb2_ebook.parse_ascii_f64_opt(raw)
+                }
+            }
+            .PublishBookName { raw, offset } => {
+                if cur_meta == 4u8 {
+                    pi.book_name = make_span(raw, offset)
+                }
+            }
+            .PublisherName { raw, offset } => {
+                if cur_meta == 4u8 {
+                    pi.publisher = make_span(raw, offset)
+                }
+            }
+            .PublishCity { raw, offset } => {
+                if cur_meta == 4u8 {
+                    pi.city = make_span(raw, offset)
+                }
+            }
+            .PublishYear { year } => {
+                if cur_meta == 4u8 {
+                    pi.year = .Some(year)
+                }
+            }
+            .Isbn { raw, offset } => {
+                if cur_meta == 4u8 {
+                    pi.isbn = make_span(raw, offset)
+                }
+            }
+            .CustomInfo { info_type, info_type_offset, raw, offset } => {
+                if !seen_doc_info {
+                    seen_doc_info = true
+                    h = mix(h, 0x0300u64)
+                }
+                if !seen_pub_info {
+                    seen_pub_info = true
+                    h = mix(h, 0x0400u64)
+                }
+                h = mix(h, 0x0501u64)
+                h = fold_xml_text(h, info_type, info_type_offset, false)?
+                h = fold_elem_text(h, raw, offset)?
+            }
+            .DescriptionEnd => {
+                if !seen_doc_info {
+                    seen_doc_info = true
+                    h = mix(h, 0x0300u64)
+                }
+                if !seen_pub_info {
+                    seen_pub_info = true
+                    h = mix(h, 0x0400u64)
+                }
+            }
+            .AnnotationStart => {
+                if cur_meta == 1u8 {
+                    h = mix(h, 0x0204u64)
+                }
+            }
+            .AnnotationEnd => {
+                if cur_meta == 1u8 {
+                    h = mix(h, 0x0214u64)
+                }
+            }
+            .BodyStart { name, name_offset } => {
+                h = fold_opt_xml_text(mix(h, 0x0601u64), name, name_offset)?
+            }
+            .BodyEnd => { h = mix(h, 0x06ffu64) }
+            .TitleStart => { h = mix(h, 0x0610u64) }
+            .TitleEnd => { h = mix(h, 0x061fu64) }
+            .EpigraphStart => { h = mix(h, 0x0620u64) }
+            .EpigraphEnd => { h = mix(h, 0x062fu64) }
+            .SectionStart { depth, id, id_offset } => {
+                h = fold_opt_xml_text(mix(mix(h, 0x0630u64), depth), id, id_offset)?
+            }
+            .SectionEnd { depth } => {
+                h = mix(mix(h, 0x063fu64), depth)
+            }
+            .ParagraphStart { id, id_offset } => {
+                inline_container_depth += 1u64
+                h = fold_opt_xml_text(mix(h, 0x0641u64), id, id_offset)?
+            }
+            .ParagraphEnd => {
+                inline_container_depth -= 1u64
+                h = mix(h, 0x07ffu64)
+            }
+            .PoemStart => { h = mix(h, 0x0642u64) }
+            .PoemEnd => { h = mix(h, 0x0652u64) }
+            .StanzaStart => { h = mix(h, 0x0643u64) }
+            .StanzaEnd => { h = mix(h, 0x0653u64) }
+            .VerseStart => {
+                inline_container_depth += 1u64
+                h = mix(h, 0x0644u64)
+            }
+            .VerseEnd => {
+                inline_container_depth -= 1u64
+                h = mix(h, 0x07ffu64)
+            }
+            .TextAuthorStart => {
+                inline_container_depth += 1u64
+                h = mix(h, 0x0645u64)
+            }
+            .TextAuthorEnd => {
+                inline_container_depth -= 1u64
+                h = mix(h, 0x07ffu64)
+            }
+            .SubtitleStart => {
+                inline_container_depth += 1u64
+                h = mix(h, 0x0646u64)
+            }
+            .SubtitleEnd => {
+                inline_container_depth -= 1u64
+                h = mix(h, 0x07ffu64)
+            }
+            .CiteStart => { h = mix(h, 0x0647u64) }
+            .CiteEnd => { h = mix(h, 0x0657u64) }
+            .TableStart => { h = mix(h, 0x0649u64) }
+            .TableEnd => { h = mix(h, 0x0659u64) }
+            .TableRowStart => { h = mix(h, 0x064au64) }
+            .TableRowEnd => { h = mix(h, 0x065au64) }
+            .TableCellStart { is_header } => {
+                inline_container_depth += 1u64
+                h = mix(mix(h, 0x064bu64), if is_header { 1u64 } else { 0u64 })
+            }
+            .TableCellEnd { is_header: _ } => {
+                inline_container_depth -= 1u64
+                h = mix(h, 0x07ffu64)
+            }
+            .EmptyLine => { h = mix(h, 0x064du64) }
+            .Image { href, href_offset, alt, alt_offset, is_cover } => {
+                if is_cover {
+                    if cur_meta == 1u8 {
+                        h = fold_opt_xml_text(mix(h, 0x0207u64), href, href_offset)?
+                    }
+                } else if inline_container_depth > 0u64 {
+                    h = mix(h, 0x0709u64)
+                    h = fold_opt_xml_text(h, href, href_offset)?
+                    h = fold_opt_xml_text(h, alt, alt_offset)?
+                } else {
+                    h = mix(h, 0x064cu64)
+                    h = fold_opt_xml_text(h, href, href_offset)?
+                    h = fold_opt_xml_text(h, alt, alt_offset)?
+                }
+            }
+            .InlineStart { kind, href, href_offset, link_type, link_type_offset } => {
+                match kind {
+                    .Strong => { h = mix(h, 0x0702u64) }
+                    .Emphasis => { h = mix(h, 0x0703u64) }
+                    .Link => {
+                        h = mix(h, 0x0704u64)
+                        h = fold_opt_xml_text(h, href, href_offset)?
+                        h = fold_opt_xml_text(h, link_type, link_type_offset)?
+                    }
+                    .Strikethrough => { h = mix(h, 0x0705u64) }
+                    .Code => { h = mix(h, 0x0706u64) }
+                    .Subscript => { h = mix(h, 0x0707u64) }
+                    .Superscript => { h = mix(h, 0x0708u64) }
+                    .NamedStyle => { h = mix(h, 0x070au64) }
+                }
+            }
+            .InlineEnd { kind } => {
+                match kind {
+                    .Strong => { h = mix(h, 0x07f2u64) }
+                    .Emphasis => { h = mix(h, 0x07f3u64) }
+                    .Link => { h = mix(h, 0x07f4u64) }
+                    .Strikethrough => { h = mix(h, 0x07f5u64) }
+                    .Code => { h = mix(h, 0x07f6u64) }
+                    .Subscript => { h = mix(h, 0x07f7u64) }
+                    .Superscript => { h = mix(h, 0x07f8u64) }
+                    .NamedStyle => { h = mix(h, 0x07fau64) }
+                }
+            }
+            .Text { raw, offset, is_cdata } => {
+                h = fold_xml_text(mix(h, 0x0701u64), raw, offset, is_cdata)?
+            }
+            .Binary { id, id_offset, content_type, content_type_offset, content, content_offset } => {
+                bin_count += 1u64
+                h = mix(h, 0x0801u64)
+                h = fold_xml_text(h, id, id_offset, false)?
+                h = fold_xml_text(h, content_type, content_type_offset, false)?
+                h = fold_elem_text(h, content, content_offset)?
+            }
+            .BookEnd => {
+                h = mix(mix(h, 0x08ffu64), bin_count)
+            }
+            .BookStart | .SrcOcr { .. } | .HistoryStart | .HistoryEnd => {}
+        }
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { fb2_ebook.Fb2Error } {
+    let n: u64 = data.len()
+    if n < 4u64 {
+        return REJECTED
+    }
+    let limits: fb2_ebook.Fb2Limits = fb2_ebook.Fb2Limits.default()
+    let pos: u64 = 0u64
+    let book_count: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+
+    while pos < n {
+        if pos + 4u64 > n {
+            return REJECTED
+        }
+        let len: u64 = data[pos].to_u64()
+            | (data[pos + 1u64].to_u64() << 8u64)
+            | (data[pos + 2u64].to_u64() << 16u64)
+            | (data[pos + 3u64].to_u64() << 24u64)
+        pos += 4u64
+        if len == 0u64 || pos + len > n {
+            return REJECTED
+        }
+        h = fold_one_book(h, data[pos..pos + len], limits)?
+        pos += len
+        book_count += 1u64
+    }
+
+    if book_count == 0u64 {
+        return REJECTED
+    }
+    h = mix(h, book_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let r: Result<u64, fb2_ebook.Fb2Error> = try one_call_inner(data)
+    match r {
+        .Ok(v) => v,
+        .Err(_) => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_fb2_ebook" {
+    let xml: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><FictionBook xmlns=\"http://www.gribuser.ru/xml/fictionbook/2.0\" xmlns:l=\"http://www.w3.org/1999/xlink\"><description><title-info><genre>sf_space</genre><author><first-name>Ada</first-name><last-name>Lovelace</last-name><email>ada@example.org</email></author><book-title>Smoke &amp; Test</book-title><date value=\"2024-03-15\">2024</date><lang>en</lang><sequence name=\"S\" number=\"1\"/></title-info><document-info><author><nickname>gen</nickname></author><version>1.5</version></document-info><publish-info><year>2024</year></publish-info></description><body><section id=\"ch1\"><title><p>Chapter 1</p></title><p id=\"p1\">Hello <emphasis>world</emphasis> and <a l:href=\"#n1\" type=\"note\">[1]</a>.</p></section></body><body name=\"notes\"><section id=\"n1\"><p>Note</p></section></body><binary id=\"c.png\" content-type=\"image/png\">AAAA</binary></FictionBook>"
+    let xb: [u8] = xml
+    let framed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + xb.len())
+    framed.push_u32_le(xb.len().to_u32())
+    framed.push_bytes(xb)
+    let cs: u64 = zero_alloc_one_call(framed.view_of())
+    assert cs != REJECTED
+    assert run_kernel(framed.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call([1u8, 0u8, 0u8, 0u8]) == REJECTED
+}

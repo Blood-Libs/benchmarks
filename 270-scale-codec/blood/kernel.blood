@@ -1,0 +1,301 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn option_bool_code(v: Option<bool>) -> u64 {
+    match v {
+        .None => 0u64,
+        .Some(true) => 1u64,
+        .Some(false) => 2u64,
+    }
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { scale_codec.ScaleError } {
+    if data.len() == 0u64 {
+        return REJECTED
+    }
+
+    let outer: scale_codec.ScaleReader = scale_codec.ScaleReader.new(data)
+    let record_count: u64 = outer.read_compact_u32()?.to_u64()
+    if record_count == 0u64 {
+        return REJECTED
+    }
+
+    let h: u64 = mix(FNV_OFFSET, record_count)
+    let total_calls: u64 = 0u64
+    let total_reencoded_bytes: u64 = 0u64
+
+    // Single stack-allocated encode buffer reused across all records (0 heap allocations)
+    let enc_buf: [u8; 2048] = [0u8; 2048]
+    let sw: scale_codec.SliceScaleWriter = scale_codec.SliceScaleWriter.new()
+
+    let ri: u64 = 0u64
+    while ri < record_count {
+        let rec_bytes: [u8] = outer.read_bytes_view()?
+        let rr: scale_codec.ScaleReader = scale_codec.ScaleReader.new(rec_bytes)
+        sw.reset()
+
+        // 1. Decode header fields of SignedExtrinsicBatch
+        let block_number: u32 = rr.read_compact_u32()?
+        let parent_hash: [u8; 32] = rr.read_bytes_32()?
+        let timestamp: u64 = rr.read_compact_u64()?
+        let total_issuance: scale_codec.U128 = rr.read_compact_u128()?
+        let is_finalized: Option<bool> = rr.read_option_bool()?
+        let outcome_tag: scale_codec.ResultTag = rr.read_result_tag()?
+        let outcome_ok: u64 = 0u64
+        let outcome_err: u16 = 0u16
+        if outcome_tag is .Ok {
+            outcome_ok = rr.read_u64()?
+        } else {
+            outcome_err = rr.read_u16()?
+        }
+        let runtime_spec: [u8] = rr.read_str_view()?
+        let n_calls: u64 = rr.read_vec_len()?
+
+        // 2. Fold decoded header fields + re-encode into reused stack buffer
+        h = mix(h, block_number.to_u64())
+        h = fold_bytes(h, parent_hash)
+        h = mix(h, timestamp)
+        h = mix(h, total_issuance.lo)
+        h = mix(h, total_issuance.hi)
+        h = mix(h, option_bool_code(is_finalized))
+        if outcome_tag is .Ok {
+            h = mix(h, 0u64)
+            h = mix(h, outcome_ok)
+        } else {
+            h = mix(h, 1u64)
+            h = mix(h, outcome_err.to_u64())
+        }
+        h = mix(h, runtime_spec.len())
+        h = fold_bytes(h, runtime_spec)
+        h = mix(h, n_calls)
+        total_calls += n_calls
+
+        sw.write_compact_u32(mut enc_buf, block_number)?
+        sw.write_bytes_32(mut enc_buf, parent_hash)?
+        sw.write_compact_u64(mut enc_buf, timestamp)?
+        sw.write_compact_u128(mut enc_buf, total_issuance)?
+        sw.write_option_bool(mut enc_buf, is_finalized)?
+        sw.write_result_tag(mut enc_buf, outcome_tag)?
+        if outcome_tag is .Ok {
+            sw.write_u64(mut enc_buf, outcome_ok)?
+        } else {
+            sw.write_u16(mut enc_buf, outcome_err)?
+        }
+        sw.write_str_bytes(mut enc_buf, runtime_spec)?
+        sw.write_vec_len(mut enc_buf, n_calls)?
+
+        // 3. Decode, fold, and re-encode each CallVariant
+        let ci: u64 = 0u64
+        while ci < n_calls {
+            let tag: u8 = rr.read_enum_tag()?
+            sw.write_enum_tag(mut enc_buf, tag)?
+            if tag == 0u8 {
+                // BalancesTransfer { dest: [u8; 32], value: Compact<u128>, keep_alive: bool }
+                let dest: [u8; 32] = rr.read_bytes_32()?
+                let val: scale_codec.U128 = rr.read_compact_u128()?
+                let keep_alive: bool = rr.read_bool()?
+
+                h = mix(h, 0u64)
+                h = fold_bytes(h, dest)
+                h = mix(h, val.lo)
+                h = mix(h, val.hi)
+                h = mix(h, if keep_alive { 1u64 } else { 0u64 })
+
+                sw.write_bytes_32(mut enc_buf, dest)?
+                sw.write_compact_u128(mut enc_buf, val)?
+                sw.write_bool(mut enc_buf, keep_alive)?
+            } else if tag == 1u8 {
+                // StakingBond { controller: [u8; 32], amount: Compact<u128>, payee_tag: u8 }
+                let controller: [u8; 32] = rr.read_bytes_32()?
+                let amount: scale_codec.U128 = rr.read_compact_u128()?
+                let payee_tag: u8 = rr.read_u8()?
+
+                h = mix(h, 1u64)
+                h = fold_bytes(h, controller)
+                h = mix(h, amount.lo)
+                h = mix(h, amount.hi)
+                h = mix(h, payee_tag.to_u64())
+
+                sw.write_bytes_32(mut enc_buf, controller)?
+                sw.write_compact_u128(mut enc_buf, amount)?
+                sw.write_u8(mut enc_buf, payee_tag)?
+            } else if tag == 2u8 {
+                // UtilityBatch { tags: Vec<u32>, payload: Vec<u8> }
+                let n_tags: u64 = rr.read_vec_len()?
+                h = mix(h, 2u64)
+                h = mix(h, n_tags)
+                sw.write_vec_len(mut enc_buf, n_tags)?
+
+                let ti: u64 = 0u64
+                while ti < n_tags {
+                    let tv: u32 = rr.read_u32()?
+                    h = mix(h, tv.to_u64())
+                    sw.write_u32(mut enc_buf, tv)?
+                    ti += 1u64
+                }
+
+                let payload: [u8] = rr.read_bytes_view()?
+                h = mix(h, payload.len())
+                h = fold_bytes(h, payload)
+                sw.write_bytes(mut enc_buf, payload)?
+            } else if tag == 3u8 {
+                // SystemRemark { note: String, flags: OptionBool }
+                let note: [u8] = rr.read_str_view()?
+                let flags: Option<bool> = rr.read_option_bool()?
+
+                h = mix(h, 3u64)
+                h = mix(h, note.len())
+                h = fold_bytes(h, note)
+                h = mix(h, option_bool_code(flags))
+
+                sw.write_str_bytes(mut enc_buf, note)?
+                sw.write_option_bool(mut enc_buf, flags)?
+            } else if tag == 4u8 {
+                // GovernanceVote { poll_index: Compact<u32>, aye: bool, conviction: u8, balance: Compact<u128> }
+                let poll_index: u32 = rr.read_compact_u32()?
+                let aye: bool = rr.read_bool()?
+                let conviction: u8 = rr.read_u8()?
+                let balance: scale_codec.U128 = rr.read_compact_u128()?
+
+                h = mix(h, 4u64)
+                h = mix(h, poll_index.to_u64())
+                h = mix(h, if aye { 1u64 } else { 0u64 })
+                h = mix(h, conviction.to_u64())
+                h = mix(h, balance.lo)
+                h = mix(h, balance.hi)
+
+                sw.write_compact_u32(mut enc_buf, poll_index)?
+                sw.write_bool(mut enc_buf, aye)?
+                sw.write_u8(mut enc_buf, conviction)?
+                sw.write_compact_u128(mut enc_buf, balance)?
+            } else {
+                return REJECTED
+            }
+            ci += 1u64
+        }
+
+        // 4. Enforce DecodeAll (0 trailing bytes) & exact byte-for-byte re-encode equality
+        rr.finish()?
+        let wlen: u64 = sw.written_len()
+        if wlen != rec_bytes.len() {
+            return REJECTED
+        }
+        let encoded_slice: [u8] = enc_buf[0u64..wlen]
+        if !std.bytes.eq(encoded_slice, rec_bytes) {
+            return REJECTED
+        }
+        total_reencoded_bytes += wlen
+        h = mix(h, wlen)
+        h = fold_bytes(h, encoded_slice)
+
+        ri += 1u64
+    }
+
+    outer.finish()?
+    h = mix(h, total_calls)
+    h = mix(h, total_reencoded_bytes)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let r: Result<u64, scale_codec.ScaleError> = try { one_call_inner(data)? }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+pub fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_scale_codec" {
+    let rec_w: scale_codec.ScaleWriter = scale_codec.ScaleWriter.with_capacity(256u64)
+    rec_w.write_compact_u32(1_073_741_824u32)
+    rec_w.write_bytes_32([0x11u8; 32])
+    rec_w.write_compact_u64(1_735_650_000_000u64)
+    rec_w.write_compact_u128(scale_codec.U128.new(0xCAFE_BABEu64, 0x0001_0002u64))
+    rec_w.write_option_bool(.Some(false))
+    rec_w.write_result_tag(.Ok)
+    rec_w.write_u64(500_000u64)
+    rec_w.write_str("polkadot-1003000")?
+    rec_w.write_vec_len(5u64)?
+    // BalancesTransfer
+    rec_w.write_enum_tag(0u8)
+    rec_w.write_bytes_32([0x22u8; 32])
+    rec_w.write_compact_u128(scale_codec.U128.from_u64(10_000_000_000u64))
+    rec_w.write_bool(true)
+    // StakingBond
+    rec_w.write_enum_tag(1u8)
+    rec_w.write_bytes_32([0x33u8; 32])
+    rec_w.write_compact_u128(scale_codec.U128.new(0u64, 1u64))
+    rec_w.write_u8(2u8)
+    // UtilityBatch
+    rec_w.write_enum_tag(2u8)
+    rec_w.write_vec_len(2u64)?
+    rec_w.write_u32(7u32)
+    rec_w.write_u32(99u32)
+    rec_w.write_bytes([1u8, 2u8, 3u8, 4u8])?
+    // SystemRemark
+    rec_w.write_enum_tag(3u8)
+    rec_w.write_str("OpenGov — aprovado ✓")?
+    rec_w.write_option_bool(.None)
+    // GovernanceVote
+    rec_w.write_enum_tag(4u8)
+    rec_w.write_compact_u32(42u32)
+    rec_w.write_bool(true)
+    rec_w.write_u8(3u8)
+    rec_w.write_compact_u128(scale_codec.U128.max())
+
+    let outer: scale_codec.ScaleWriter = scale_codec.ScaleWriter.with_capacity(512u64)
+    outer.write_vec_len(1u64)?
+    outer.write_bytes(rec_w.view_of())?
+    let sample: Vec<u8> = outer.into_vec()
+
+    let cs: u64 = zero_alloc_one_call(sample.view_of())
+    assert cs != REJECTED
+    assert run_kernel(sample.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official Polkadot / Substrate SCALE v3 codec (`paritytech/parity-scale-codec`,
+# Apache-2.0, 76.0M+ downloads). With `default-features = false` + `features = ["derive"]`,
+# the crate compiles in `#![no_std]` + `alloc` mode with zero OS/host imports on both
+# native Linux x86_64 and freestanding `wasm32-unknown-unknown`.
+parity-scale-codec = { version = "3.8.0", default-features = false, features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

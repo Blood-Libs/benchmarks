@@ -1,0 +1,32 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official upstream Rust FictionBook 2.0/2.1 crate (`r-glazkov/fb2`, MIT, 61.4K+ crates.io
+# downloads, commit 023f17b4268f71f27734234ab841e24d0b0abdd4). `fb2 0.4.4` defines serde
+# models deserialized via `quick_xml::de::from_str::<FictionBook>`.
+# Note on WASM32: `fb2 0.4.4` defines no optional Cargo features and unconditionally depends
+# on `chrono = { version = "0.4", features = ["serde"] }` with default features enabled
+# (including `wasmbind` -> `js-sys` + `wasm-bindgen`), which emits `__wbindgen_*` host
+# imports on freestanding `wasm32-unknown-unknown`. Native Linux x86_64 runs Blood vs Rust
+# head-to-head while Blood freestanding WASM32 compiles and runs with 0 host imports.
+fb2 = "0.4.4"
+quick-xml = { version = "0.30", features = ["serialize"] }
+chrono = { version = "0.4", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

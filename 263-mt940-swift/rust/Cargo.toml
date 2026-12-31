@@ -1,0 +1,35 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official upstream Rust `mt940 1.1.1` crate on crates.io (MIT License,
+# `svenstaro/mt940-rs`, VCS SHA-1 `2f96ba4685a74213f3c5267ee4c0ad34572f3983`,
+# tarball SHA-256 `f96338648d5d82d66f5738f75b010dbc29b1ea47843b25974eb0b91f4f5eb4cc`).
+# Note: `mt940 1.1.1` declares no optional feature flags and depends
+# unconditionally on `chrono = { version = "0.4", features = ["serde"] }`
+# (whose default `clock` feature pulls `iana-time-zone` -> `js-sys` ->
+# `wasm-bindgen` on `wasm32-unknown-unknown`) plus `clap 4`, `pest 2`,
+# `rust_decimal 1`, `deunicode`, `serde`, `serde_json`, `serde_with`, `strum`,
+# `thiserror`, and `log`. Native x86_64 builds cleanly; on freestanding
+# 0-import `wasm32-unknown-unknown`, `wasm-bindgen` host imports cause
+# `run-all.mjs` to classify Rust WASM as unsupported while Blood runs both.
+mt940 = { version = "1.1.1", default-features = false }
+chrono = { version = "0.4", default-features = false }
+rust_decimal = { version = "1.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

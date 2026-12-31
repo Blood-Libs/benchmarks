@@ -1,0 +1,53 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    if data.len() == 0u64 {
+        return REJECTED
+    }
+    let res: (u64, u64, u64) = mt940_swift.fold_mt940_stream(data, FNV_OFFSET) catch {
+        mt940_swift.Mt940Error { .. } => return REJECTED,
+    }
+    let (h, stmt_count, _): (u64, u64, u64) = res
+    if stmt_count == 0u64 {
+        return REJECTED
+    }
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_mt940" {
+    let sample: str = ":20:EUCORP-260101-01\r\n:21:REL-EUCORP-001\r\n:25:DE89370400440532013000\r\n:28C:00001/001\r\n:60F:C260101EUR10000,00\r\n:61:2601020102CR2500,50NTRFINV100//BK100\r\n:86:166?00SEPA GUTSCHRIFT?100399?20EREF+E2E-01?21 SVWZ+INV-001?30CO\r\nBADEFFXXX?31DE44500105175407324931?32Example Corp\r\n:61:2601020102RCR100,00NRTIREV01//BK101\r\n:86:Plain reversal memo\r\nLine two\r\n:61:260102RDR50,00NRTIREV02\r\n:62F:C260102EUR12450,50\r\n:64:C260102EUR12400,50\r\n:65:C260103EUR12500,50\r\n"
+    let cs: u64 = zero_alloc_one_call(sample)
+    assert cs != REJECTED
+    assert run_kernel(sample, 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("not an mt940 statement\r\n") == REJECTED
+    let bad_utf8: [u8; 4] = [0x3Au8, 0x32u8, 0xFFu8, 0xFEu8]
+    assert one_call(bad_utf8) == REJECTED
+}

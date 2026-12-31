@@ -1,0 +1,256 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_str(h0: u64, b: [u8]) -> u64 {
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_str(h0: u64, opt: Option<[u8]>) -> u64 {
+    match opt {
+        .Some(b) => fold_str(mix(h0, 1u64), b),
+        .None => mix(h0, 0u64),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_u64(h0: u64, opt: Option<u64>) -> u64 {
+    match opt {
+        .Some(v) => mix(mix(h0, 1u64), v),
+        .None => mix(h0, 0u64),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_i32(h0: u64, opt: Option<i32>) -> u64 {
+    match opt {
+        .Some(v) => mix(mix(h0, 1u64), v.to_u32().to_u64()),
+        .None => mix(h0, 0u64),
+    }
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { musicxml.MusicXmlError } {
+    let limits: musicxml.MusicXmlLimits = musicxml.MusicXmlLimits.default()
+    let stream: musicxml.MusicXmlStream = musicxml.MusicXmlStream.new(data, limits)?
+    let h: u64 = FNV_OFFSET
+    let total_parts: u64 = 0u64
+    let total_measures: u64 = 0u64
+    let total_notes: u64 = 0u64
+    let total_duration: u64 = 0u64
+
+    loop {
+        let .Some(ev) = stream.next()? else { break }
+        match ev {
+            .ScoreStart { version, is_timewise } => {
+                if is_timewise {
+                    return REJECTED
+                }
+                h = fold_opt_str(mix(h, 0x2001u64), version)
+            }
+            .WorkTitle { raw } => {
+                h = fold_str(mix(h, 0x2010u64), raw)
+            }
+            .MovementTitle { raw } => {
+                h = fold_str(mix(h, 0x2011u64), raw)
+            }
+            .Creator { role, raw } => {
+                h = fold_str(fold_opt_str(mix(h, 0x2012u64), role), raw)
+            }
+            .Rights { raw } => {
+                h = fold_str(mix(h, 0x2013u64), raw)
+            }
+            .Software { raw } => {
+                h = fold_str(mix(h, 0x2014u64), raw)
+            }
+            .EncodingDate { year, month, day, raw: _ } => {
+                h = mix(mix(mix(mix(h, 0x2015u64), year.to_u64()), month.to_u64()), day.to_u64())
+            }
+            .ScorePart(spv) => {
+                h = mix(h, 0x2020u64)
+                h = fold_str(h, spv.id_bytes(data))
+                h = fold_str(h, spv.name_bytes(data))
+                h = fold_opt_str(h, spv.abbr_bytes(data))
+                h = fold_opt_u64(h, match spv.channel() { .Some(c) => .Some(c.to_u64()), .None => .None })
+                h = fold_opt_u64(h, match spv.program() { .Some(p) => .Some(p.to_u64()), .None => .None })
+            }
+            .PartStart { id } => {
+                total_parts += 1u64
+                h = fold_str(mix(h, 0x2100u64), id)
+            }
+            .MeasureStart { number, width: _ } => {
+                total_measures += 1u64
+                h = fold_str(mix(h, 0x2110u64), number)
+            }
+            .AttributesStart => {
+                h = mix(h, 0x2201u64)
+            }
+            .Divisions { value } => {
+                h = mix(mix(h, 0x2210u64), value.to_u64())
+            }
+            .Key(ks) => {
+                let mc: u64 = match ks.mode { .Some(m) => m.to_code().to_u64(), .None => 0u64 }
+                h = mix(mix(mix(h, 0x2211u64), ks.fifths.to_i32().to_u32().to_u64()), mc)
+            }
+            .Time { beats, beat_type } => {
+                h = fold_str(fold_str(mix(h, 0x2212u64), beats), beat_type)
+            }
+            .Staves { count } => {
+                h = mix(mix(h, 0x2213u64), count.to_u64())
+            }
+            .Clef(cl) => {
+                h = mix(mix(h, 0x2214u64), cl.sign.to_code().to_u64())
+                h = fold_opt_i32(h, match cl.line { .Some(l) => .Some(l.to_i32()), .None => .None })
+                h = fold_opt_i32(h, match cl.octave_change { .Some(o) => .Some(o.to_i32()), .None => .None })
+            }
+            .AttributesEnd => {
+                h = mix(h, 0x221Fu64)
+            }
+            .Note(nv) => {
+                total_notes += 1u64
+                let flags: u64 = (if nv.is_rest() { 1u64 } else { 0u64 })
+                    | (if nv.is_chord() { 2u64 } else { 0u64 })
+                    | (if nv.is_grace() { 4u64 } else { 0u64 })
+                    | (if nv.tie_start() { 8u64 } else { 0u64 })
+                    | (if nv.tie_stop() { 16u64 } else { 0u64 })
+                h = mix(mix(h, 0x2202u64), flags)
+                if nv.has_pitch() {
+                    h = mix(h, 1u64)
+                    h = mix(h, nv.pitch.step.to_code().to_u64())
+                    h = mix(h, nv.pitch.semitones().to_u32().to_u64())
+                    h = mix(h, nv.pitch.octave.to_u64())
+                    h = mix(h, nv.pitch.to_midi_note().to_u64())
+                } else {
+                    h = mix(h, 0u64)
+                }
+                if nv.duration_raw > 0u32 {
+                    total_duration += nv.duration_raw.to_u64()
+                    h = mix(mix(h, 1u64), nv.duration_raw.to_u64())
+                } else {
+                    h = mix(h, 0u64)
+                }
+                h = fold_opt_str(h, nv.voice_bytes(data))
+                h = mix(h, nv.note_type_code.to_u64())
+                h = mix(h, nv.dots.to_u64())
+                h = mix(h, nv.accidental_code.to_u64())
+                h = if nv.staff_raw > 0u8 {
+                    mix(mix(h, 1u64), nv.staff_raw.to_u64())
+                } else {
+                    mix(h, 0u64)
+                }
+                h = mix(h, nv.stem_code.to_u64())
+            }
+            .Backup { duration } => {
+                h = mix(mix(h, 0x2203u64), duration.to_u64())
+            }
+            .Forward { duration, voice, staff } => {
+                h = fold_opt_str(mix(mix(h, 0x2204u64), duration.to_u64()), voice)
+                h = if staff > 0u8 { mix(mix(h, 1u64), staff.to_u64()) } else { mix(h, 0u64) }
+            }
+            .DirectionStart => {
+                h = mix(h, 0x2205u64)
+            }
+            .Metronome { beat_unit, dots, per_minute } => {
+                h = fold_str(mix(mix(mix(h, 0x2220u64), beat_unit.to_code().to_u64()), dots.to_u64()), per_minute)
+            }
+            .Dynamic(dm) => {
+                h = mix(mix(h, 0x2221u64), dm.to_code().to_u64())
+            }
+            .Words { raw } => {
+                h = fold_str(mix(h, 0x2222u64), raw)
+            }
+            .DirectionStaff { staff } => {
+                h = mix(mix(h, 0x2223u64), staff.to_u64())
+            }
+            .DirectionEnd => {
+                h = mix(h, 0x222Fu64)
+            }
+            .Barline(bl) => {
+                let sc: u64 = match bl.bar_style { .Some(bs) => bs.to_code().to_u64(), .None => 0u64 }
+                h = mix(mix(mix(h, 0x2206u64), bl.location.to_code().to_u64()), sc)
+            }
+            .Harmony(hm) => {
+                h = mix(mix(mix(mix(h, 0x2207u64), hm.root_step.to_code().to_u64()), (hm.root_alter / 10i32).to_u32().to_u64()), hm.kind.to_code().to_u64())
+            }
+            .MeasureEnd => {
+                h = mix(h, 0x211Fu64)
+            }
+            .PartEnd => {
+                h = mix(h, 0x210Fu64)
+            }
+            .ScoreEnd => {}
+        }
+    }
+
+    if total_parts == 0u64 || total_measures == 0u64 || total_notes == 0u64 {
+        return REJECTED
+    }
+    h = mix(mix(mix(mix(mix(h, 0x2FFFu64), total_parts), total_measures), total_notes), total_duration)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let r: Result<u64, musicxml.MusicXmlError> = try one_call_inner(data)
+    match r {
+        .Ok(v) => v,
+        .Err(_) => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_musicxml" {
+    let sample: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><score-partwise version=\"4.0\"><work><work-title>Smoke</work-title></work><part-list><score-part id=\"P1\"><part-name>Violin</part-name><midi-instrument id=\"P1-I1\"><midi-channel>1</midi-channel><midi-program>41</midi-program></midi-instrument></score-part></part-list><part id=\"P1\"><measure number=\"1\"><attributes><divisions>4</divisions><key><fifths>-1</fifths><mode>minor</mode></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes><direction placement=\"above\"><direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>120</per-minute></metronome></direction-type></direction><direction placement=\"below\"><direction-type><dynamics><f/></dynamics></direction-type></direction><note><pitch><step>D</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>quarter</type><stem>up</stem><staff>1</staff></note><note><rest/><duration>4</duration><voice>1</voice><type>quarter</type><staff>1</staff></note><barline location=\"right\"><bar-style>light-heavy</bar-style></barline></measure></part></score-partwise>"
+    let cs: u64 = zero_alloc_one_call(sample)
+    assert cs != REJECTED
+    assert run_kernel(sample, 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("<score-partwise version=\"4.0\"><part-list/></score-partwise>") == REJECTED
+}

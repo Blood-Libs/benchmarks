@@ -1,0 +1,199 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h_in: u64, bytes: [u8], len: u64) -> u64 {
+    let h: u64 = h_in
+    let i: u64 = 0u64
+    while i < len {
+        h = (h ^ bytes[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let total: u64 = data.len()
+    if total < 12u64 {
+        return REJECTED
+    }
+    if std.bytes.load_u32_le(data, 0u64) != 0x314D_5448u32 { // "HTM1"
+        return REJECTED
+    }
+    let dur_count: u64 = std.bytes.load_u32_le(data, 4u64).to_u64()
+    let ts_count: u64 = std.bytes.load_u32_le(data, 8u64).to_u64()
+    if dur_count == 0u64 || ts_count == 0u64 {
+        return REJECTED
+    }
+
+    let pos: u64 = 12u64
+    let h: u64 = FNV_OFFSET
+    let dur_buf: [u8; 128] = [0u8; 128]
+    let ts_buf: [u8; 64] = [0u8; 64]
+
+    // Phase 1: parse + format all human durations
+    let di: u64 = 0u64
+    while di < dur_count {
+        if pos + 2u64 > total {
+            return REJECTED
+        }
+        let slen: u64 = std.bytes.load_u16_le(data, pos).to_u64()
+        pos += 2u64
+        if pos + slen > total {
+            return REJECTED
+        }
+        let d: humantime.Duration = humantime.parse_duration_bytes(data[pos..pos + slen]) catch {
+            humantime.DurationError.InvalidCharacter { .. }
+            | humantime.DurationError.NumberExpected { .. }
+            | humantime.DurationError.UnknownUnit { .. }
+            | humantime.DurationError.NumberOverflow
+            | humantime.DurationError.Empty => return REJECTED,
+        }
+        pos += slen
+
+        h = mix(h, d.secs)
+        h = mix(h, d.nanos.to_u64())
+
+        let n: u64 = humantime.format_duration_into(d, mut dur_buf) catch {
+            humantime.FormatError.BufferTooSmall { .. }
+            | humantime.FormatError.TimestampOutOfRange => return REJECTED,
+        }
+        h = mix(h, n)
+        h = fold_bytes(h, dur_buf, n)
+        di += 1u64
+    }
+
+    // Phase 2: parse + format all RFC 3339 timestamps (strict & weak, cycling all 5 precisions)
+    let ti: u64 = 0u64
+    while ti < ts_count {
+        if pos + 3u64 > total {
+            return REJECTED
+        }
+        let mode: u8 = data[pos]
+        let slen: u64 = std.bytes.load_u16_le(data, pos + 1u64).to_u64()
+        pos += 3u64
+        if pos + slen > total {
+            return REJECTED
+        }
+        let ts: humantime.Timestamp = if mode == 0u8 {
+            humantime.parse_rfc3339_bytes(data[pos..pos + slen]) catch {
+                humantime.TimestampError.OutOfRange
+                | humantime.TimestampError.InvalidDigit
+                | humantime.TimestampError.InvalidFormat => return REJECTED,
+            }
+        } else if mode == 1u8 {
+            humantime.parse_rfc3339_weak_bytes(data[pos..pos + slen]) catch {
+                humantime.TimestampError.OutOfRange
+                | humantime.TimestampError.InvalidDigit
+                | humantime.TimestampError.InvalidFormat => return REJECTED,
+            }
+        } else {
+            return REJECTED
+        }
+        pos += slen
+
+        h = mix(h, ts.secs)
+        h = mix(h, ts.nanos.to_u64())
+
+        let prec_idx: u64 = ti % 5u64
+        let n: u64 = if prec_idx == 0u64 {
+            humantime.format_rfc3339_into(ts, mut ts_buf) catch {
+                humantime.FormatError.BufferTooSmall { .. }
+                | humantime.FormatError.TimestampOutOfRange => return REJECTED,
+            }
+        } else if prec_idx == 1u64 {
+            humantime.format_rfc3339_seconds_into(ts, mut ts_buf) catch {
+                humantime.FormatError.BufferTooSmall { .. }
+                | humantime.FormatError.TimestampOutOfRange => return REJECTED,
+            }
+        } else if prec_idx == 2u64 {
+            humantime.format_rfc3339_millis_into(ts, mut ts_buf) catch {
+                humantime.FormatError.BufferTooSmall { .. }
+                | humantime.FormatError.TimestampOutOfRange => return REJECTED,
+            }
+        } else if prec_idx == 3u64 {
+            humantime.format_rfc3339_micros_into(ts, mut ts_buf) catch {
+                humantime.FormatError.BufferTooSmall { .. }
+                | humantime.FormatError.TimestampOutOfRange => return REJECTED,
+            }
+        } else {
+            humantime.format_rfc3339_nanos_into(ts, mut ts_buf) catch {
+                humantime.FormatError.BufferTooSmall { .. }
+                | humantime.FormatError.TimestampOutOfRange => return REJECTED,
+            }
+        }
+        h = mix(h, n)
+        h = fold_bytes(h, ts_buf, n)
+        ti += 1u64
+    }
+
+    if pos != total {
+        return REJECTED
+    }
+    h = mix(h, dur_count)
+    h = mix(h, ts_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_humantime" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("HTM1")
+    b.push_u32_le(2u32)
+    b.push_u32_le(2u32)
+
+    let d1: str = "2years 4months 12days 7h 45m 32s 891ms 456µs 123ns"
+    b.push_u16_le(d1.len().to_u16())
+    b.push_str(d1)
+    let d2: str = "1.234s 0.345ms 0.678us 1ns"
+    b.push_u16_le(d2.len().to_u16())
+    b.push_str(d2)
+
+    let t1: str = "2024-02-29T23:59:59.987654321Z"
+    b.push_byte(0u8)
+    b.push_u16_le(t1.len().to_u16())
+    b.push_str(t1)
+    let t2: str = "2018-02-13 23:08:32.000123"
+    b.push_byte(1u8)
+    b.push_u16_le(t2.len().to_u16())
+    b.push_str(t2)
+
+    let sample: [u8] = b.view_of()
+    let cs: u64 = zero_alloc_one_call(sample)
+    assert cs != REJECTED
+    assert run_kernel(sample, 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("HTM012345678") == REJECTED
+}
