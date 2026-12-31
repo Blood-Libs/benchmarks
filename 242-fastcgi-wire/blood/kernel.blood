@@ -1,0 +1,166 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_slice(h0: u64, b: [u8]) -> u64 {
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_params(h0: u64, content: [u8]) -> u64 fails { fastcgi_wire.FastCgiError } {
+    let it: fastcgi_wire.ParamIter = fastcgi_wire.ParamIter.new(content)
+    let h: u64 = h0
+    let pair_count: u64 = 0u64
+    loop {
+        let .Some(p) = it.next()? else { break }
+        h = fold_slice(h, p.name)
+        h = fold_slice(h, p.value)
+        pair_count += 1u64
+    }
+    mix(h, pair_count)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { fastcgi_wire.FastCgiError } {
+    let it: fastcgi_wire.RecordIter = fastcgi_wire.RecordIter.strict(data)
+    let h: u64 = FNV_OFFSET
+    let record_count: u64 = 0u64
+    loop {
+        let .Some(rec) = it.next()? else { break }
+        let rtype: u8 = rec.header.record_type.to_u8()
+        h = mix(h, rtype.to_u64())
+        h = mix(h, rec.header.request_id.to_u64())
+        h = mix(h, rec.header.content_length.to_u64())
+        h = mix(h, rec.padding_len.to_u64())
+
+        h = match rec.header.record_type {
+            .BeginRequest => {
+                let body: fastcgi_wire.BeginRequestBody = rec.as_begin_request()?
+                let kc: u64 = if body.keep_conn() { 1u64 } else { 0u64 }
+                mix(mix(mix(h, 1u64), body.role.to_u16().to_u64()), kc)
+            },
+            .AbortRequest => mix(h, 2u64),
+            .EndRequest => {
+                let body: fastcgi_wire.EndRequestBody = rec.as_end_request()?
+                mix(mix(mix(h, 3u64), body.app_status.to_u64()), body.protocol_status.to_u8().to_u64())
+            },
+            .Params => fold_params(mix(h, 4u64), rec.content)?,
+            .Stdin => fold_slice(mix(h, 5u64), rec.content),
+            .Stdout => fold_slice(mix(h, 6u64), rec.content),
+            .Stderr => fold_slice(mix(h, 7u64), rec.content),
+            .Data => fold_slice(mix(h, 8u64), rec.content),
+            .GetValues => fold_params(mix(h, 9u64), rec.content)?,
+            .GetValuesResult => fold_params(mix(h, 10u64), rec.content)?,
+            .UnknownType => {
+                let body: fastcgi_wire.UnknownTypeBody = rec.as_unknown_type()?
+                mix(mix(h, 11u64), body.unknown_type.to_u64())
+            },
+        }
+        record_count += 1u64
+    }
+    if record_count == 0u64 {
+        fail fastcgi_wire.FastCgiError.Truncated { needed: 8u64, available: 0u64 }
+    }
+    h = mix(h, record_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        fastcgi_wire.FastCgiError.Truncated { .. }
+        | fastcgi_wire.FastCgiError.InvalidVersion { .. }
+        | fastcgi_wire.FastCgiError.UnknownRecordType { .. }
+        | fastcgi_wire.FastCgiError.InvalidRole { .. }
+        | fastcgi_wire.FastCgiError.InvalidProtocolStatus { .. }
+        | fastcgi_wire.FastCgiError.InvalidBodyLength { .. }
+        | fastcgi_wire.FastCgiError.InvalidManagementRequestId { .. }
+        | fastcgi_wire.FastCgiError.InvalidApplicationRequestId { .. }
+        | fastcgi_wire.FastCgiError.TruncatedParam { .. }
+        | fastcgi_wire.FastCgiError.ParamLengthOverflow { .. }
+        | fastcgi_wire.FastCgiError.ContentTooLarge { .. }
+        | fastcgi_wire.FastCgiError.BufferTooSmall { .. }
+        | fastcgi_wire.FastCgiError.TrailingBytes { .. }
+        | fastcgi_wire.FastCgiError.DuplicateRequestId { .. }
+        | fastcgi_wire.FastCgiError.UnknownRequestId { .. }
+        | fastcgi_wire.FastCgiError.StreamAlreadyClosed { .. }
+        | fastcgi_wire.FastCgiError.RequestAlreadyEnded { .. }
+        | fastcgi_wire.FastCgiError.LimitExceeded { .. }
+        | fastcgi_wire.FastCgiError.InvalidUtf8 => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_fastcgi_1_0" {
+    let w: fastcgi_wire.FastCgiWriter = fastcgi_wire.FastCgiWriter.new()
+    w.write_get_values(["FCGI_MAX_CONNS", "FCGI_MPXS_CONNS"])?
+    w.write_get_values_result([
+        fastcgi_wire.Param.from_str("FCGI_MAX_CONNS", "128"),
+        fastcgi_wire.Param.from_str("FCGI_MPXS_CONNS", "1"),
+    ])?
+    w.write_unknown_type(42u8)?
+    w.write_begin_request(7u16, fastcgi_wire.BeginRequestBody.responder(true))?
+    let pmark: u64 = w.begin_record(.Params, 7u16)
+    w.write_param_str("REQUEST_METHOD", "POST")?
+    w.write_param_str("SCRIPT_FILENAME", "/var/www/app/index.php")?
+    w.write_param_str(
+        "HTTP_COOKIE",
+        "sid=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef; csrf=fedcba9876543210fedcba9876543210; theme=compact; region=eu-west-1",
+    )?
+    w.end_record(pmark)?
+    w.write_empty_stream(.Params, 7u16)?
+    w.write_stdin(7u16, std.bytes.of_str("{\"ok\":true}").view_of(), true)?
+    w.write_stdout(7u16, std.bytes.of_str("Status: 200 OK\r\n\r\nhi").view_of(), true)?
+    w.write_stderr(7u16, std.bytes.of_str("[warn] slow\n").view_of(), true)?
+    w.write_end_request(7u16, fastcgi_wire.EndRequestBody.complete(0u32))?
+
+    let wire: Vec<u8> = fastcgi_wire.FastCgiWriter.into_vec(move w)
+    let cs: u64 = zero_alloc_one_call(wire.view_of())
+    assert cs != REJECTED
+    assert run_kernel(wire.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

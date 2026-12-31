@@ -1,0 +1,25 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Magic-number file & MIME type detector (bojand/infer, MIT; `default-features = false`
+# uses pure `no_std` with zero dependencies and 0 host imports on wasm32-unknown-unknown,
+# avoiding the `std -> cfb -> web-time -> wasm-bindgen/js-sys` host import chain).
+infer = { version = "0.22.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

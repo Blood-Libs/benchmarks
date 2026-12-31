@@ -1,0 +1,28 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official upstream Rust ASHRAE 135 BACnet protocol stack (`bacnet-rs/bacnet-rs`,
+# MIT OR Apache-2.0, ~100K downloads on crates.io).
+# `default-features = false, features = ["no-std"]` disables UDP sockets (`socket2`,
+# `if-addrs`) and wall-clock TZ (`jiff`), leaving only `no_std` core + `alloc` +
+# `bitflags` + `pastey` + `libm`, so both native Linux x86_64 and freestanding
+# `wasm32-unknown-unknown` compile cleanly with 0 host imports.
+bacnet-rs = { version = "0.4.0", default-features = false, features = ["no-std"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

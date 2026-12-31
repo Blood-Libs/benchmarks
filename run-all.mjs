@@ -253,6 +253,15 @@ const ALL_SLUGS = [
   '235-codeowners',
   '236-ods-spreadsheet',
   '237-opml-outline',
+  '238-nifti-neuro',
+  '239-bacnet-wire',
+  '240-android-abxml',
+  '241-sgf-go',
+  '242-fastcgi-wire',
+  '243-nginx-config',
+  '244-magic-infer',
+  '245-resolv-conf',
+  '246-cobs-framing',
 ];
 
 const P = 0x100000001b3n;

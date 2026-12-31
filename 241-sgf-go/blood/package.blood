@@ -1,0 +1,6 @@
+Package {
+    name: "bench_kernel"
+    src: "."
+    deps: [Dep { name: "sgf_go", caps: [] }]
+    caps: []
+}

@@ -1,0 +1,332 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let n: u64 = b.len()
+    let h: u64 = mix(h0, n)
+    let i: u64 = 0u64
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_pool_str(
+    h0: u64,
+    sv: android_abxml.StringEntryView,
+    mut str_buf: [u8],
+) -> u64 fails { android_abxml.AbxmlError } {
+    if sv.is_direct_utf8() {
+        fold_bytes(h0, sv.raw_bytes())
+    } else {
+        let len: u64 = sv.decode_into(mut str_buf)?
+        fold_bytes(h0, str_buf[0u64..len])
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_res_value(
+    h0: u64,
+    v: android_abxml.ResValue,
+    pool: android_abxml.StringPoolView,
+    arsc: android_abxml.ArscView,
+    mut str_buf: [u8],
+) -> u64 fails { android_abxml.AbxmlError } {
+    match v.kind() {
+        .String => fold_pool_str(h0, pool.string_at(v.data)?, mut str_buf)?,
+        .Reference | .DynamicReference => {
+            let cap: u64 = str_buf.len()
+            if cap < 2u64 {
+                fail android_abxml.AbxmlError.BufferTooSmall { needed: 2u64, capacity: cap }
+            }
+            if arsc.format_resource_name_into(v.data, mut str_buf[1u64..cap])? is .Some(rn) {
+                str_buf[0u64] = '@'
+                fold_bytes(h0, str_buf[0u64..(1u64 + rn)])
+            } else {
+                let len: u64 = v.format_scalar_into(mut str_buf)?
+                fold_bytes(h0, str_buf[0u64..len])
+            }
+        },
+        _ => {
+            let len: u64 = v.format_scalar_into(mut str_buf)?
+            fold_bytes(h0, str_buf[0u64..len])
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { android_abxml.AbxmlError } {
+    // 1. Validate ABXM framing header: "ABXM" + arsc_len (u32 LE) + arsc + xml_count (u32 LE)
+    if data.len() < 12u64 {
+        fail android_abxml.AbxmlError.Truncated { offset: 0u64, needed: 12u64, available: data.len() }
+    }
+    if data[0u64] != 'A' || data[1u64] != 'B' || data[2u64] != 'X' || data[3u64] != 'M' {
+        fail android_abxml.AbxmlError.InvalidChunkHeader { offset: 0u64, chunk_type: 0u16, header_size: 0u16, size: 0u32 }
+    }
+    let arsc_len: u64 = android_abxml.load_u32_le(data, 4u64).to_u64()
+    if arsc_len + 12u64 > data.len() {
+        fail android_abxml.AbxmlError.Truncated { offset: 8u64, needed: arsc_len + 4u64, available: data.len() - 8u64 }
+    }
+    let arsc_end: u64 = 8u64 + arsc_len
+    let arsc_bytes: [u8] = data[8u64..arsc_end]
+    let xml_count: u64 = android_abxml.load_u32_le(data, arsc_end).to_u64()
+    if xml_count == 0u64 {
+        fail android_abxml.AbxmlError.InvalidWriterInput
+    }
+
+    let h: u64 = FNV_OFFSET
+    h = mix(h, arsc_len)
+    h = mix(h, xml_count)
+
+    let str_buf: [u8; 512] = [0u8; 512]
+
+    // 2. Decode `resources.arsc` (zero heap allocations)
+    let arsc: android_abxml.ArscView = android_abxml.ArscView.open(arsc_bytes)?
+    let gpool: android_abxml.StringPoolView = arsc.global_strings()
+    let .Some(pkg) = arsc.package_by_id(0x7fu8)? else {
+        fail android_abxml.AbxmlError.InvalidPackage { offset: 0u64 }
+    }
+    let .Some(tpool) = pkg.type_strings() else {
+        fail android_abxml.AbxmlError.MissingStringPool
+    }
+    let .Some(kpool) = pkg.key_strings() else {
+        fail android_abxml.AbxmlError.MissingStringPool
+    }
+
+    h = mix(h, pkg.id.to_u64())
+    let pname_len: u64 = pkg.decode_name_into(mut str_buf[0u64..512u64])?
+    h = fold_bytes(h, str_buf[0u64..pname_len])
+    h = mix(h, tpool.len().to_u64())
+    h = mix(h, kpool.len().to_u64())
+
+    let total_simple_res: u64 = 0u64
+    let total_complex_res: u64 = 0u64
+    let type_count: u32 = tpool.len()
+    let tid_u32: u32 = 1u32
+    while tid_u32 <= type_count {
+        let tid: u8 = tid_u32.to_u8()
+        // Locate default-config ResTable_type chunk for `tid`
+        let tit: android_abxml.PackageTypeIter = pkg.types()
+        loop {
+            let .Some(tc) = tit.next()? else { break }
+            if tc.type_id != tid || !tc.config.is_default() {
+                continue
+            }
+            h = mix(h, tid.to_u64())
+            h = mix(h, tc.entry_count.to_u64())
+            let eit: android_abxml.TypeEntryIter = tc.entries()
+            loop {
+                let .Some(ev) = eit.next()? else { break }
+                let rid: u32 = android_abxml.make_res_id(pkg.package_id(), tid, ev.entry_id())
+                h = mix(h, rid.to_u64())
+                let .Some(rn_len) = arsc.format_resource_name_into(rid, mut str_buf[0u64..512u64])? else {
+                    fail android_abxml.AbxmlError.InvalidEntry { offset: 0u64, entry_id: ev.entry_id() }
+                }
+                h = fold_bytes(h, str_buf[0u64..rn_len])
+                match ev {
+                    .Simple(s) => {
+                        h = mix(h, 1u64)
+                        h = fold_res_value(h, s.value, gpool, arsc, mut str_buf[0u64..512u64])?
+                        total_simple_res += 1u64
+                    },
+                    .Complex(c) => {
+                        h = mix(h, 2u64)
+                        h = mix(h, c.parent.to_u64())
+                        h = mix(h, c.count.to_u64())
+                        let mit: android_abxml.ResTableMapIter = c.items()
+                        loop {
+                            let .Some(item) = mit.next() else { break }
+                            h = mix(h, item.name.to_u64())
+                            h = mix(h, item.value.value_type.to_u64())
+                            h = mix(h, item.value.data.to_u64())
+                        }
+                        total_complex_res += 1u64
+                    },
+                }
+            }
+            break
+        }
+        tid_u32 += 1u32
+    }
+
+    // 3. Stream-decode every AXML document (zero heap allocations)
+    let pos: u64 = arsc_end + 4u64
+    let total_elements: u64 = 0u64
+    let total_attrs: u64 = 0u64
+    let di: u64 = 0u64
+    while di < xml_count {
+        if pos + 4u64 > data.len() {
+            fail android_abxml.AbxmlError.Truncated { offset: pos, needed: 4u64, available: data.len() - pos }
+        }
+        let doc_len: u64 = android_abxml.load_u32_le(data, pos).to_u64()
+        pos += 4u64
+        if doc_len > data.len() - pos {
+            fail android_abxml.AbxmlError.Truncated { offset: pos, needed: doc_len, available: data.len() - pos }
+        }
+        let xbytes: [u8] = data[pos..(pos + doc_len)]
+        pos += doc_len
+        h = mix(h, di)
+        h = mix(h, doc_len)
+
+        let axml: android_abxml.AxmlView = android_abxml.AxmlView.open(xbytes)?
+        let xpool: android_abxml.StringPoolView = axml.strings()
+        let ev_it: android_abxml.AxmlEventIter = axml.events()
+        loop {
+            let .Some(ev) = ev_it.next()? else { break }
+            if ev is .StartElement(el) {
+                total_elements += 1u64
+                h = fold_pool_str(h, xpool.string_at(el.name_idx)?, mut str_buf[0u64..512u64])?
+                h = mix(h, el.attribute_count.to_u64())
+                let ait: android_abxml.AxmlAttrIter = el.attributes()
+                loop {
+                    let .Some(attr) = ait.next() else { break }
+                    total_attrs += 1u64
+                    h = fold_pool_str(h, xpool.string_at(attr.name_idx)?, mut str_buf[0u64..512u64])?
+                    h = fold_res_value(h, attr.value, xpool, arsc, mut str_buf[0u64..512u64])?
+                }
+            }
+        }
+        di += 1u64
+    }
+
+    if pos != data.len() || total_elements == 0u64 || total_attrs == 0u64
+        || total_simple_res == 0u64 || total_complex_res == 0u64
+    {
+        fail android_abxml.AbxmlError.InvalidXmlStructure { depth: 0u64 }
+    }
+
+    h = mix(h, total_simple_res)
+    h = mix(h, total_complex_res)
+    h = mix(h, total_elements)
+    h = mix(h, total_attrs)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        android_abxml.AbxmlError.Truncated { .. }
+        | android_abxml.AbxmlError.InvalidChunkHeader { .. }
+        | android_abxml.AbxmlError.UnexpectedChunkType { .. }
+        | android_abxml.AbxmlError.InvalidStringPool { .. }
+        | android_abxml.AbxmlError.StringIndexOutOfBounds { .. }
+        | android_abxml.AbxmlError.InvalidUtfEncoding { .. }
+        | android_abxml.AbxmlError.BufferTooSmall { .. }
+        | android_abxml.AbxmlError.InvalidResourceMap { .. }
+        | android_abxml.AbxmlError.InvalidXmlNode { .. }
+        | android_abxml.AbxmlError.InvalidXmlStructure { .. }
+        | android_abxml.AbxmlError.MissingStringPool
+        | android_abxml.AbxmlError.InvalidPackage { .. }
+        | android_abxml.AbxmlError.InvalidTypeChunk { .. }
+        | android_abxml.AbxmlError.InvalidEntry { .. }
+        | android_abxml.AbxmlError.InvalidConfig { .. }
+        | android_abxml.AbxmlError.InvalidComplexUnit { .. }
+        | android_abxml.AbxmlError.InvalidWriterInput => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_android_abxml" {
+    let aw: android_abxml.ArscWriter = android_abxml.ArscWriter.new()
+    aw.add_package(android_abxml.ArscPackageSpec {
+        id: 0x7fu32,
+        name: "com.example.demoapp",
+        types: [
+            android_abxml.ArscTypeSpec {
+                type_id: 1u8,
+                name: "string",
+                spec_flags: [0u32],
+                configs: [
+                    android_abxml.TypeConfigSpec {
+                        config: android_abxml.ResTableConfig.default_config(),
+                        sparse: false,
+                        entries: [
+                            .Simple { key: "app_name", flags: android_abxml.ENTRY_FLAG_PUBLIC, value: .String("Smoke") },
+                        ],
+                    },
+                ],
+            },
+            android_abxml.ArscTypeSpec {
+                type_id: 2u8,
+                name: "style",
+                spec_flags: [0u32],
+                configs: [
+                    android_abxml.TypeConfigSpec {
+                        config: android_abxml.ResTableConfig.default_config(),
+                        sparse: false,
+                        entries: [
+                            .Complex {
+                                key: "BaseTheme",
+                                flags: 0u16,
+                                parent: 0u32,
+                                items: [
+                                    android_abxml.ArscMapItemSpec { name_res_id: 0x0101_0098u32, value: .ColorArgb8(0xff11_2233u32) },
+                                ],
+                            },
+                        ],
+                    },
+                ],
+            },
+        ],
+    })
+    let arsc_raw: Vec<u8> = aw.finish()?
+
+    let xw: android_abxml.AxmlWriter = android_abxml.AxmlWriter.new()
+    xw.start_namespace("android", android_abxml.ANDROID_NAMESPACE_URI, 1u32)
+    xw.start_element(.None, "manifest", [
+        android_abxml.AxmlAttrSpec { ns_uri: .Some(android_abxml.ANDROID_NAMESPACE_URI), name: "label", value: .Reference(0x7f01_0000u32) },
+        android_abxml.AxmlAttrSpec { ns_uri: .None, name: "package", value: .String("com.example.demoapp") },
+    ], 2u32)
+    xw.end_element(.None, "manifest", 3u32)
+    xw.end_namespace("android", android_abxml.ANDROID_NAMESPACE_URI, 3u32)
+    let axml_raw: Vec<u8> = xw.finish()?
+
+    let bundle: std.bytes.Bytes = std.bytes.Bytes.new()
+    bundle.push_str("ABXM")
+    bundle.push_u32_le(arsc_raw.len().to_u32())
+    bundle.push_bytes(arsc_raw.view_of())
+    bundle.push_u32_le(1u32)
+    bundle.push_u32_le(axml_raw.len().to_u32())
+    bundle.push_bytes(axml_raw.view_of())
+    let raw: Vec<u8> = std.bytes.Bytes.into_vec(move bundle)
+
+    let cs: u64 = zero_alloc_one_call(raw.view_of())
+    assert cs != REJECTED
+    assert run_kernel(raw.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

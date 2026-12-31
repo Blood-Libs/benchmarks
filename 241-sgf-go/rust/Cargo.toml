@@ -1,0 +1,27 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official upstream Rust SGF FF[4] Go parser (`julianandrews/sgf-parse`, MIT,
+# 51K+ downloads on crates.io). Zero external crate dependencies (Rust `std`
+# only); `sgf_parse::go::parse` performs zero OS/FS/clock/network calls and
+# compiles cleanly to both native Linux x86_64 and freestanding
+# `wasm32-unknown-unknown` with 0 host imports.
+sgf-parse = "4.2.8"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

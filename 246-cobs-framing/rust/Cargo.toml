@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official upstream Rust COBS crate (`jamesmunns/cobs.rs`, MIT OR Apache-2.0,
+# 135M+ downloads on crates.io). `default-features = false` compiles as pure
+# `#![no_std]` (`heapless 0.9` + `thiserror 2` no_std), so both native Linux
+# x86_64 and freestanding `wasm32-unknown-unknown` compile with 0 host imports.
+cobs = { version = "0.5.1", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

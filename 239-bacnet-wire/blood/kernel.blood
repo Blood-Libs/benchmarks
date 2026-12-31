@@ -1,0 +1,423 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_slice(h0: u64, b: [u8]) -> u64 {
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_oid(h0: u64, oid: bacnet_wire.ObjectIdentifier) -> u64 {
+    mix(mix(h0, oid.object_type.to_u64()), oid.instance.to_u64())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_u32(h0: u64, opt: Option<u32>) -> u64 {
+    match opt {
+        .Some(v) => mix(mix(h0, 1u64), v.to_u64()),
+        .None => mix(h0, 0u64),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_u8(h0: u64, opt: Option<u8>) -> u64 {
+    match opt {
+        .Some(v) => mix(mix(h0, 1u64), v.to_u64()),
+        .None => mix(h0, 0u64),
+    }
+}
+
+@overflow(wrap)
+priv fn fold_value_view(h0: u64, v: bacnet_wire.BacnetValueView) -> u64 fails { bacnet_wire.BacnetError } {
+    match v {
+        .Null => mix(h0, 0u64),
+        .Boolean { value } => mix(mix(h0, 1u64), if value { 1u64 } else { 0u64 }),
+        .Unsigned { value } => mix(mix(h0, 2u64), value),
+        .Signed { value } => mix(mix(h0, 3u64), value.to_u64()),
+        .Real { bits } => mix(mix(h0, 4u64), bits.to_u64()),
+        .Double { bits } => mix(mix(h0, 5u64), bits),
+        .OctetString { bytes } => fold_slice(mix(h0, 6u64), bytes),
+        .CharacterString { value } => {
+            let cp: u64 = match value.charset {
+                .Dbcs { code_page } => code_page.to_u64(),
+                _ => 0u64,
+            }
+            let h: u64 = mix(mix(mix(h0, 7u64), value.charset.octet().to_u64()), cp)
+            fold_slice(h, value.data)
+        },
+        .BitString { value } => {
+            let blen: u64 = value.bit_len()
+            let h: u64 = mix(mix(h0, 8u64), blen)
+            let bi: u64 = 0u64
+            while bi < blen {
+                h = mix(h, if value.bit_at(bi) { 1u64 } else { 0u64 })
+                bi += 1u64
+            }
+            h
+        },
+        .Enumerated { value } => mix(mix(h0, 9u64), value.to_u64()),
+        .Date { value } => {
+            let h: u64 = mix(h0, 10u64)
+            h = mix(h, value.year.to_u64())
+            h = mix(h, value.month.to_u64())
+            h = mix(h, value.day.to_u64())
+            mix(h, value.weekday.to_u64())
+        },
+        .Time { value } => {
+            let h: u64 = mix(h0, 11u64)
+            h = mix(h, value.hour.to_u64())
+            h = mix(h, value.minute.to_u64())
+            h = mix(h, value.second.to_u64())
+            mix(h, value.hundredths.to_u64())
+        },
+        .ObjectIdentifier { value } => fold_oid(mix(h0, 12u64), value),
+        .Reserved { .. } => fail bacnet_wire.BacnetError.InvalidTag { byte: 0xD0u8 },
+    }
+}
+
+@overflow(wrap)
+priv fn fold_value_list(h0: u64, raw: [u8]) -> u64 fails { bacnet_wire.BacnetError } {
+    let it: bacnet_wire.BacnetValueIter = bacnet_wire.BacnetValueIter.new(raw)
+    let h: u64 = h0
+    let count: u64 = 0u64
+    loop {
+        let .Some(v) = it.next()? else { break }
+        h = fold_value_view(h, v)?
+        count += 1u64
+    }
+    mix(h, count)
+}
+
+@overflow(wrap)
+priv fn fold_cov(h0: u64, service_data: [u8]) -> u64 fails { bacnet_wire.BacnetError } {
+    let cov: bacnet_wire.CovNotificationView = bacnet_wire.CovNotificationView.parse(service_data)?
+    let h: u64 = mix(h0, cov.subscriber_process_id.to_u64())
+    h = fold_oid(h, cov.initiating_device_id)
+    h = fold_oid(h, cov.monitored_object_id)
+    h = mix(h, cov.time_remaining.to_u64())
+    let pit: bacnet_wire.CovPropertyIter = cov.properties()
+    let prop_count: u64 = 0u64
+    loop {
+        let .Some(p) = pit.next()? else { break }
+        h = mix(h, p.property_id.to_u64())
+        h = fold_opt_u32(h, p.array_index)
+        h = fold_value_list(h, p.values_raw)?
+        h = fold_opt_u8(h, p.priority)
+        prop_count += 1u64
+    }
+    mix(h, prop_count)
+}
+
+@overflow(wrap)
+priv fn fold_npdu_and_payload(h0: u64, npdu_raw: [u8]) -> u64 fails { bacnet_wire.BacnetError } {
+    let npdu: bacnet_wire.NpduView = bacnet_wire.NpduView.parse(npdu_raw)?
+    let h: u64 = mix(mix(h0, npdu.version.to_u64()), npdu.control.raw.to_u64())
+    h = match npdu.destination {
+        .Some(d) => fold_slice(mix(mix(h, 1u64), d.net.to_u64()), d.addr),
+        .None => mix(h, 0u64),
+    }
+    h = match npdu.source {
+        .Some(s) => fold_slice(mix(mix(h, 1u64), s.net.to_u64()), s.addr),
+        .None => mix(h, 0u64),
+    }
+    h = fold_opt_u8(h, npdu.hop_count)
+
+    if npdu.control.is_network_msg() {
+        let .Some(nm) = npdu.network_message()? else {
+            fail bacnet_wire.BacnetError.InvalidNetworkMessageType { msg_type: 0xFFu8 }
+        }
+        h = mix(h, 0x100u64)
+        h = mix(h, nm.message_type.to_u8().to_u64())
+        return fold_slice(h, nm.data)
+    }
+
+    h = mix(h, 0x200u64)
+    let apdu: bacnet_wire.ApduView = bacnet_wire.ApduView.parse(npdu.payload)?
+    h = mix(h, apdu.pdu_type().to_u8().to_u64())
+    match apdu {
+        .ConfirmedRequest {
+            segmented,
+            more_follows,
+            segmented_response_accepted,
+            max_segments,
+            max_response_size,
+            invoke_id,
+            sequence_number,
+            proposed_window_size,
+            service_choice,
+            service_data,
+        } => {
+            h = mix(h, if segmented { 1u64 } else { 0u64 })
+            h = mix(h, if more_follows { 1u64 } else { 0u64 })
+            h = mix(h, if segmented_response_accepted { 1u64 } else { 0u64 })
+            h = mix(h, max_segments.to_u8().to_u64())
+            h = mix(h, max_response_size.to_u8().to_u64())
+            h = mix(h, invoke_id.to_u64())
+            h = fold_opt_u8(h, sequence_number)
+            h = fold_opt_u8(h, proposed_window_size)
+            h = mix(h, service_choice.to_u64())
+            if service_choice == bacnet_wire.CONFIRMED_READ_PROPERTY {
+                let rp: bacnet_wire.ReadPropertyReqView = bacnet_wire.ReadPropertyReqView.parse(service_data)?
+                h = fold_oid(h, rp.object_id)
+                h = mix(h, rp.property_id.to_u64())
+                h = fold_opt_u32(h, rp.array_index)
+            } else if service_choice == bacnet_wire.CONFIRMED_WRITE_PROPERTY {
+                let wp: bacnet_wire.WritePropertyReqView = bacnet_wire.WritePropertyReqView.parse(service_data)?
+                h = fold_oid(h, wp.object_id)
+                h = mix(h, wp.property_id.to_u64())
+                h = fold_opt_u32(h, wp.array_index)
+                h = fold_value_list(h, wp.values_raw)?
+                h = fold_opt_u8(h, wp.priority)
+            } else if service_choice == bacnet_wire.CONFIRMED_COV_NOTIFICATION {
+                h = fold_cov(h, service_data)?
+            } else {
+                h = fold_slice(h, service_data)
+            }
+            h
+        },
+        .UnconfirmedRequest { service_choice, service_data } => {
+            h = mix(h, service_choice.to_u64())
+            if service_choice == bacnet_wire.UNCONFIRMED_WHO_IS {
+                let wi: bacnet_wire.WhoIsView = bacnet_wire.WhoIsView.parse(service_data)?
+                h = fold_opt_u32(h, wi.low_limit)
+                h = fold_opt_u32(h, wi.high_limit)
+            } else if service_choice == bacnet_wire.UNCONFIRMED_I_AM {
+                let iam: bacnet_wire.IAmView = bacnet_wire.IAmView.parse(service_data)?
+                h = fold_oid(h, iam.device_id)
+                h = mix(h, iam.max_apdu_length.to_u64())
+                h = mix(h, iam.segmentation.to_u32().to_u64())
+                h = mix(h, iam.vendor_id.to_u64())
+            } else if service_choice == bacnet_wire.UNCONFIRMED_COV_NOTIFICATION {
+                h = fold_cov(h, service_data)?
+            } else if service_choice == bacnet_wire.UNCONFIRMED_TIME_SYNCHRONIZATION
+                || service_choice == bacnet_wire.UNCONFIRMED_UTC_TIME_SYNCHRONIZATION {
+                let ts: bacnet_wire.TimeSyncView = bacnet_wire.TimeSyncView.parse(service_data)?
+                h = mix(mix(mix(mix(h, ts.date.year.to_u64()), ts.date.month.to_u64()), ts.date.day.to_u64()), ts.date.weekday.to_u64())
+                h = mix(mix(mix(mix(h, ts.time.hour.to_u64()), ts.time.minute.to_u64()), ts.time.second.to_u64()), ts.time.hundredths.to_u64())
+            } else {
+                h = fold_slice(h, service_data)
+            }
+            h
+        },
+        .SimpleAck { invoke_id, service_choice } => {
+            mix(mix(h, invoke_id.to_u64()), service_choice.to_u64())
+        },
+        .ComplexAck {
+            segmented,
+            more_follows,
+            invoke_id,
+            sequence_number,
+            proposed_window_size,
+            service_choice,
+            service_data,
+        } => {
+            h = mix(h, if segmented { 1u64 } else { 0u64 })
+            h = mix(h, if more_follows { 1u64 } else { 0u64 })
+            h = mix(h, invoke_id.to_u64())
+            h = fold_opt_u8(h, sequence_number)
+            h = fold_opt_u8(h, proposed_window_size)
+            h = mix(h, service_choice.to_u64())
+            if service_choice == bacnet_wire.CONFIRMED_READ_PROPERTY {
+                let ack: bacnet_wire.ReadPropertyAckView = bacnet_wire.ReadPropertyAckView.parse(service_data)?
+                h = fold_oid(h, ack.object_id)
+                h = mix(h, ack.property_id.to_u64())
+                h = fold_opt_u32(h, ack.array_index)
+                h = fold_value_list(h, ack.values_raw)?
+            } else if service_choice == bacnet_wire.CONFIRMED_READ_PROPERTY_MULTIPLE {
+                let ait: bacnet_wire.ReadPropertyMultipleAckIter = bacnet_wire.ReadPropertyMultipleAckIter.new(service_data)
+                let obj_count: u64 = 0u64
+                loop {
+                    let .Some(ar) = ait.next()? else { break }
+                    h = fold_oid(h, ar.object_id)
+                    let pit: bacnet_wire.PropertyResultIter = ar.results()
+                    let pr_count: u64 = 0u64
+                    loop {
+                        let .Some(pr) = pit.next()? else { break }
+                        h = mix(h, pr.property_id.to_u64())
+                        h = fold_opt_u32(h, pr.array_index)
+                        h = match pr.body {
+                            .Values { raw } => fold_value_list(mix(h, 1u64), raw)?,
+                            .Error { error_class, error_code } => mix(mix(mix(h, 2u64), error_class.to_u64()), error_code.to_u64()),
+                        }
+                        pr_count += 1u64
+                    }
+                    h = mix(h, pr_count)
+                    obj_count += 1u64
+                }
+                h = mix(h, obj_count)
+            } else {
+                h = fold_slice(h, service_data)
+            }
+            h
+        },
+        .SegmentAck { negative, server, invoke_id, sequence_number, window_size } => {
+            h = mix(h, if negative { 1u64 } else { 0u64 })
+            h = mix(h, if server { 1u64 } else { 0u64 })
+            h = mix(h, invoke_id.to_u64())
+            h = mix(h, sequence_number.to_u64())
+            mix(h, window_size.to_u64())
+        },
+        .Error { invoke_id, service_choice, error_class, error_code } => {
+            mix(mix(mix(mix(h, invoke_id.to_u64()), service_choice.to_u64()), error_class.to_u64()), error_code.to_u64())
+        },
+        .Reject { invoke_id, reject_reason } => {
+            mix(mix(h, invoke_id.to_u64()), reject_reason.to_u64())
+        },
+        .Abort { server, invoke_id, abort_reason } => {
+            mix(mix(mix(h, if server { 1u64 } else { 0u64 }), invoke_id.to_u64()), abort_reason.to_u64())
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { bacnet_wire.BacnetError } {
+    let it: bacnet_wire.BvlcStreamIter = bacnet_wire.BvlcStreamIter.new(data)
+    let h: u64 = FNV_OFFSET
+    let frame_count: u64 = 0u64
+    loop {
+        let .Some(frame) = it.next()? else { break }
+        h = mix(h, frame.header.bvlc_type.to_u64())
+        h = mix(h, frame.header.function.to_u8().to_u64())
+        h = mix(h, frame.header.length.to_u64())
+        h = match frame.payload {
+            .Result { code } => mix(h, code.to_u64()),
+            .RegisterForeignDevice { ttl_seconds } => mix(h, ttl_seconds.to_u64()),
+            .ForwardedNpdu { origin, npdu } => {
+                let obuf: [u8; 6] = [
+                    origin.ip[0u64],
+                    origin.ip[1u64],
+                    origin.ip[2u64],
+                    origin.ip[3u64],
+                    ((origin.port >> 8u16) & 0xFFu16).to_u8(),
+                    (origin.port & 0xFFu16).to_u8(),
+                ]
+                fold_npdu_and_payload(fold_slice(h, obuf), npdu)?
+            },
+            .OriginalUnicastNpdu { npdu }
+            | .OriginalBroadcastNpdu { npdu }
+            | .DistributeBroadcastToNetwork { npdu } => fold_npdu_and_payload(h, npdu)?,
+            _ => fail bacnet_wire.BacnetError.InvalidBvlcFunction { function: frame.header.function.to_u8() },
+        }
+        frame_count += 1u64
+    }
+    if frame_count == 0u64 {
+        fail bacnet_wire.BacnetError.Truncated { needed: 4u64, available: 0u64 }
+    }
+    h = mix(h, frame_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        bacnet_wire.BacnetError.Truncated { .. }
+        | bacnet_wire.BacnetError.InvalidBvlcType { .. }
+        | bacnet_wire.BacnetError.InvalidBvlcFunction { .. }
+        | bacnet_wire.BacnetError.InvalidBvlcLength { .. }
+        | bacnet_wire.BacnetError.InvalidNpduVersion { .. }
+        | bacnet_wire.BacnetError.ReservedNpduControlBits { .. }
+        | bacnet_wire.BacnetError.InvalidNpduAddress { .. }
+        | bacnet_wire.BacnetError.InvalidNetworkMessageType { .. }
+        | bacnet_wire.BacnetError.UnsupportedApduType { .. }
+        | bacnet_wire.BacnetError.InvalidApdu { .. }
+        | bacnet_wire.BacnetError.UnknownConfirmedService { .. }
+        | bacnet_wire.BacnetError.UnknownUnconfirmedService { .. }
+        | bacnet_wire.BacnetError.InvalidTag { .. }
+        | bacnet_wire.BacnetError.ReservedTagNumber
+        | bacnet_wire.BacnetError.TagNumberOutOfRange { .. }
+        | bacnet_wire.BacnetError.InvalidTagClass { .. }
+        | bacnet_wire.BacnetError.UnexpectedTag { .. }
+        | bacnet_wire.BacnetError.InvalidLength { .. }
+        | bacnet_wire.BacnetError.InvalidBooleanValue { .. }
+        | bacnet_wire.BacnetError.InvalidBitStringUnused { .. }
+        | bacnet_wire.BacnetError.ReservedCharset { .. }
+        | bacnet_wire.BacnetError.InvalidCharacterEncoding
+        | bacnet_wire.BacnetError.InvalidDateYear { .. }
+        | bacnet_wire.BacnetError.ObjectIdOutOfRange { .. }
+        | bacnet_wire.BacnetError.InvalidSegmentation { .. }
+        | bacnet_wire.BacnetError.UnmatchedClosingTag { .. }
+        | bacnet_wire.BacnetError.UnclosedConstructedTag { .. }
+        | bacnet_wire.BacnetError.MaxDepthExceeded { .. }
+        | bacnet_wire.BacnetError.InvalidServicePayload { .. }
+        | bacnet_wire.BacnetError.ValueOutOfRange
+        | bacnet_wire.BacnetError.BufferTooSmall { .. }
+        | bacnet_wire.BacnetError.TrailingBytes { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_bacnet_ashrae135" {
+    let w: bacnet_wire.BacnetWriter = bacnet_wire.BacnetWriter.new()
+    let ai: bacnet_wire.ObjectIdentifier = bacnet_wire.ObjectIdentifier.new(bacnet_wire.OBJ_ANALOG_INPUT, 1u32)?
+    let dev: bacnet_wire.ObjectIdentifier = bacnet_wire.ObjectIdentifier.new(bacnet_wire.OBJ_DEVICE, 1000u32)?
+
+    let m1: u64 = w.begin_bvlc(.OriginalBroadcastNpdu)
+    w.write_npdu_global_broadcast(255u8)?
+    w.write_apdu_unconfirmed_request_header(bacnet_wire.UNCONFIRMED_WHO_IS)
+    w.write_who_is(.Some(1000u32), .Some(1250u32))?
+    w.end_bvlc(m1)?
+
+    let m2: u64 = w.begin_bvlc(.OriginalUnicastNpdu)
+    w.write_npdu_local(false, bacnet_wire.NPDU_PRIORITY_NORMAL)?
+    w.write_apdu_complex_ack_header(bacnet_wire.ComplexAckFlags.unsegmented(), 1u8, .None, .None, bacnet_wire.CONFIRMED_READ_PROPERTY)
+    w.write_read_property_ack_single(ai, bacnet_wire.PROP_PRESENT_VALUE, .None, .Real { bits: std.f32.to_bits(22.5f32) })?
+    w.end_bvlc(m2)?
+
+    let m3: u64 = w.begin_bvlc(.OriginalUnicastNpdu)
+    w.write_npdu_local(false, bacnet_wire.NPDU_PRIORITY_NORMAL)?
+    w.write_apdu_unconfirmed_request_header(bacnet_wire.UNCONFIRMED_I_AM)
+    w.write_i_am(dev, 1476u32, .Both, 260u16)?
+    w.end_bvlc(m3)?
+
+    let wire: Vec<u8> = bacnet_wire.BacnetWriter.into_vec(move w)
+    let cs: u64 = zero_alloc_one_call(wire.view_of())
+    assert cs != REJECTED
+    assert run_kernel(wire.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

@@ -1,0 +1,34 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Modern pure-Rust Android AXML + ARSC parser (`delvinru/apk-info`, crate `apk-info-axml` 1.1.2, Apache-2.0).
+# Dependency & WASM32 audit:
+# - Upstream `abxml 0.8.2` (2019, `SUPERAndroidAnalyzer/abxml-rs`, `MIT/Apache-2.0`) embeds a 30 MiB
+#   `resources/resources.arsc` via `include_bytes!("../resources/resources.arsc")` parsed on every
+#   `Decoder::from_buffer` call, depends on deprecated 2019 crates (`failure 0.1.6`, `env_logger 0.7.1`,
+#   `encoding 0.2.33`, `ansi_term 0.12.1`), and has known UTF-8 length-prefix (`v == 0x80` instead of
+#   `v & 0x80 != 0`) and lifetime issues on modern toolchains.
+# - `apk-info-axml 1.1.2` (`edition = "2024"`, `rust-version = "1.95.0"`, `Apache-2.0`, 20K+ downloads)
+#   depends only on `apk-info-xml`, `bitflags`, `log`, `thiserror`, and `winnow` — zero `libc`, zero
+#   `getrandom`, zero `memmap`, zero embedded framework blobs — compiling cleanly to both Linux x86_64
+#   and freestanding `wasm32-unknown-unknown` with 0 host imports.
+apk-info-axml = "1.1.2"
+apk-info-xml = "1.1.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

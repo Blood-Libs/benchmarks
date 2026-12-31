@@ -1,0 +1,154 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+const CUSTOM_SENTINEL: u8 = 0xAAu8
+const MAX_PACKET_LEN: u64 = 2048u64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { cobs_framing.FramingError } {
+    let total: u64 = data.len()
+    let pos: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    let pkt_count: u64 = 0u64
+    let enc_buf: [u8; 4096] = [0u8; 4096]
+    let dec_buf: [u8; 4096] = [0u8; 4096]
+
+    while pos < total {
+        if pos + 4u64 > total {
+            fail cobs_framing.FramingError.FrameTooShort { needed: 4u64, available: total - pos }
+        }
+        let pkt_len: u64 = read_u32_le(data, pos)
+        pos += 4u64
+        if pkt_len > MAX_PACKET_LEN || pos + pkt_len > total {
+            fail cobs_framing.FramingError.InvalidFrame { decoded_bytes: 0u64 }
+        }
+        let pkt: [u8] = data[pos..pos + pkt_len]
+        pos += pkt_len
+
+        // 1. Standard COBS encode (sentinel 0x00)
+        let enc_len: u64 = cobs_framing.encode(pkt, mut enc_buf)?
+        h = fold_bytes(mix(h, enc_len), enc_buf[0u64..enc_len])
+
+        // 2. Standard COBS decode (sentinel 0x00)
+        let rep: cobs_framing.DecodeReport = cobs_framing.decode(enc_buf[0u64..enc_len], mut dec_buf)?
+        if rep.frame_size != pkt_len || rep.parsed_size != enc_len {
+            fail cobs_framing.FramingError.InvalidFrame { decoded_bytes: rep.frame_size }
+        }
+        h = fold_bytes(mix(h, rep.frame_size), dec_buf[0u64..rep.frame_size])
+
+        // 3. Custom sentinel 0xAA round-trip on every 4th packet
+        if (pkt_count & 3u64) == 0u64 {
+            let s_enc_len: u64 = cobs_framing.encode_with_sentinel(pkt, mut enc_buf, CUSTOM_SENTINEL)?
+            h = fold_bytes(mix(h, s_enc_len), enc_buf[0u64..s_enc_len])
+
+            let s_dec_len: u64 = cobs_framing.decode_with_sentinel(
+                enc_buf[0u64..s_enc_len],
+                mut dec_buf[0u64..s_enc_len],
+                CUSTOM_SENTINEL,
+            )?
+            if s_dec_len != pkt_len {
+                fail cobs_framing.FramingError.InvalidFrame { decoded_bytes: s_dec_len }
+            }
+            h = fold_bytes(mix(h, s_dec_len), dec_buf[0u64..s_dec_len])
+        }
+
+        pkt_count += 1u64
+    }
+
+    if pkt_count == 0u64 {
+        fail cobs_framing.FramingError.EmptyFrame
+    }
+    h = mix(h, pkt_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        cobs_framing.FramingError.EmptyFrame
+        | cobs_framing.FramingError.DestBufTooSmall { .. }
+        | cobs_framing.FramingError.InvalidFrame { .. }
+        | cobs_framing.FramingError.InvalidEscape { .. }
+        | cobs_framing.FramingError.UnexpectedEnd { .. }
+        | cobs_framing.FramingError.BadFcs { .. }
+        | cobs_framing.FramingError.InvalidKissPort { .. }
+        | cobs_framing.FramingError.InvalidKissCommand { .. }
+        | cobs_framing.FramingError.FrameTooShort { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_cobs" {
+    let sample: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Packet 0: empty (0 bytes)
+    sample.push_u32_le(0u32)
+    // Packet 1: [10, 11, 0, 12]
+    sample.push_u32_le(4u32)
+    sample.push_bytes([10u8, 11u8, 0u8, 12u8])
+    // Packet 2: 254 non-zero bytes
+    sample.push_u32_le(254u32)
+    let i: u64 = 1u64
+    while i <= 254u64 {
+        sample.push_byte(i.to_u8())
+        i += 1u64
+    }
+    // Packet 3: [0, 0, 1, 0]
+    sample.push_u32_le(4u32)
+    sample.push_bytes([0u8, 0u8, 1u8, 0u8])
+    // Packet 4 (idx % 4 == 0, custom sentinel 0xAA): [0xAA, 0x00, 0xFF, 0xAA]
+    sample.push_u32_le(4u32)
+    sample.push_bytes([0xAAu8, 0x00u8, 0xFFu8, 0xAAu8])
+
+    let cs: u64 = zero_alloc_one_call(sample.view_of())
+    assert cs != REJECTED
+    assert run_kernel(sample.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call([0u8]) == REJECTED
+}

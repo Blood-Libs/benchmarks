@@ -1,0 +1,346 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+const PT_SEED: u64 = 0x9e37_79b9_7f4a_7c15u64
+const LB_SEED: u64 = 0x517c_c1b7_2722_0a95u64
+const PAIR_SEED: u64 = 0x94d0_49bb_1331_11ebu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_f64(h0: u64, v: f64) -> u64 {
+    let bits: u64 = if v == 0.0f64 { 0u64 } else { std.f64.to_bits(v) }
+    mix(h0, bits)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_raw_unescaped(h0: u64, raw: [u8]) -> u64 {
+    let n: u64 = raw.len()
+    if std.bytes.find_byte(raw, 0u64, n, '\\') >= n {
+        return fold_bytes(mix(h0, n), raw)
+    }
+    let dec_len: u64 = sgf_go.decoded_value_len(raw, false)
+    let h: u64 = mix(h0, dec_len)
+    let pos: u64 = 0u64
+    loop {
+        let .Some(seg) = sgf_go.next_decoded_segment(raw, mut pos, false) else { break }
+        h = fold_bytes(h, seg)
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_point_list(
+    h0: u64,
+    data: [u8],
+    values_start: u64,
+    values_end: u64,
+    max_expanded: u64,
+) -> u64 fails { sgf_go.SgfError } {
+    let it: sgf_go.PointListIter =
+        sgf_go.PointListIter.new(data, values_start, values_end, max_expanded)
+    let xor_acc: u64 = 0u64
+    let add_acc: u64 = 0u64
+    let count: u64 = 0u64
+    loop {
+        let .Some(pt) = it.next()? else { break }
+        let ph: u64 = mix(mix(PT_SEED, pt.x.to_u64()), pt.y.to_u64())
+        xor_acc = xor_acc ^ ph
+        add_acc = add_acc + ph
+        count += 1u64
+    }
+    if count == 0u64 {
+        fail .InvalidPoint { offset: values_start }
+    }
+    mix(mix(mix(h0, count), xor_acc), add_acc)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { sgf_go.SgfError } {
+    let lim: sgf_go.SgfLimits = sgf_go.SgfLimits.default()
+    let opts: sgf_go.ParseOptions = sgf_go.ParseOptions.default()
+    let stream: sgf_go.SgfStream = sgf_go.SgfStream.new(data, opts, lim)?
+
+    let h: u64 = FNV_OFFSET
+    let tree_count: u64 = 0u64
+    let node_count: u64 = 0u64
+    let move_count: u64 = 0u64
+
+    loop {
+        let .Some(ev) = stream.next()? else { break }
+        match ev {
+            .TreeStart { .. } => {
+                tree_count += 1u64
+                h = mix(h, 0x2001u64)
+            }
+            .NodeStart { depth, .. } => {
+                node_count += 1u64
+                h = mix(h, 0x2002u64)
+                h = mix(h, depth)
+            }
+            .Property { ident_start, ident_end, kind, values_start, values_end, value_count } => {
+                h = mix(h, kind.tag_id())
+                match kind {
+                    .B | .W => {
+                        move_count += 1u64
+                        if value_count != 1u64 {
+                            fail .InvalidPoint { offset: values_start }
+                        }
+                        let raw: [u8] = data[(values_start + 1u64)..(values_end - 1u64)]
+                        let .Some(mv) = sgf_go.parse_go_move_bytes(raw) else {
+                            fail .InvalidPoint { offset: values_start }
+                        }
+                        match mv {
+                            .Pass => { h = mix(h, 0u64) }
+                            .Play(pt) => {
+                                h = mix(mix(mix(h, 1u64), pt.x.to_u64()), pt.y.to_u64())
+                            }
+                        }
+                    }
+                    .KO | .DO | .IT => {
+                        if value_count != 1u64 || values_end - values_start != 2u64 {
+                            fail .UnexpectedProperty { offset: values_start }
+                        }
+                    }
+                    .MN | .FF | .GM | .ST | .OB | .OW | .PM | .HA => {
+                        if value_count != 1u64 {
+                            fail .InvalidNumber { offset: values_start }
+                        }
+                        let raw: [u8] = data[(values_start + 1u64)..(values_end - 1u64)]
+                        let .Some(v) = sgf_go.parse_sgf_i64_bytes(raw) else {
+                            fail .InvalidNumber { offset: values_start }
+                        }
+                        if kind == .HA && v < 2i64 {
+                            fail .InvalidNumber { offset: values_start }
+                        }
+                        h = mix(h, v.to_u64())
+                    }
+                    .KM | .TM | .BL | .WL | .V => {
+                        if value_count != 1u64 {
+                            fail .InvalidNumber { offset: values_start }
+                        }
+                        let raw: [u8] = data[(values_start + 1u64)..(values_end - 1u64)]
+                        let .Some(v) = sgf_go.parse_sgf_f64_bytes(raw) else {
+                            fail .InvalidNumber { offset: values_start }
+                        }
+                        h = fold_f64(h, v)
+                    }
+                    .SZ => {
+                        if value_count != 1u64 {
+                            fail .InvalidBoardSize { offset: values_start }
+                        }
+                        let raw: [u8] = data[(values_start + 1u64)..(values_end - 1u64)]
+                        let .Some(sz) = sgf_go.parse_board_size_bytes(raw) else {
+                            fail .InvalidBoardSize { offset: values_start }
+                        }
+                        h = mix(mix(h, sz.width.to_u64()), sz.height.to_u64())
+                    }
+                    .PL => {
+                        if value_count != 1u64 {
+                            fail .UnexpectedProperty { offset: values_start }
+                        }
+                        let raw: [u8] = data[(values_start + 1u64)..(values_end - 1u64)]
+                        let .Some(c) = sgf_go.parse_color_bytes(raw) else {
+                            fail .UnexpectedProperty { offset: values_start }
+                        }
+                        h = mix(h, if c == .Black { 1u64 } else { 2u64 })
+                    }
+                    .DM | .GB | .GW | .HO | .UC | .BM | .TE => {
+                        if value_count != 1u64 {
+                            fail .UnexpectedProperty { offset: values_start }
+                        }
+                        let raw: [u8] = data[(values_start + 1u64)..(values_end - 1u64)]
+                        let .Some(d) = sgf_go.parse_double_bytes(raw) else {
+                            fail .UnexpectedProperty { offset: values_start }
+                        }
+                        h = mix(h, if d == .One { 1u64 } else { 2u64 })
+                    }
+                    .AB | .AW | .AE | .CR | .SQ | .TR | .MA | .SL | .DD | .TB | .TW | .VW => {
+                        h = fold_point_list(h, data, values_start, values_end, lim.max_expanded_points)?
+                    }
+                    .AR | .LN => {
+                        let it: sgf_go.PropValueIter =
+                            sgf_go.PropValueIter.new(data, values_start, values_end)
+                        let xor_acc: u64 = 0u64
+                        let add_acc: u64 = 0u64
+                        let cnt: u64 = 0u64
+                        loop {
+                            let .Some(sp) = it.next() else { break }
+                            let raw: [u8] = data[sp.start..sp.end]
+                            if raw.len() != 5u64 || raw[2u64] != ':' {
+                                fail .InvalidPoint { offset: sp.start }
+                            }
+                            let .Some(p1) = sgf_go.parse_go_point_bytes(raw[0u64..2u64]) else {
+                                fail .InvalidPoint { offset: sp.start }
+                            }
+                            let .Some(p2) = sgf_go.parse_go_point_bytes(raw[3u64..5u64]) else {
+                                fail .InvalidPoint { offset: sp.start }
+                            }
+                            if p1 == p2 {
+                                fail .InvalidPoint { offset: sp.start }
+                            }
+                            let eh: u64 = mix(
+                                mix(
+                                    mix(mix(PAIR_SEED, p1.x.to_u64()), p1.y.to_u64()),
+                                    p2.x.to_u64(),
+                                ),
+                                p2.y.to_u64(),
+                            )
+                            xor_acc = xor_acc ^ eh
+                            add_acc = add_acc + eh
+                            cnt += 1u64
+                        }
+                        h = mix(mix(mix(h, cnt), xor_acc), add_acc)
+                    }
+                    .LB => {
+                        let it: sgf_go.PropValueIter =
+                            sgf_go.PropValueIter.new(data, values_start, values_end)
+                        let xor_acc: u64 = 0u64
+                        let add_acc: u64 = 0u64
+                        let cnt: u64 = 0u64
+                        loop {
+                            let .Some(sp) = it.next() else { break }
+                            let raw: [u8] = data[sp.start..sp.end]
+                            let .Some(colon) = sgf_go.find_compose_colon(raw) else {
+                                fail .InvalidPoint { offset: sp.start }
+                            }
+                            let .Some(pt) = sgf_go.parse_go_point_bytes(raw[0u64..colon]) else {
+                                fail .InvalidPoint { offset: sp.start }
+                            }
+                            let txt_raw: [u8] = raw[(colon + 1u64)..raw.len()]
+                            let lh: u64 = fold_raw_unescaped(
+                                mix(mix(LB_SEED, pt.x.to_u64()), pt.y.to_u64()),
+                                txt_raw,
+                            )
+                            xor_acc = xor_acc ^ lh
+                            add_acc = add_acc + lh
+                            cnt += 1u64
+                        }
+                        h = mix(mix(mix(h, cnt), xor_acc), add_acc)
+                    }
+                    .AP => {
+                        if value_count != 1u64 {
+                            fail .UnexpectedProperty { offset: values_start }
+                        }
+                        let raw: [u8] = data[(values_start + 1u64)..(values_end - 1u64)]
+                        let .Some(colon) = sgf_go.find_compose_colon(raw) else {
+                            fail .UnexpectedProperty { offset: values_start }
+                        }
+                        h = fold_raw_unescaped(h, raw[0u64..colon])
+                        h = fold_raw_unescaped(h, raw[(colon + 1u64)..raw.len()])
+                    }
+                    .FG => {
+                        if value_count != 1u64 {
+                            fail .UnexpectedProperty { offset: values_start }
+                        }
+                        let raw: [u8] = data[(values_start + 1u64)..(values_end - 1u64)]
+                        if raw.is_empty() {
+                            h = mix(h, 0u64)
+                        } else {
+                            let .Some(colon) = sgf_go.find_compose_colon(raw) else {
+                                fail .UnexpectedProperty { offset: values_start }
+                            }
+                            let .Some(fl) = sgf_go.parse_sgf_i64_bytes(raw[0u64..colon]) else {
+                                fail .InvalidNumber { offset: values_start }
+                            }
+                            h = fold_raw_unescaped(
+                                mix(mix(h, 1u64), fl.to_u64()),
+                                raw[(colon + 1u64)..raw.len()],
+                            )
+                        }
+                    }
+                    .Unknown => {
+                        let id_raw: [u8] = data[ident_start..ident_end]
+                        h = mix(fold_bytes(mix(h, id_raw.len()), id_raw), value_count)
+                        let it: sgf_go.PropValueIter =
+                            sgf_go.PropValueIter.new(data, values_start, values_end)
+                        loop {
+                            let .Some(sp) = it.next() else { break }
+                            h = fold_raw_unescaped(h, data[sp.start..sp.end])
+                        }
+                    }
+                    _ => {
+                        if value_count != 1u64 {
+                            fail .UnexpectedProperty { offset: values_start }
+                        }
+                        let raw: [u8] = data[(values_start + 1u64)..(values_end - 1u64)]
+                        h = fold_raw_unescaped(h, raw)
+                    }
+                }
+            }
+            .NodeEnd { children_count, .. } => {
+                h = mix(h, 0x2003u64)
+                h = mix(h, children_count)
+            }
+            .TreeEnd { .. } => {
+                h = mix(h, 0x2004u64)
+            }
+        }
+    }
+
+    if tree_count == 0u64 || node_count == 0u64 {
+        return REJECTED
+    }
+    h = mix(mix(mix(h, tree_count), node_count), move_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let r: Result<u64, sgf_go.SgfError> = try one_call_inner(data)
+    match r {
+        .Ok(v) => v,
+        .Err(_) => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_sgf_go" {
+    let sample: str = "(;FF[4]GM[1]CA[UTF-8]AP[GoBench:1.0]SZ[19]KM[6.5]HA[2]PB[Sato]PW[Park]BR[9p]WR[8p]RE[B+R]DT[2026-04-01]AB[dd][pp]C[Smoke \\] \\\\ 定石];W[dp]WL[1800]LB[dp:A][pd:B]CR[jd]TR[jj:jk]AR[dp:pd];B[pd](;W[];B[tt])(;W[qf]C[Branch]))"
+    let cs: u64 = zero_alloc_one_call(sample)
+    assert cs != REJECTED
+    assert run_kernel(sample, 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("()") == REJECTED
+}

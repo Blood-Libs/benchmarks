@@ -1,0 +1,27 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Upstream Rust nginx.conf parser, AST, and formatter (`tailhook/nginx-config`,
+# MIT/Apache-2.0, 31K+ downloads on crates.io). `default-features = false` disables
+# optional `fuzzy_errors` (`strsim` + debug `println!` in error formatting).
+# Core deps: `combine 3.5+`, `failure 0.1+` (with `backtrace` noop backend on wasm32),
+# `matches 0.1+`.
+nginx-config = { version = "0.13.2", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

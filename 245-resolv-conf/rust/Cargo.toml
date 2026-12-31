@@ -1,0 +1,27 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Upstream `resolv-conf 0.7.6` (MIT OR Apache-2.0, zero external dependencies).
+# `default-features = false` keeps zero extra features; `Config::parse` is pure
+# in-memory byte parsing. On `wasm32-unknown-unknown`, `Config::get_system_domain`
+# (which declares `extern "C" { fn gethostname }`) is uncalled and eliminated by
+# fat LTO + wasm-ld --gc-sections -> 0 host imports.
+resolv-conf = { version = "0.7.6", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

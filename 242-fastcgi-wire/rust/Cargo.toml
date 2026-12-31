@@ -1,0 +1,32 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official upstream Rust FastCGI 1.0 protocol crate (`ferronweb/cegla`, MIT license,
+# 22K+ downloads on `cegla-fcgi`, 44K+ downloads on `cegla`).
+# `default-features = false` disables the high-level async `client`/`server` features while
+# exposing the full synchronous `cegla_fcgi::protocol` wire codec (`Record::decode`,
+# `NameValuePair::decode`, `constants::{RecordType, Role, ProtocolStatus, FCGI_VERSION_1,
+# FCGI_KEEP_CONN}`). All remaining dependencies (`tokio` `rt`+`macros`+`io-util`,
+# `tokio-util` `codec`+`io`, `parking_lot` with `wasm.rs`, `async-channel`, `hashlink`,
+# `http`, `bytes`, `memchr`) carry zero OS/FS/net/getrandom/wasm-bindgen requirements on
+# `wasm32-unknown-unknown`, and `lto = "fat"` eliminates unused async runtime items so both
+# Linux x86_64 Native and freestanding `wasm32-unknown-unknown` (0 host imports) build cleanly.
+cegla-fcgi = { version = "0.2.3", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
