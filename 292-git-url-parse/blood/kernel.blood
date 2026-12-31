@@ -1,0 +1,224 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h_in: u64, b: [u8]) -> u64 {
+    let n: u64 = b.len()
+    let h: u64 = mix(h_in, n)
+    let i: u64 = 0u64
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_bytes(h_in: u64, opt: Option<[u8]>) -> u64 {
+    match opt {
+        .Some(b) => fold_bytes(mix(h_in, 1u64), b),
+        .None => mix(h_in, 0u64),
+    }
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+@inline(always)
+priv fn read_u16_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u16_le(data, at).to_u64()
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 16u64 {
+        return REJECTED
+    }
+    // Header magic "GUP1"
+    if data[0u64] != 0x47u8 || data[1u64] != 0x55u8 || data[2u64] != 0x50u8 || data[3u64] != 0x31u8 {
+        return REJECTED
+    }
+    let count: u64 = read_u32_le(data, 4u64)
+    let expected_ok: u64 = read_u32_le(data, 8u64)
+    let expected_prov_ok: u64 = read_u32_le(data, 12u64)
+    if count == 0u64 {
+        return REJECTED
+    }
+
+    let pos: u64 = 16u64
+    let h: u64 = FNV_OFFSET
+    let ok_count: u64 = 0u64
+    let err_count: u64 = 0u64
+    let prov_ok: u64 = 0u64
+
+    let idx: u64 = 0u64
+    while idx < count {
+        if pos + 3u64 > n {
+            return REJECTED
+        }
+        let ptag: u8 = data[pos]
+        let rlen: u64 = read_u16_le(data, pos + 1u64)
+        pos += 3u64
+        if pos + rlen > n {
+            return REJECTED
+        }
+        let rec: [u8] = data[pos..pos + rlen]
+        pos += rlen
+
+        match try git_url_parse.parse_bytes(rec) {
+            .Ok(u) => {
+                ok_count += 1u64
+                h = mix(h, 1u64)
+                h = fold_opt_bytes(h, u.scheme_bytes(rec))
+                h = fold_opt_bytes(h, u.user_bytes(rec))
+                h = fold_opt_bytes(h, u.password_bytes(rec))
+                h = fold_opt_bytes(h, u.host_bytes(rec))
+                match u.port {
+                    .Some(port) => {
+                        h = mix(h, 1u64)
+                        h = mix(h, port.to_u64())
+                    },
+                    .None => {
+                        h = mix(h, 0u64)
+                    },
+                }
+                h = fold_bytes(h, u.path_bytes(rec))
+                h = mix(h, if u.print_scheme { 1u64 } else { 0u64 })
+                h = mix(h, if u.has_git_suffix(rec) { 1u64 } else { 0u64 })
+
+                if ptag == 1u8 {
+                    match try u.generic_provider(rec) {
+                        .Ok(gp) => {
+                            prov_ok += 1u64
+                            h = mix(h, 11u64)
+                            h = fold_bytes(h, gp.owner_bytes(rec))
+                            h = fold_bytes(h, gp.repo_bytes(rec))
+                        },
+                        .Err(pe) => {
+                            h = mix(h, 10u64)
+                            h = mix(h, pe.code())
+                        },
+                    }
+                } else if ptag == 2u8 {
+                    match try u.gitlab_provider(rec) {
+                        .Ok(gl) => {
+                            prov_ok += 1u64
+                            h = mix(h, 21u64)
+                            h = fold_bytes(h, gl.owner_bytes(rec))
+                            h = mix(h, gl.subgroup_count)
+                            let sgi: u64 = 0u64
+                            while sgi < gl.subgroup_count {
+                                if gl.subgroup_at(rec, sgi) is .Some(sg) {
+                                    h = fold_bytes(h, sg)
+                                }
+                                sgi += 1u64
+                            }
+                            h = fold_bytes(h, gl.repo_bytes(rec))
+                        },
+                        .Err(pe) => {
+                            h = mix(h, 20u64)
+                            h = mix(h, pe.code())
+                        },
+                    }
+                } else if ptag == 3u8 {
+                    match try u.azure_devops_provider(rec) {
+                        .Ok(az) => {
+                            prov_ok += 1u64
+                            h = mix(h, 31u64)
+                            h = fold_bytes(h, az.org_bytes(rec))
+                            h = fold_bytes(h, az.project_bytes(rec))
+                            h = fold_bytes(h, az.repo_bytes(rec))
+                        },
+                        .Err(pe) => {
+                            h = mix(h, 30u64)
+                            h = mix(h, pe.code())
+                        },
+                    }
+                } else {
+                    h = mix(h, 40u64)
+                }
+            },
+            .Err(err) => {
+                err_count += 1u64
+                h = mix(h, 0u64)
+                h = mix(h, err.code())
+            },
+        }
+
+        idx += 1u64
+    }
+
+    if pos != n || ok_count != expected_ok || prov_ok != expected_prov_ok {
+        return REJECTED
+    }
+
+    h = mix(h, ok_count)
+    h = mix(h, err_count)
+    h = mix(h, prov_ok)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+priv fn push_rec(mut out: std.bytes.Bytes, ptag: u8, s: str) {
+    out.push_byte(ptag)
+    out.push_u16_le(s.len().to_u16())
+    out.push_str(s)
+}
+
+test "bench_kernel_smoke_zero_alloc_git_url_parse" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("GUP1")
+    b.push_u32_le(8u32) // count
+    b.push_u32_le(6u32) // expected_ok
+    b.push_u32_le(4u32) // expected_prov_ok
+
+    push_rec(mut b, 1u8, "https://github.com/tjtelan/git-url-parse-rs.git")
+    push_rec(mut b, 1u8, "git@bitbucket.org:team/service.git")
+    push_rec(mut b, 2u8, "https://gitlab.com/gitlab-org/sbom/systems/gitlab-core.git")
+    push_rec(mut b, 3u8, "git@ssh.dev.azure.com:v3/CompanyName/ProjectName/RepoName.git")
+    push_rec(mut b, 0u8, "../local-repo.git")
+    push_rec(mut b, 1u8, "file:///home/user/Documents/")
+    push_rec(mut b, 1u8, "https://example.org:70000")
+    push_rec(mut b, 1u8, "ssh://user:pass@github.com/owner/repo.git")
+
+    let cs: u64 = zero_alloc_one_call(b.view_of())
+    assert cs != REJECTED
+    assert run_kernel(b.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("BAD1") == REJECTED
+}

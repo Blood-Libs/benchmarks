@@ -1,0 +1,178 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+@inline(always)
+priv fn read_u16_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u16_le(data, at).to_u64()
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 16u64 {
+        return REJECTED
+    }
+    // Header magic "BID1"
+    if data[0u64] != 0x42u8 || data[1u64] != 0x49u8 || data[2u64] != 0x44u8 || data[3u64] != 0x31u8 {
+        return REJECTED
+    }
+    let count: u64 = read_u32_le(data, 4u64)
+    let max_rec_len: u64 = read_u32_le(data, 8u64)
+    if count == 0u64 {
+        return REJECTED
+    }
+
+    let sc: unicode_bidi.BidiScratch = unicode_bidi.BidiScratch.with_capacity(max_rec_len)
+    let pos: u64 = 16u64
+    let h: u64 = FNV_OFFSET
+    let total_paragraphs: u64 = 0u64
+    let total_visual_runs: u64 = 0u64
+    let total_reordered_bytes: u64 = 0u64
+
+    let idx: u64 = 0u64
+    while idx < count {
+        if pos + 3u64 > n {
+            return REJECTED
+        }
+        let mode: u8 = data[pos]
+        let rlen: u64 = read_u16_le(data, pos + 1u64)
+        pos += 3u64
+        if pos + rlen > n {
+            return REJECTED
+        }
+
+        let default_level: Option<unicode_bidi.Level> = if mode == 0u8 {
+            .None
+        } else if mode == 1u8 {
+            .Some(unicode_bidi.LTR_LEVEL)
+        } else if mode == 2u8 {
+            .Some(unicode_bidi.RTL_LEVEL)
+        } else {
+            return REJECTED
+        }
+
+        let text_sl: [u8] = data[pos..pos + rlen]
+        pos += rlen
+
+        // Full UAX #9 paragraph split & level resolution (P1-P3, X1-X10, W1-W7, N0-N2, I1-I2)
+        sc.analyze(text_sl, default_level)
+        let para_count: u64 = sc.paragraphs.len()
+        h = mix(h, para_count)
+        h = fold_bytes(h, sc.levels.view_of()[0u64..rlen])
+
+        let p: u64 = 0u64
+        while p < para_count {
+            let para: unicode_bidi.ParagraphInfo = sc.paragraphs[p]
+            let ps: u64 = para.range.start
+            let pe: u64 = para.range.end
+            let plen: u64 = pe - ps
+
+            h = mix(h, ps)
+            h = mix(h, pe)
+            h = mix(h, para.level.number().to_u64())
+
+            // L1 reordered levels + L2 visual runs
+            let rc: u64 = sc.visual_runs_line(text_sl, p, ps, pe)
+            h = mix(h, rc)
+            h = fold_bytes(h, sc.reordered_levels.view_of()[0u64..plen])
+
+            let vr: [unicode_bidi.LevelRun] = sc.visual_runs.view_of()
+            let r: u64 = 0u64
+            while r < rc {
+                h = mix(h, vr[r].start)
+                h = mix(h, vr[r].end)
+                r += 1u64
+            }
+
+            // Visually reordered UTF-8 line
+            let wl: u64 = sc.reorder_visual_runs_to_out(text_sl, ps, pe)
+            total_reordered_bytes += wl
+            h = fold_bytes(mix(h, wl), sc.line_out.view_of()[0u64..wl])
+
+            total_paragraphs += 1u64
+            total_visual_runs += rc
+            p += 1u64
+        }
+
+        idx += 1u64
+    }
+
+    if pos != n {
+        return REJECTED
+    }
+
+    h = mix(h, total_paragraphs)
+    h = mix(h, total_visual_runs)
+    h = mix(h, total_reordered_bytes)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+priv fn push_rec(mut out: std.bytes.Bytes, mode: u8, s: str) {
+    out.push_byte(mode)
+    out.push_u16_le(s.len().to_u16())
+    out.push_str(s)
+}
+
+test "bench_kernel_smoke_unicode_bidi" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("BID1")
+    b.push_u32_le(5u32)
+    b.push_u32_le(96u32)
+    b.push_u32_le(0u32)
+
+    push_rec(mut b, 0u8, "Pure ASCII fast path exceeding 32 bytes for SIMD u8x32 scan!")
+    push_rec(mut b, 0u8, "\u{05D0}\u{05D1}(\u{05D2}\u{05D3}[&ef].)gh")
+    push_rec(mut b, 1u8, "\u{0627}\u{0644}\u{0639}\u{0631}\u{0628}\u{064A}\u{0629} 2026 + $12.50")
+    push_rec(mut b, 2u8, "Hello, \u{2068}\u{202E}world\u{202C}\u{2069}!")
+    push_rec(mut b, 0u8, "a \u{05D0}.\r\n\u{05D2}   ")
+
+    let cs: u64 = one_call(b.view_of())
+    assert cs != REJECTED
+    assert run_kernel(b.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("BAD1") == REJECTED
+}

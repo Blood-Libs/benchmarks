@@ -1,0 +1,28 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Upstream `git-url-parse 0.6.0` (`tjtelan/git-url-parse-rs`, MIT).
+# Vendored minimally under `vendor/git-url-parse-0.6.0` with a 4-line Rust 1.101
+# E0038 fix in `src/types/spec.rs` (simplifying `<dyn Parser<..., Output = T> as
+# Parser<...>>::Output` to `T`; zero behavioral change). All transitive deps
+# (`nom`, `memchr`, `url`, `idna`/`icu_*`, `percent-encoding`) are pure Rust
+# with 0 host imports on `wasm32-unknown-unknown`.
+git-url-parse = { version = "0.6.0", path = "vendor/git-url-parse-0.6.0" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

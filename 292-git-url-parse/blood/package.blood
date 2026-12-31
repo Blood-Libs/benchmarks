@@ -1,0 +1,8 @@
+Package {
+    name: "bench_kernel"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "git_url_parse", caps: [] }
+    ]
+}

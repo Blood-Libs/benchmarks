@@ -1,0 +1,25 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Upstream `strsim 0.11.1` (`rapidfuzz/strsim-rs`, MIT, 1.48B+ downloads).
+# 100% pure Rust (`std` only, 0 dependencies, `#![forbid(unsafe_code)]`),
+# compiling freestanding on `wasm32-unknown-unknown` with 0 host imports.
+strsim = "=0.11.1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

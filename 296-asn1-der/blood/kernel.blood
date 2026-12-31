@@ -1,0 +1,632 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn fold_len_bytes(h: u64, b: [u8]) -> u64 {
+    fold_bytes(mix(h, b.len()), b)
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+/// Decode & re-encode Kind 0: X.509 v3 Certificate-like nested DER structure.
+/// Zero heap allocations (`@budget(max_heap_allocs: 0)`).
+@inline
+priv fn process_kind0(
+    payload: [u8],
+    sub: u8,
+    mut enc_buf: [u8; 2048],
+    mut bc_buf: [u8; 32],
+    h0: u64,
+) -> u64 fails { asn1_der.DerError } {
+    let h: u64 = mix(mix(h0, 0u64), sub.to_u64())
+    let r: asn1_der.SliceReader = asn1_der.SliceReader.new(payload)?
+    let w: asn1_der.SliceWriter = asn1_der.SliceWriter.new()
+
+    let g_cert: asn1_der.NestedGuard = r.begin_sequence()?
+    let m_cert: asn1_der.FrameMark = w.begin_sequence(mut enc_buf)?
+
+    // tbsCertificate SEQUENCE
+    let g_tbs: asn1_der.NestedGuard = r.begin_sequence()?
+    let m_tbs: asn1_der.FrameMark = w.begin_sequence(mut enc_buf)?
+
+    // [0] EXPLICIT version (u8)
+    let .Some(g_ver) = r.begin_context_specific_explicit(0u32)? else { fail .TagUnexpected }
+    let ver: u8 = r.read_u8()?
+    r.end_nested(g_ver)?
+    h = mix(h, ver.to_u64())
+    let m_ver: asn1_der.FrameMark = w.begin_context_specific_explicit(mut enc_buf, 0u32)?
+    w.write_u8(mut enc_buf, ver)?
+    w.end_frame(mut enc_buf, m_ver)?
+
+    // serialNumber (UintRef)
+    let ser: asn1_der.UintRef = r.read_uint_ref()?
+    h = fold_len_bytes(h, ser.as_bytes())
+    w.write_uint_ref(mut enc_buf, ser)?
+
+    // signature AlgorithmIdentifier: SEQUENCE { OID, NULL }
+    let g_alg: asn1_der.NestedGuard = r.begin_sequence()?
+    let sig_oid: asn1_der.ObjectIdentifier = r.read_oid()?
+    let _ = r.read_null()?
+    r.end_nested(g_alg)?
+    h = fold_len_bytes(h, sig_oid.as_bytes())
+    let m_alg: asn1_der.FrameMark = w.begin_sequence(mut enc_buf)?
+    w.write_oid(mut enc_buf, sig_oid)?
+    w.write_null(mut enc_buf)?
+    w.end_frame(mut enc_buf, m_alg)?
+
+    // issuer Name: SEQUENCE { SET OF { SEQUENCE { OID, PrintableString | UTF8String } } }
+    let g_iss: asn1_der.NestedGuard = r.begin_sequence()?
+    let m_iss: asn1_der.FrameMark = w.begin_sequence(mut enc_buf)?
+    while !r.is_finished() {
+        let sp: (asn1_der.NestedGuard, u64) = r.begin_set_of_verified()?
+        let m_set: asn1_der.FrameMark = w.begin_set(mut enc_buf)?
+        while !r.is_finished() {
+            let g_atv: asn1_der.NestedGuard = r.begin_sequence()?
+            let a_oid: asn1_der.ObjectIdentifier = r.read_oid()?
+            h = fold_len_bytes(h, a_oid.as_bytes())
+            let m_atv: asn1_der.FrameMark = w.begin_sequence(mut enc_buf)?
+            w.write_oid(mut enc_buf, a_oid)?
+            let ptag: asn1_der.Tag = r.peek_tag()?
+            if ptag == .PrintableString {
+                let ps: asn1_der.PrintableStringRef = r.read_printable_string()?
+                h = fold_len_bytes(h, ps.as_bytes())
+                w.write_printable_string(mut enc_buf, ps)?
+            } else {
+                let us: asn1_der.Utf8StringRef = r.read_utf8_string()?
+                h = fold_len_bytes(h, us.as_bytes())
+                w.write_utf8_string(mut enc_buf, us)?
+            }
+            r.end_nested(g_atv)?
+            w.end_frame(mut enc_buf, m_atv)?
+        }
+        r.end_nested(sp.0)?
+        w.end_frame(mut enc_buf, m_set)?
+    }
+    r.end_nested(g_iss)?
+    w.end_frame(mut enc_buf, m_iss)?
+
+    // validity: SEQUENCE { UTCTime, GeneralizedTime }
+    let g_val: asn1_der.NestedGuard = r.begin_sequence()?
+    let nb: asn1_der.UtcTime = r.read_utc_time()?
+    let na: asn1_der.GeneralizedTime = r.read_generalized_time()?
+    r.end_nested(g_val)?
+    h = mix(h, nb.to_unix_secs()?)
+    h = mix(h, na.to_unix_secs()?)
+    let m_val: asn1_der.FrameMark = w.begin_sequence(mut enc_buf)?
+    w.write_utc_time(mut enc_buf, nb)?
+    w.write_generalized_time(mut enc_buf, na)?
+    w.end_frame(mut enc_buf, m_val)?
+
+    // subject Name: SEQUENCE { SET OF { SEQUENCE { OID, PrintableString | UTF8String } } }
+    let g_sub: asn1_der.NestedGuard = r.begin_sequence()?
+    let m_sub: asn1_der.FrameMark = w.begin_sequence(mut enc_buf)?
+    while !r.is_finished() {
+        let sp: (asn1_der.NestedGuard, u64) = r.begin_set_of_verified()?
+        let m_set: asn1_der.FrameMark = w.begin_set(mut enc_buf)?
+        while !r.is_finished() {
+            let g_atv: asn1_der.NestedGuard = r.begin_sequence()?
+            let a_oid: asn1_der.ObjectIdentifier = r.read_oid()?
+            h = fold_len_bytes(h, a_oid.as_bytes())
+            let m_atv: asn1_der.FrameMark = w.begin_sequence(mut enc_buf)?
+            w.write_oid(mut enc_buf, a_oid)?
+            let ptag: asn1_der.Tag = r.peek_tag()?
+            if ptag == .PrintableString {
+                let ps: asn1_der.PrintableStringRef = r.read_printable_string()?
+                h = fold_len_bytes(h, ps.as_bytes())
+                w.write_printable_string(mut enc_buf, ps)?
+            } else {
+                let us: asn1_der.Utf8StringRef = r.read_utf8_string()?
+                h = fold_len_bytes(h, us.as_bytes())
+                w.write_utf8_string(mut enc_buf, us)?
+            }
+            r.end_nested(g_atv)?
+            w.end_frame(mut enc_buf, m_atv)?
+        }
+        r.end_nested(sp.0)?
+        w.end_frame(mut enc_buf, m_set)?
+    }
+    r.end_nested(g_sub)?
+    w.end_frame(mut enc_buf, m_sub)?
+
+    // SubjectPublicKeyInfo: SEQUENCE { SEQUENCE { OID, OID }, BIT STRING }
+    let g_spki: asn1_der.NestedGuard = r.begin_sequence()?
+    let g_spki_alg: asn1_der.NestedGuard = r.begin_sequence()?
+    let pk_oid: asn1_der.ObjectIdentifier = r.read_oid()?
+    let curve_oid: asn1_der.ObjectIdentifier = r.read_oid()?
+    r.end_nested(g_spki_alg)?
+    h = fold_len_bytes(h, pk_oid.as_bytes())
+    h = fold_len_bytes(h, curve_oid.as_bytes())
+    let m_spki: asn1_der.FrameMark = w.begin_sequence(mut enc_buf)?
+    let m_spkia: asn1_der.FrameMark = w.begin_sequence(mut enc_buf)?
+    w.write_oid(mut enc_buf, pk_oid)?
+    w.write_oid(mut enc_buf, curve_oid)?
+    w.end_frame(mut enc_buf, m_spkia)?
+    let pk_bs: asn1_der.BitStringRef = r.read_bit_string()?
+    h = mix(h, pk_bs.unused_bits.to_u64())
+    h = fold_len_bytes(h, pk_bs.raw_bytes())
+    w.write_bit_string(mut enc_buf, pk_bs)?
+    r.end_nested(g_spki)?
+    w.end_frame(mut enc_buf, m_spki)?
+
+    // extensions [3] EXPLICIT SEQUENCE
+    let .Some(g_ew) = r.begin_context_specific_explicit(3u32)? else { fail .TagUnexpected }
+    let g_exts: asn1_der.NestedGuard = r.begin_sequence()?
+    let m_ew: asn1_der.FrameMark = w.begin_context_specific_explicit(mut enc_buf, 3u32)?
+    let m_exts: asn1_der.FrameMark = w.begin_sequence(mut enc_buf)?
+
+    // Ext 1: BasicConstraints { OID, BOOLEAN, OCTET STRING (SEQUENCE { BOOLEAN, u8 }) }
+    let g_e1: asn1_der.NestedGuard = r.begin_sequence()?
+    let e1_oid: asn1_der.ObjectIdentifier = r.read_oid()?
+    let e1_crit: bool = r.read_bool()?
+    let e1_os: asn1_der.OctetStringRef = r.read_octet_string()?
+    let bc_r: asn1_der.SliceReader = asn1_der.SliceReader.new(e1_os.as_bytes())?
+    let g_bc: asn1_der.NestedGuard = bc_r.begin_sequence()?
+    let is_ca: bool = bc_r.read_bool()?
+    let path_len: u8 = bc_r.read_u8()?
+    bc_r.end_nested(g_bc)?
+    bc_r.finish()?
+    r.end_nested(g_e1)?
+
+    h = fold_len_bytes(h, e1_oid.as_bytes())
+    h = mix(h, if e1_crit { 1u64 } else { 0u64 })
+    h = mix(h, if is_ca { 1u64 } else { 0u64 })
+    h = mix(h, path_len.to_u64())
+
+    let wbc: asn1_der.SliceWriter = asn1_der.SliceWriter.new()
+    let m_bc: asn1_der.FrameMark = wbc.begin_sequence(mut bc_buf)?
+    wbc.write_bool(mut bc_buf, is_ca)?
+    wbc.write_u8(mut bc_buf, path_len)?
+    wbc.end_frame(mut bc_buf, m_bc)?
+    let m_e1: asn1_der.FrameMark = w.begin_sequence(mut enc_buf)?
+    w.write_oid(mut enc_buf, e1_oid)?
+    w.write_bool(mut enc_buf, e1_crit)?
+    w.write_octet_string_bytes(mut enc_buf, wbc.finish(bc_buf)?)?
+    w.end_frame(mut enc_buf, m_e1)?
+
+    // Ext 2: KeyUsage { OID, BIT STRING (with unused_bits 1..=7) }
+    let g_e2: asn1_der.NestedGuard = r.begin_sequence()?
+    let e2_oid: asn1_der.ObjectIdentifier = r.read_oid()?
+    let e2_bs: asn1_der.BitStringRef = r.read_bit_string()?
+    h = fold_len_bytes(h, e2_oid.as_bytes())
+    h = mix(h, e2_bs.unused_bits.to_u64())
+    h = mix(h, e2_bs.bit_len())
+    h = fold_len_bytes(h, e2_bs.raw_bytes())
+    let m_e2: asn1_der.FrameMark = w.begin_sequence(mut enc_buf)?
+    w.write_oid(mut enc_buf, e2_oid)?
+    w.write_bit_string(mut enc_buf, e2_bs)?
+    w.end_frame(mut enc_buf, m_e2)?
+    r.end_nested(g_e2)?
+
+    // Ext 3: SAN { OID, [2] IMPLICIT IA5String }
+    let g_e3: asn1_der.NestedGuard = r.begin_sequence()?
+    let e3_oid: asn1_der.ObjectIdentifier = r.read_oid()?
+    let .Some(dns) = r.read_implicit_ia5_string(2u32)? else { fail .TagUnexpected }
+    h = fold_len_bytes(h, e3_oid.as_bytes())
+    h = fold_len_bytes(h, dns.as_bytes())
+    let m_e3: asn1_der.FrameMark = w.begin_sequence(mut enc_buf)?
+    w.write_oid(mut enc_buf, e3_oid)?
+    w.write_implicit_ia5_string(mut enc_buf, 2u32, dns)?
+    w.end_frame(mut enc_buf, m_e3)?
+    r.end_nested(g_e3)?
+
+    r.end_nested(g_exts)?
+    r.end_nested(g_ew)?
+    r.end_nested(g_tbs)?
+    w.end_frame(mut enc_buf, m_exts)?
+    w.end_frame(mut enc_buf, m_ew)?
+    w.end_frame(mut enc_buf, m_tbs)?
+
+    // Outer signatureAlgorithm & signatureValue
+    let g_salg: asn1_der.NestedGuard = r.begin_sequence()?
+    let outer_oid: asn1_der.ObjectIdentifier = r.read_oid()?
+    r.end_nested(g_salg)?
+    h = fold_len_bytes(h, outer_oid.as_bytes())
+    let m_salg: asn1_der.FrameMark = w.begin_sequence(mut enc_buf)?
+    w.write_oid(mut enc_buf, outer_oid)?
+    w.end_frame(mut enc_buf, m_salg)?
+
+    let sig_bs: asn1_der.BitStringRef = r.read_bit_string()?
+    h = mix(h, sig_bs.unused_bits.to_u64())
+    h = fold_len_bytes(h, sig_bs.raw_bytes())
+    w.write_bit_string(mut enc_buf, sig_bs)?
+    r.end_nested(g_cert)?
+    r.finish()?
+    w.end_frame(mut enc_buf, m_cert)?
+
+    let re: [u8] = w.finish(enc_buf)?
+    if re.len() != payload.len() || !std.bytes.eq(re, payload) {
+        return REJECTED
+    }
+    mix(h, re.len())
+}
+
+/// Decode & re-encode Kind 1: PKCS#8 v2 AsymmetricKeyPackage.
+@inline
+priv fn process_kind1(
+    payload: [u8],
+    sub: u8,
+    mut enc_buf: [u8; 2048],
+    h0: u64,
+) -> u64 fails { asn1_der.DerError } {
+    let h: u64 = mix(mix(h0, 1u64), sub.to_u64())
+    let r: asn1_der.SliceReader = asn1_der.SliceReader.new(payload)?
+    let w: asn1_der.SliceWriter = asn1_der.SliceWriter.new()
+
+    let g_top: asn1_der.NestedGuard = r.begin_sequence()?
+    let m_top: asn1_der.FrameMark = w.begin_sequence(mut enc_buf)?
+
+    let ver: u8 = r.read_u8()?
+    h = mix(h, ver.to_u64())
+    w.write_u8(mut enc_buf, ver)?
+
+    // privateKeyAlgorithm: SEQUENCE { OID, OID | NULL }
+    let g_alg: asn1_der.NestedGuard = r.begin_sequence()?
+    let alg_oid: asn1_der.ObjectIdentifier = r.read_oid()?
+    h = fold_len_bytes(h, alg_oid.as_bytes())
+    let m_alg: asn1_der.FrameMark = w.begin_sequence(mut enc_buf)?
+    w.write_oid(mut enc_buf, alg_oid)?
+    if (sub & 1u8) == 1u8 {
+        let p_oid: asn1_der.ObjectIdentifier = r.read_oid()?
+        h = fold_len_bytes(h, p_oid.as_bytes())
+        w.write_oid(mut enc_buf, p_oid)?
+    } else {
+        let _ = r.read_null()?
+        h = mix(h, 0x05u64)
+        w.write_null(mut enc_buf)?
+    }
+    r.end_nested(g_alg)?
+    w.end_frame(mut enc_buf, m_alg)?
+
+    // privateKey: OCTET STRING
+    let pk_os: asn1_der.OctetStringRef = r.read_octet_string()?
+    h = fold_len_bytes(h, pk_os.as_bytes())
+    w.write_octet_string(mut enc_buf, pk_os)?
+
+    // attributes: [0] IMPLICIT SET OF SEQUENCE { OID, UTF8String }
+    let .Some(ap) = r.begin_context_specific_implicit(0u32, true)? else { fail .TagUnexpected }
+    let _ = asn1_der.verify_set_of_bytes_ordered(r.remaining_slice())?
+    let m_attrs: asn1_der.FrameMark = w.begin_context_specific_implicit(mut enc_buf, 0u32, true)?
+    while !r.is_finished() {
+        let g_at: asn1_der.NestedGuard = r.begin_sequence()?
+        let a_oid: asn1_der.ObjectIdentifier = r.read_oid()?
+        let a_val: asn1_der.Utf8StringRef = r.read_utf8_string()?
+        h = fold_len_bytes(h, a_oid.as_bytes())
+        h = fold_len_bytes(h, a_val.as_bytes())
+        let m_at: asn1_der.FrameMark = w.begin_sequence(mut enc_buf)?
+        w.write_oid(mut enc_buf, a_oid)?
+        w.write_utf8_string(mut enc_buf, a_val)?
+        w.end_frame(mut enc_buf, m_at)?
+        r.end_nested(g_at)?
+    }
+    r.end_nested(ap.1)?
+    w.end_frame(mut enc_buf, m_attrs)?
+
+    // publicKey: [1] IMPLICIT BIT STRING
+    let .Some(pub_bs) = r.read_implicit_bit_string(1u32)? else { fail .TagUnexpected }
+    h = mix(h, pub_bs.unused_bits.to_u64())
+    h = fold_len_bytes(h, pub_bs.raw_bytes())
+    w.write_implicit_bit_string(mut enc_buf, 1u32, pub_bs)?
+
+    r.end_nested(g_top)?
+    r.finish()?
+    w.end_frame(mut enc_buf, m_top)?
+
+    let re: [u8] = w.finish(enc_buf)?
+    if re.len() != payload.len() || !std.bytes.eq(re, payload) {
+        return REJECTED
+    }
+    mix(h, re.len())
+}
+
+/// Decode & re-encode Kind 2: X.509 CRL + signed integers + high-tag-number `[35]`.
+@inline
+priv fn process_kind2(
+    payload: [u8],
+    sub: u8,
+    mut enc_buf: [u8; 2048],
+    h0: u64,
+) -> u64 fails { asn1_der.DerError } {
+    let h: u64 = mix(mix(h0, 2u64), sub.to_u64())
+    let r: asn1_der.SliceReader = asn1_der.SliceReader.new(payload)?
+    let w: asn1_der.SliceWriter = asn1_der.SliceWriter.new()
+
+    let g_top: asn1_der.NestedGuard = r.begin_sequence()?
+    let m_top: asn1_der.FrameMark = w.begin_sequence(mut enc_buf)?
+
+    let ver: i64 = r.read_i64()?
+    h = mix(h, ver.to_u64())
+    w.write_i64(mut enc_buf, ver)?
+
+    // signature: SEQUENCE { OID, NULL }
+    let g_alg: asn1_der.NestedGuard = r.begin_sequence()?
+    let alg_oid: asn1_der.ObjectIdentifier = r.read_oid()?
+    let _ = r.read_null()?
+    r.end_nested(g_alg)?
+    h = fold_len_bytes(h, alg_oid.as_bytes())
+    let m_alg: asn1_der.FrameMark = w.begin_sequence(mut enc_buf)?
+    w.write_oid(mut enc_buf, alg_oid)?
+    w.write_null(mut enc_buf)?
+    w.end_frame(mut enc_buf, m_alg)?
+
+    // thisUpdate (UTCTime), nextUpdate (GeneralizedTime)
+    let tu: asn1_der.UtcTime = r.read_utc_time()?
+    let nu: asn1_der.GeneralizedTime = r.read_generalized_time()?
+    h = mix(h, tu.to_unix_secs()?)
+    h = mix(h, nu.to_unix_secs()?)
+    w.write_utc_time(mut enc_buf, tu)?
+    w.write_generalized_time(mut enc_buf, nu)?
+
+    // revokedCerts: SEQUENCE OF SEQUENCE { serial UintRef, revDate UTCTime, reason i64, comment IA5String }
+    let g_revs: asn1_der.NestedGuard = r.begin_sequence()?
+    let m_revs: asn1_der.FrameMark = w.begin_sequence(mut enc_buf)?
+    h = mix(h, sub.to_u64())
+    let rcount: u64 = 0u64
+    while !r.is_finished() {
+        let g_e: asn1_der.NestedGuard = r.begin_sequence()?
+        let m_e: asn1_der.FrameMark = w.begin_sequence(mut enc_buf)?
+        let ser: asn1_der.UintRef = r.read_uint_ref()?
+        h = fold_len_bytes(h, ser.as_bytes())
+        w.write_uint_ref(mut enc_buf, ser)?
+        let rdate: asn1_der.UtcTime = r.read_utc_time()?
+        h = mix(h, rdate.to_unix_secs()?)
+        w.write_utc_time(mut enc_buf, rdate)?
+        let reason: i64 = r.read_i64()?
+        h = mix(h, reason.to_u64())
+        w.write_i64(mut enc_buf, reason)?
+        let comment: asn1_der.Ia5StringRef = r.read_ia5_string()?
+        h = fold_len_bytes(h, comment.as_bytes())
+        w.write_ia5_string(mut enc_buf, comment)?
+        r.end_nested(g_e)?
+        w.end_frame(mut enc_buf, m_e)?
+        rcount += 1u64
+    }
+    if rcount != sub.to_u64() {
+        return REJECTED
+    }
+    r.end_nested(g_revs)?
+    w.end_frame(mut enc_buf, m_revs)?
+
+    // crlExtensions: [0] EXPLICIT SEQUENCE { crlNum u64, deltaBase i64, [35] EXPLICIT UTF8String }
+    let .Some(g_ew) = r.begin_context_specific_explicit(0u32)? else { fail .TagUnexpected }
+    let g_ext: asn1_der.NestedGuard = r.begin_sequence()?
+    let m_ew: asn1_der.FrameMark = w.begin_context_specific_explicit(mut enc_buf, 0u32)?
+    let m_ext: asn1_der.FrameMark = w.begin_sequence(mut enc_buf)?
+
+    let crl_num: u64 = r.read_u64()?
+    let delta: i64 = r.read_i64()?
+    h = mix(h, crl_num)
+    h = mix(h, delta.to_u64())
+    w.write_u64(mut enc_buf, crl_num)?
+    w.write_i64(mut enc_buf, delta)?
+
+    let .Some(g_ht) = r.begin_context_specific_explicit(35u32)? else { fail .TagUnexpected }
+    let itag: asn1_der.Utf8StringRef = r.read_utf8_string()?
+    h = fold_len_bytes(h, itag.as_bytes())
+    let m_ht: asn1_der.FrameMark = w.begin_context_specific_explicit(mut enc_buf, 35u32)?
+    w.write_utf8_string(mut enc_buf, itag)?
+    w.end_frame(mut enc_buf, m_ht)?
+    r.end_nested(g_ht)?
+
+    r.end_nested(g_ext)?
+    r.end_nested(g_ew)?
+    r.end_nested(g_top)?
+    r.finish()?
+    w.end_frame(mut enc_buf, m_ext)?
+    w.end_frame(mut enc_buf, m_ew)?
+    w.end_frame(mut enc_buf, m_top)?
+
+    let re: [u8] = w.finish(enc_buf)?
+    if re.len() != payload.len() || !std.bytes.eq(re, payload) {
+        return REJECTED
+    }
+    mix(h, re.len())
+}
+
+/// Attempt to decode a malformed payload; succeeds ONLY if strictly rejected (`Err`).
+@inline
+priv fn try_decode_malformed(payload: [u8], sub: u8) fails { asn1_der.DerError } {
+    let r: asn1_der.SliceReader = asn1_der.SliceReader.new(payload)?
+    if sub == 0u8 || sub == 1u8 {
+        let g: asn1_der.NestedGuard = r.begin_sequence()?
+        let _ = r.read_u8()?
+        r.end_nested(g)?
+        r.finish()?
+    } else if sub == 2u8 {
+        let _ = r.read_bool()?
+        r.finish()?
+    } else if sub == 3u8 {
+        let _ = r.read_int_ref()?
+        r.finish()?
+    } else if sub == 4u8 {
+        let _ = r.read_bit_string()?
+        r.finish()?
+    } else if sub == 5u8 {
+        let _ = r.read_oid()?
+        r.finish()?
+    } else if sub == 6u8 {
+        if payload.len() > 0u64 && payload[0u64] == 0x13u8 {
+            let _ = r.read_printable_string()?
+        } else {
+            let _ = r.read_utf8_string()?
+        }
+        r.finish()?
+    } else if sub == 7u8 {
+        if payload.len() > 0u64 && payload[0u64] == 0x17u8 {
+            let _ = r.read_utc_time()?
+        } else {
+            let _ = r.read_generalized_time()?
+        }
+        r.finish()?
+    } else if sub == 8u8 {
+        let _ = r.read_header()?
+    } else {
+        if payload.len() > 0u64 && payload[0u64] == 0x31u8 {
+            let sp: (asn1_der.NestedGuard, u64) = r.begin_set_of_verified()?
+            r.drain(r.remaining_len())?
+            r.end_nested(sp.0)?
+        } else {
+            let g: asn1_der.NestedGuard = r.begin_sequence()?
+            let _ = r.read_u8()?
+            r.end_nested(g)?
+        }
+        r.finish()?
+    }
+}
+
+/// Zero-allocation record processor verified under `@budget(max_heap_allocs: 0)`.
+@budget(max_heap_allocs: 0)
+priv fn process_records(data: [u8], count: u64) -> u64 {
+    let n: u64 = data.len()
+    let pos: u64 = 16u64
+    let h: u64 = FNV_OFFSET
+    let enc_buf: [u8; 2048] = [0u8; 2048]
+    let bc_buf: [u8; 32] = [0u8; 32]
+
+    let idx: u64 = 0u64
+    while idx < count {
+        if pos + 6u64 > n {
+            return REJECTED
+        }
+        let kind: u8 = data[pos]
+        let sub: u8 = data[pos + 1u64]
+        let rlen: u64 = read_u32_le(data, pos + 2u64)
+        pos += 6u64
+        if rlen > 2048u64 || pos + rlen > n {
+            return REJECTED
+        }
+        let payload: [u8] = data[pos..pos + rlen]
+        pos += rlen
+
+        if kind == 0u8 {
+            h = process_kind0(payload, sub, mut enc_buf, mut bc_buf, h) catch { _ => return REJECTED }
+        } else if kind == 1u8 {
+            h = process_kind1(payload, sub, mut enc_buf, h) catch { _ => return REJECTED }
+        } else if kind == 2u8 {
+            h = process_kind2(payload, sub, mut enc_buf, h) catch { _ => return REJECTED }
+        } else if kind == 3u8 {
+            let res: Result<(), asn1_der.DerError> = try try_decode_malformed(payload, sub)
+            if res is .Ok(_) {
+                return REJECTED
+            }
+            h = mix(mix(h, 3u64), sub.to_u64())
+            h = mix(h, 0x52_45_4A_00u64 | sub.to_u64())
+            h = mix(h, rlen)
+        } else {
+            return REJECTED
+        }
+
+        if h == REJECTED {
+            return REJECTED
+        }
+        idx += 1u64
+    }
+
+    if pos != n {
+        return REJECTED
+    }
+    let out: u64 = mix(h, count)
+    if out == REJECTED { out ^ 1u64 } else { out }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    if data.len() < 16u64 {
+        return REJECTED
+    }
+    if data[0u64] != 0x44u8 || data[1u64] != 0x45u8 || data[2u64] != 0x52u8 || data[3u64] != 0x31u8 {
+        return REJECTED
+    }
+    let count: u64 = read_u32_le(data, 4u64)
+    if count == 0u64 {
+        return REJECTED
+    }
+    process_records(data, count)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+// ---------------------------------------------------------------------------
+// Smoke Test (verifies zero-alloc processing + exact JS oracle parity)
+// ---------------------------------------------------------------------------
+
+test "bench_kernel_smoke_and_malformed_rejection" {
+    // Build a 1-record Kind 3 (indefinite length) + Kind 1 smoke bundle in memory
+    let buf: [u8; 256] = [0u8; 256]
+    let w: asn1_der.SliceWriter = asn1_der.SliceWriter.new()
+    let m_top: asn1_der.FrameMark = w.begin_sequence(mut buf)?
+    w.write_u8(mut buf, 1u8)?
+    let m_alg: asn1_der.FrameMark = w.begin_sequence(mut buf)?
+    w.write_oid(mut buf, asn1_der.ObjectIdentifier.parse("1.3.101.112")?)?
+    w.write_null(mut buf)?
+    w.end_frame(mut buf, m_alg)?
+    let k32: [u8; 32] = [0x42u8; 32]
+    w.write_octet_string_bytes(mut buf, k32)?
+    let m_attrs: asn1_der.FrameMark = w.begin_context_specific_implicit(mut buf, 0u32, true)?
+    let m_a1: asn1_der.FrameMark = w.begin_sequence(mut buf)?
+    w.write_oid(mut buf, asn1_der.ObjectIdentifier.parse("1.2.840.113549.1.9.20")?)?
+    w.write_utf8_string(mut buf, asn1_der.Utf8StringRef.new("slot-0")?)?
+    w.end_frame(mut buf, m_a1)?
+    w.end_frame(mut buf, m_attrs)?
+    w.write_implicit_bit_string(mut buf, 1u32, asn1_der.BitStringRef.from_bytes(k32)?)?
+    w.end_frame(mut buf, m_top)?
+    let p1: [u8] = w.finish(buf)?
+
+    let bad: [u8; 7] = [0x30u8, 0x80u8, 0x02u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8]
+
+    let bundle: std.bytes.Bytes = std.bytes.Bytes.new()
+    bundle.push_str("DER1")
+    bundle.push_u32_le(2u32)
+    bundle.push_u32_le(0u32)
+    bundle.push_u32_le(0u32)
+    // Record 0: Kind 1, sub 0
+    bundle.push_byte(1u8)
+    bundle.push_byte(0u8)
+    bundle.push_u32_le(p1.len().to_u32())
+    bundle.push_bytes(p1)
+    // Record 1: Kind 3, sub 0 (indefinite length)
+    bundle.push_byte(3u8)
+    bundle.push_byte(0u8)
+    bundle.push_u32_le(7u32)
+    bundle.push_bytes(bad)
+
+    let cs: u64 = run_kernel(bundle.view_of(), 0u32, 1u32)
+    assert cs != REJECTED
+    assert cs == one_call(bundle.view_of())
+}

@@ -289,3 +289,13 @@ repo	exit_code	elapsed_s	summary
 288-zxcvbn	0	0.95	ok listed=0 picked=74 executed=74 passed=74 failed=0 skipped=0 refused=0
 289-eth-abi	0	0.90	ok listed=0 picked=69 executed=69 passed=69 failed=0 skipped=0 refused=0
 290-content-disposition	0	0.84	ok listed=0 picked=74 executed=74 passed=74 failed=0 skipped=0 refused=0
+291-bip32-hd	0	0.91	ok listed=0 picked=29 executed=29 passed=29 failed=0 skipped=0 refused=0
+292-git-url-parse	0	0.82	ok listed=0 picked=38 executed=38 passed=38 failed=0 skipped=0 refused=0
+293-cookie	0	0.79	ok listed=0 picked=29 executed=29 passed=29 failed=0 skipped=0 refused=0
+294-mediatype	0	0.84	ok listed=0 picked=38 executed=38 passed=38 failed=0 skipped=0 refused=0
+295-pem-rfc7468	0	0.73	ok listed=0 picked=46 executed=46 passed=46 failed=0 skipped=0 refused=0
+296-asn1-der	0	1.09	ok listed=0 picked=30 executed=30 passed=30 failed=0 skipped=0 refused=0 
+297-strsim	0	0.77	ok listed=0 picked=70 executed=70 passed=70 failed=0 skipped=0 refused=0
+298-glob-match	0	0.57	ok listed=0 picked=32 executed=32 passed=32 failed=0 skipped=0 refused=0
+299-unicode-bidi	0	0.84	ok listed=0 picked=43 executed=43 passed=43 failed=0 skipped=0 refused=0
+300-aho-corasick	0	0.93	ok listed=0 picked=20 executed=20 passed=20 failed=0 skipped=0 refused=0

@@ -1,0 +1,509 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, bytes: [u8]) -> u64 {
+    let n: u64 = bytes.len()
+    let h: u64 = mix(h0, n)
+    let i: u64 = 0u64
+    while i < n {
+        h = mix(h, bytes[i].to_u64())
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_bytes(h0: u64, opt: Option<[u8]>) -> u64 {
+    match opt {
+        .Some(b) => fold_bytes(mix(h0, 1u64), b),
+        .None => mix(h0, 0u64),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_bool(h0: u64, opt: Option<bool>) -> u64 {
+    match opt {
+        .None => mix(h0, 0u64),
+        .Some(false) => mix(h0, 1u64),
+        .Some(true) => mix(h0, 2u64),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_samesite(h0: u64, opt: Option<cookie.SameSite>) -> u64 {
+    match opt {
+        .None => mix(h0, 0u64),
+        .Some(.Strict) => mix(h0, 1u64),
+        .Some(.Lax) => mix(h0, 2u64),
+        .Some(.None) => mix(h0, 3u64),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_i64(h0: u64, opt: Option<i64>) -> u64 {
+    match opt {
+        .None => mix(h0, 0u64),
+        .Some(v) => mix(mix(h0, 1u64), v.to_u64()),
+    }
+}
+
+@inline(always)
+priv fn parse_error_code(e: cookie.ParseError) -> u64 {
+    match e {
+        .MissingPair => 1u64,
+        .EmptyName => 2u64,
+        .Utf8Error { .. } => 3u64,
+        .InvalidControl => 4u64,
+        .EncodedPrefix => 5u64,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_owned_cookie(c: cookie.Cookie) -> u64 {
+    let h: u64 = FNV_OFFSET
+    h = fold_bytes(h, c.name())
+    h = fold_bytes(h, c.value())
+    h = fold_opt_bool(h, c.http_only())
+    h = fold_opt_bool(h, c.secure())
+    h = fold_opt_bool(h, c.partitioned())
+    h = fold_opt_samesite(h, c.same_site())
+    let p_opt: Option<[u8]> = match c.path() {
+        .Some(p) => .Some(p),
+        .None => .None,
+    }
+    let d_opt: Option<[u8]> = match c.domain() {
+        .Some(d) => .Some(d),
+        .None => .None,
+    }
+    h = fold_opt_bytes(h, p_opt)
+    h = fold_opt_bytes(h, d_opt)
+    h
+}
+
+@inline(always)
+priv fn apply_attr_flags(mut c: cookie.Cookie, flags: u8) {
+    if (flags & 1u8) != 0u8 {
+        c.set_http_only(.Some(true))
+    }
+    if (flags & 2u8) != 0u8 {
+        c.set_secure(.Some(true))
+    } else if (flags & 4u8) != 0u8 {
+        c.set_secure(.Some(false))
+    }
+    if (flags & 8u8) != 0u8 {
+        c.set_partitioned(.Some(true))
+    }
+    match (flags >> 4u8) & 3u8 {
+        1u8 => c.set_same_site(.Some(.Strict)),
+        2u8 => c.set_same_site(.Some(.Lax)),
+        3u8 => c.set_same_site(.Some(.None)),
+        _ => {},
+    }
+}
+
+priv fn read_u8_str(data: [u8], pos: u64) -> Option<(str, u64)> {
+    if pos >= data.len() {
+        return .None
+    }
+    let n: u64 = data[pos].to_u64()
+    let s: u64 = pos + 1u64
+    if s + n > data.len() {
+        return .None
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(data[s..s + n])?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some((text, s + n))
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let total: u64 = data.len()
+    if total < 16u64 {
+        return REJECTED
+    }
+    if data[0u64] != 0x43u8
+        || data[1u64] != 0x4Bu8
+        || data[2u64] != 0x42u8
+        || data[3u64] != 0x31u8
+    {
+        return REJECTED
+    }
+
+    let set_count: u64 = std.bytes.load_u32_le(data, 4u64).to_u64()
+    let req_count: u64 = std.bytes.load_u32_le(data, 8u64).to_u64()
+    let jar_count: u64 = std.bytes.load_u32_le(data, 12u64).to_u64()
+    let pos: u64 = 16u64
+
+    let h: u64 = FNV_OFFSET
+    let ok_set: u64 = 0u64
+    let err_set: u64 = 0u64
+    let ok_req: u64 = 0u64
+    let err_req: u64 = 0u64
+
+    // Reusable stack scratch buffers for zero-alloc Sections 1 & 2
+    let nbuf: [u8; 512] = [0u8; 512]
+    let vbuf: [u8; 1024] = [0u8; 1024]
+    let fmtbuf: [u8; 2048] = [0u8; 2048]
+
+    // Section 1: Set-Cookie parse + attribute inspection + re-serialization
+    let i: u64 = 0u64
+    while i < set_count {
+        if pos + 3u64 > total {
+            return REJECTED
+        }
+        let mode: u8 = data[pos]
+        let slen: u64 = std.bytes.load_u16_le(data, pos + 1u64).to_u64()
+        pos += 3u64
+        if pos + slen > total || mode > 1u8 {
+            return REJECTED
+        }
+        let raw: [u8] = data[pos..pos + slen]
+        pos += slen
+
+        if mode == 0u8 {
+            let res: Result<cookie.CookieRef, cookie.ParseError> = try { cookie.parse_cookie_ref(raw)? }
+            match res {
+                .Err(e) => {
+                    err_set += 1u64
+                    h = mix(h, parse_error_code(e))
+                },
+                .Ok(cr) => {
+                    ok_set += 1u64
+                    h = mix(h, 0u64)
+                    h = fold_bytes(h, cr.name_bytes(raw))
+                    h = fold_bytes(h, cr.value_bytes(raw))
+                    h = fold_bytes(h, cr.value_trimmed_bytes(raw))
+                    h = fold_opt_bool(h, cr.http_only())
+                    h = fold_opt_bool(h, cr.secure())
+                    h = fold_opt_bool(h, cr.partitioned())
+                    h = fold_opt_samesite(h, cr.same_site())
+                    h = fold_opt_i64(h, cr.max_age())
+                    h = fold_opt_i64(h, cr.expires_datetime())
+                    h = fold_opt_bytes(h, cr.path_bytes(raw))
+                    h = fold_opt_bytes(h, cr.domain_bytes(raw))
+                    let .Some(wlen) = cookie.write_cookie_ref_into(cr, raw, mut fmtbuf) else {
+                        return REJECTED
+                    }
+                    h = fold_bytes(h, fmtbuf[0u64..wlen])
+                },
+            }
+        } else {
+            let res: Result<Option<(cookie.CookieRef, u64, u64)>, cookie.ParseError> = try {
+                cookie.parse_cookie_ref_encoded(raw, mut nbuf, mut vbuf)?
+            }
+            match res {
+                .Err(e) => {
+                    err_set += 1u64
+                    h = mix(h, parse_error_code(e))
+                },
+                .Ok(.None) => return REJECTED,
+                .Ok(.Some((cr, nlen, vlen))) => {
+                    ok_set += 1u64
+                    let dec_n: [u8] = nbuf[0u64..nlen]
+                    let dec_v: [u8] = vbuf[0u64..vlen]
+                    h = mix(h, 0u64)
+                    h = fold_bytes(h, dec_n)
+                    h = fold_bytes(h, dec_v)
+                    h = fold_bytes(h, cookie.trim_quotes_bytes(dec_v))
+                    h = fold_opt_bool(h, cr.http_only())
+                    h = fold_opt_bool(h, cr.secure())
+                    h = fold_opt_bool(h, cr.partitioned())
+                    h = fold_opt_samesite(h, cr.same_site())
+                    h = fold_opt_i64(h, cr.max_age())
+                    h = fold_opt_i64(h, cr.expires_datetime())
+                    h = fold_opt_bytes(h, cr.path_bytes(raw))
+                    h = fold_opt_bytes(h, cr.domain_bytes(raw))
+                    let .Some(wlen) = cookie.write_cookie_ref_parts_into(
+                        cr,
+                        raw,
+                        dec_n,
+                        dec_v,
+                        .Encoded,
+                        mut fmtbuf,
+                    ) else {
+                        return REJECTED
+                    }
+                    h = fold_bytes(h, fmtbuf[0u64..wlen])
+                },
+            }
+        }
+        i += 1u64
+    }
+
+    // Section 2: Multi-cookie `Cookie:` request header split_parse / split_parse_encoded
+    let r: u64 = 0u64
+    while r < req_count {
+        if pos + 3u64 > total {
+            return REJECTED
+        }
+        let mode: u8 = data[pos]
+        let slen: u64 = std.bytes.load_u16_le(data, pos + 1u64).to_u64()
+        pos += 3u64
+        if pos + slen > total || mode > 1u8 {
+            return REJECTED
+        }
+        let raw: [u8] = data[pos..pos + slen]
+        pos += slen
+
+        let it: cookie.SplitCookiesRef = cookie.SplitCookiesRef.new()
+        let yielded: u64 = 0u64
+        if mode == 0u8 {
+            while true {
+                let .Some(res) = it.next(raw) else { break }
+                yielded += 1u64
+                match res {
+                    .Err(e) => {
+                        err_req += 1u64
+                        h = mix(h, parse_error_code(e))
+                    },
+                    .Ok(cr) => {
+                        ok_req += 1u64
+                        h = mix(h, 0u64)
+                        h = fold_bytes(h, cr.name_bytes(raw))
+                        h = fold_bytes(h, cr.value_bytes(raw))
+                        h = fold_bytes(h, cr.value_trimmed_bytes(raw))
+                    },
+                }
+            }
+        } else {
+            while true {
+                let .Some(res) = it.next_encoded(raw, mut nbuf, mut vbuf) else { break }
+                yielded += 1u64
+                match res {
+                    .Err(e) => {
+                        err_req += 1u64
+                        h = mix(h, parse_error_code(e))
+                    },
+                    .Ok((_, nlen, vlen)) => {
+                        ok_req += 1u64
+                        let dec_n: [u8] = nbuf[0u64..nlen]
+                        let dec_v: [u8] = vbuf[0u64..vlen]
+                        h = mix(h, 0u64)
+                        h = fold_bytes(h, dec_n)
+                        h = fold_bytes(h, dec_v)
+                        h = fold_bytes(h, cookie.trim_quotes_bytes(dec_v))
+                    },
+                }
+            }
+        }
+        h = mix(h, yielded)
+        r += 1u64
+    }
+
+    // Section 3: CookieJar sessions (order-independent folding of iter & delta)
+    let j: u64 = 0u64
+    while j < jar_count {
+        if pos >= total {
+            return REJECTED
+        }
+        let op_count: u64 = data[pos].to_u64()
+        pos += 1u64
+
+        let jar: cookie.CookieJar = cookie.CookieJar.new()
+        let k: u64 = 0u64
+        while k < op_count {
+            if pos >= total {
+                return REJECTED
+            }
+            let opcode: u8 = data[pos]
+            pos += 1u64
+
+            if opcode == 0u8 || opcode == 1u8 || opcode == 6u8 || opcode == 8u8 {
+                if pos >= total {
+                    return REJECTED
+                }
+                let aflags: u8 = data[pos]
+                pos += 1u64
+                let .Some((name, p1)) = read_u8_str(data, pos) else { return REJECTED }
+                let .Some((val, p2)) = read_u8_str(data, p1) else { return REJECTED }
+                let .Some((pth, p3)) = read_u8_str(data, p2) else { return REJECTED }
+                let .Some((dom, p4)) = read_u8_str(data, p3) else { return REJECTED }
+                pos = p4
+
+                let c: cookie.Cookie = cookie.Cookie.new(name, val)
+                apply_attr_flags(mut c, aflags)
+                if pth.len() > 0u64 {
+                    c.set_path(pth)
+                }
+                if dom.len() > 0u64 {
+                    c.set_domain(dom)
+                }
+                if opcode == 0u8 {
+                    jar.add_original(move c)
+                } else if opcode == 1u8 {
+                    jar.add(move c)
+                } else if opcode == 6u8 {
+                    jar.add_prefixed(.Host, move c)
+                } else {
+                    jar.add_prefixed(.Secure, move c)
+                }
+            } else if opcode == 2u8 || opcode == 3u8 || opcode == 4u8 || opcode == 7u8 || opcode == 9u8 {
+                let .Some((name, p1)) = read_u8_str(data, pos) else { return REJECTED }
+                pos = p1
+                if opcode == 2u8 {
+                    jar.remove_named(name)
+                } else if opcode == 3u8 {
+                    jar.force_remove(name)
+                } else if opcode == 4u8 {
+                    match jar.get(name) {
+                        .Some(c) => h = mix(mix(h, 1u64), hash_owned_cookie(c)),
+                        .None => h = mix(h, 0u64),
+                    }
+                } else if opcode == 7u8 {
+                    match jar.get_prefixed(.Host, name) {
+                        .Some(c) => h = mix(mix(h, 1u64), hash_owned_cookie(c)),
+                        .None => h = mix(h, 0u64),
+                    }
+                } else {
+                    match jar.get_prefixed(.Secure, name) {
+                        .Some(c) => h = mix(mix(h, 1u64), hash_owned_cookie(c)),
+                        .None => h = mix(h, 0u64),
+                    }
+                }
+            } else if opcode == 5u8 {
+                jar.reset_delta()
+            } else {
+                return REJECTED
+            }
+            k += 1u64
+        }
+
+        // Order-independent fold over jar.iter()
+        let it_cnt: u64 = 0u64
+        let it_xor: u64 = 0u64
+        let it_sum: u64 = 0u64
+        let it: cookie.JarIter = jar.iter()
+        while true {
+            let .Some(c) = it.next(jar) else { break }
+            let ch: u64 = hash_owned_cookie(c)
+            it_cnt += 1u64
+            it_xor = it_xor ^ ch
+            it_sum = it_sum + ch
+        }
+        h = mix(mix(mix(h, it_cnt), it_xor), it_sum)
+
+        // Order-independent fold over jar.delta()
+        let dl_cnt: u64 = 0u64
+        let dl_xor: u64 = 0u64
+        let dl_sum: u64 = 0u64
+        let dit: cookie.DeltaIter = jar.delta_iter()
+        while true {
+            let .Some(c) = dit.next(jar) else { break }
+            let ch: u64 = hash_owned_cookie(c)
+            dl_cnt += 1u64
+            dl_xor = dl_xor ^ ch
+            dl_sum = dl_sum + ch
+        }
+        h = mix(mix(mix(h, dl_cnt), dl_xor), dl_sum)
+
+        j += 1u64
+    }
+
+    if pos != total {
+        return REJECTED
+    }
+
+    h = mix(h, ok_set)
+    h = mix(h, err_set)
+    h = mix(h, ok_req)
+    h = mix(h, err_req)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@inline(always)
+pub fn bench_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+priv fn push_u16_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u16_le(s.len().to_u16())
+    b.push_str(s)
+}
+
+priv fn push_u8_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte(s.len().to_u8())
+    b.push_str(s)
+}
+
+test "bench_kernel_smoke_293_cookie" {
+    let sample: std.bytes.Bytes = std.bytes.Bytes.new()
+    sample.push_str("CKB1")
+    sample.push_u32_le(2u32) // 2 Set-Cookie
+    sample.push_u32_le(1u32) // 1 Cookie: header
+    sample.push_u32_le(1u32) // 1 CookieJar session
+
+    // Set-Cookie 1 (raw)
+    sample.push_byte(0u8)
+    push_u16_str(mut sample, "sid=abc; HttpOnly; SameSite=Lax; Path=/; Domain=.example.com; Max-Age=3600; Expires=Wed, 21 Oct 2015 07:28:00 GMT")
+    // Set-Cookie 2 (encoded)
+    sample.push_byte(1u8)
+    push_u16_str(mut sample, "my%20k=v%3B1; Secure; Partitioned; Path=/api")
+    // Request Cookie header (raw)
+    sample.push_byte(0u8)
+    push_u16_str(mut sample, "a=1; b=\"two\"; c=3")
+    // CookieJar session: 4 ops (add_original, add, get, add_prefixed_host)
+    sample.push_byte(4u8)
+    sample.push_byte(0u8) // add_original
+    sample.push_byte(1u8)
+    push_u8_str(mut sample, "orig")
+    push_u8_str(mut sample, "v0")
+    push_u8_str(mut sample, "/")
+    push_u8_str(mut sample, "")
+    sample.push_byte(1u8) // add
+    sample.push_byte(3u8)
+    push_u8_str(mut sample, "fresh")
+    push_u8_str(mut sample, "v1")
+    push_u8_str(mut sample, "/app")
+    push_u8_str(mut sample, ".example.com")
+    sample.push_byte(4u8) // get
+    push_u8_str(mut sample, "fresh")
+    sample.push_byte(6u8) // add_prefixed_host
+    sample.push_byte(1u8)
+    push_u8_str(mut sample, "tok")
+    push_u8_str(mut sample, "xyz")
+    push_u8_str(mut sample, "/ignored")
+    push_u8_str(mut sample, "ignored.com")
+
+    let cs: u64 = one_call(sample.view_of())
+    assert cs != REJECTED
+    assert bench_one_call(sample.view_of()) == cs
+    assert run_kernel(sample.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("BAD1\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00") == REJECTED
+}

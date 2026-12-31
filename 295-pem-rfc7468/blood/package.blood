@@ -1,0 +1,8 @@
+Package {
+    name: "bench_kernel"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "pem_rfc7468", caps: [] }
+    ]
+}

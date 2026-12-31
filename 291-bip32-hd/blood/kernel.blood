@@ -1,0 +1,253 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn read_u16_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64() | (data[off + 1u64].to_u64() << 8u64)
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+}
+
+@inline(always)
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    let n: u64 = a.len()
+    while i < n {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 8u64 { return REJECTED }
+    if data[0u64] != 0x42u8 || data[1u64] != 0x33u8 || data[2u64] != 0x32u8 || data[3u64] != 0x31u8 {
+        return REJECTED
+    }
+
+    let wallet_count: u64 = read_u32_le(data, 4u64).to_u64()
+    let pos: u64 = 8u64
+    let h: u64 = FNV_OFFSET
+    let invalid_rejected: u64 = 0u64
+    let hardened_rejected: u64 = 0u64
+    let b58_buf: [u8; 112] = [0u8; 112]
+
+    let w: u64 = 0u64
+    while w < wallet_count {
+        if pos + 4u64 > n { return REJECTED }
+        let seed_len: u64 = data[pos].to_u64()
+        let prefix_kind: u8 = data[pos + 1u64]
+        let path_len: u64 = data[pos + 2u64].to_u64()
+        let bad_count: u64 = data[pos + 3u64].to_u64()
+        pos += 4u64
+
+        let (prv_prefix, pub_prefix) = match prefix_kind {
+            0u8 => (bip32_hd.PREFIX_XPRV, bip32_hd.PREFIX_XPUB),
+            1u8 => (bip32_hd.PREFIX_TPRV, bip32_hd.PREFIX_TPUB),
+            2u8 => (bip32_hd.PREFIX_YPRV, bip32_hd.PREFIX_YPUB),
+            3u8 => (bip32_hd.PREFIX_ZPRV, bip32_hd.PREFIX_ZPUB),
+            _ => return REJECTED,
+        }
+
+        if pos + seed_len + path_len + 12u64 > n { return REJECTED }
+        let seed: [u8] = data[pos..pos + seed_len]
+        pos += seed_len
+        let path_bytes: [u8] = data[pos..pos + path_len]
+        pos += path_len
+        let p0: u32 = read_u32_le(data, pos)
+        let p1: u32 = read_u32_le(data, pos + 4u64)
+        let p2: u32 = read_u32_le(data, pos + 8u64)
+        pos += 12u64
+
+        // 1. Master key from seed
+        let .Ok(root) = try bip32_hd.ExtendedPrivateKey.new(seed) else { return REJECTED }
+        h = fold_bytes(h, root.to_bytes())
+        h = fold_bytes(h, root.public_key().fingerprint())
+
+        // 2. DerivationPath parse + hardened/normal CKDpriv chain
+        let .Ok(path) = try bip32_hd.DerivationPath.parse_bytes(path_bytes) else { return REJECTED }
+        let plen: u64 = path.len()
+        h = mix(h, plen)
+
+        let acct: bip32_hd.ExtendedPrivateKey = root
+        let step: u64 = 0u64
+        while step < plen {
+            let .Some(cn) = path.get(step) else { return REJECTED }
+            let .Ok(next) = try acct.derive_child(cn) else { return REJECTED }
+            acct = next
+            step += 1u64
+        }
+        let acct_attrs: bip32_hd.ExtendedKeyAttrs = acct.attrs()
+        h = mix(h, acct_attrs.depth.to_u64())
+        h = mix(h, acct_attrs.child_number.raw().to_u64())
+        h = fold_bytes(h, acct_attrs.parent_fingerprint)
+        h = fold_bytes(h, acct_attrs.chain_code)
+        h = fold_bytes(h, acct.to_bytes())
+
+        // 3. Watch-only 3-level CKDpub chain + CKDpriv/CKDpub parity cross-check
+        let acct_pub: bip32_hd.ExtendedPublicKey = acct.public_key()
+        let .Ok(c0) = try bip32_hd.ChildNumber.new(p0, false) else { return REJECTED }
+        let .Ok(c1) = try bip32_hd.ChildNumber.new(p1, false) else { return REJECTED }
+        let .Ok(c2) = try bip32_hd.ChildNumber.new(p2, false) else { return REJECTED }
+
+        let .Ok(pub0) = try acct_pub.derive_child(c0) else { return REJECTED }
+        let .Ok(prv0) = try acct.derive_child(c0) else { return REJECTED }
+        if !bytes_eq(prv0.public_key().to_bytes(), pub0.to_bytes()) {
+            return REJECTED
+        }
+        let .Ok(pub1) = try pub0.derive_child(c1) else { return REJECTED }
+        let .Ok(pub2) = try pub1.derive_child(c2) else { return REJECTED }
+
+        let pub2_attrs: bip32_hd.ExtendedKeyAttrs = pub2.attrs()
+        h = mix(h, pub2_attrs.depth.to_u64())
+        h = fold_bytes(h, pub2_attrs.parent_fingerprint)
+        h = fold_bytes(h, pub2_attrs.chain_code)
+        h = fold_bytes(h, pub2.to_bytes())
+        h = fold_bytes(h, pub2.fingerprint())
+
+        // 4. Verify CKDpub rejects hardened derivation
+        let .Ok(h0) = try bip32_hd.ChildNumber.new(0u32, true) else { return REJECTED }
+        match try acct_pub.derive_child(h0) {
+            .Err(.ChildNumber) => {
+                hardened_rejected += 1u64
+                h = mix(h, 0xbad2u64)
+            },
+            _ => return REJECTED,
+        }
+
+        // 5. Base58Check serialize + parse roundtrip for XPrv
+        let .Ok(prv_b58_len) = try acct.write_base58(prv_prefix, mut b58_buf) else { return REJECTED }
+        let prv_b58: [u8] = b58_buf[0u64..prv_b58_len]
+        h = mix(h, prv_b58_len)
+        h = fold_bytes(h, prv_b58)
+        let .Ok(parsed_prv) = try bip32_hd.ExtendedPrivateKey.from_bytes_base58(prv_b58) else { return REJECTED }
+        if !bytes_eq(parsed_prv.to_bytes(), acct.to_bytes())
+            || !bytes_eq(parsed_prv.attrs().chain_code, acct_attrs.chain_code)
+        {
+            return REJECTED
+        }
+        h = fold_bytes(h, parsed_prv.public_key().fingerprint())
+
+        // 6. Base58Check serialize + parse roundtrip for XPub
+        let .Ok(pub_b58_len) = try pub2.write_base58(pub_prefix, mut b58_buf) else { return REJECTED }
+        let pub_b58: [u8] = b58_buf[0u64..pub_b58_len]
+        h = mix(h, pub_b58_len)
+        h = fold_bytes(h, pub_b58)
+        let .Ok(parsed_pub) = try bip32_hd.ExtendedPublicKey.from_bytes_base58(pub_b58) else { return REJECTED }
+        if !bytes_eq(parsed_pub.to_bytes(), pub2.to_bytes())
+            || !bytes_eq(parsed_pub.attrs().chain_code, pub2_attrs.chain_code)
+        {
+            return REJECTED
+        }
+        h = fold_bytes(h, parsed_pub.fingerprint())
+
+        // 7. Invalid extended key rejection checks
+        let b: u64 = 0u64
+        while b < bad_count {
+            if pos + 2u64 > n { return REJECTED }
+            let bad_len: u64 = read_u16_le(data, pos)
+            pos += 2u64
+            if pos + bad_len > n { return REJECTED }
+            let bad_bytes: [u8] = data[pos..pos + bad_len]
+            pos += bad_len
+
+            if (try bip32_hd.ExtendedPrivateKey.from_bytes_base58(bad_bytes)).is_ok()
+                || (try bip32_hd.ExtendedPublicKey.from_bytes_base58(bad_bytes)).is_ok()
+            {
+                return REJECTED
+            }
+            invalid_rejected += 1u64
+            h = mix(h, 0xbad1u64)
+            h = mix(h, bad_len)
+            b += 1u64
+        }
+
+        w += 1u64
+    }
+
+    if pos != n { return REJECTED }
+    h = mix(h, wallet_count)
+    h = mix(h, invalid_rejected)
+    h = mix(h, hardened_rejected)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED { return REJECTED }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+test "bench_kernel_smoke_matches_independent_oracle" {
+    // Minimal 1-wallet "B321" bundle identical to wallet #0 in gen_fixture.mjs (BIP-32 TV1)
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("B321")
+    b.push_u32_le(1u32)
+
+    let path: str = "m/0'/1/2'/2"
+    b.push_byte(16u8)
+    b.push_byte(0u8)
+    b.push_byte(path.len().to_u8())
+    b.push_byte(2u8)
+
+    let seed: [u8; 16] = [
+        0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+        0x08u8, 0x09u8, 0x0au8, 0x0bu8, 0x0cu8, 0x0du8, 0x0eu8, 0x0fu8,
+    ]
+    b.push_bytes(seed)
+    b.push_str(path)
+    b.push_u32_le(0u32)
+    b.push_u32_le(1u32)
+    b.push_u32_le(1_000_000_000u32)
+
+    let bad0: str = "xpub661MyMwAqRbcEYS8w7XLSVeEsBXy79zSzH1J8vCdxAZningWLdN3zgtU6LBpB85b3D2yc8sfvZU521AAwdZafEz7mnzBBsz4wKY5fTtTQBm"
+    b.push_u16_le(bad0.len().to_u16())
+    b.push_str(bad0)
+    let bad1: str = "xprv9s21ZrQH143K24Mfq5zL5MhWK9hUhhGbd45hLXo2Pq2oqzMMo63oStZzFGTQQD3dC4H2D5GBj7vWvSQaaBv5cxi9gafk7NF3pnBju6dwKvH"
+    b.push_u16_le(bad1.len().to_u16())
+    b.push_str(bad1)
+
+    let cs: u64 = one_call(b.view_of())
+    assert cs != REJECTED
+    // Independent Node.js BigInt + crypto oracle verified checksum for 1-wallet TV1 smoke bundle:
+    assert cs == 0x5ea2_ccf2_add8_b394u64
+    assert run_kernel(b.view_of(), 0u32, 1u32) == cs
+}

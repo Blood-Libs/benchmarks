@@ -1,0 +1,179 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+const HAMMING_ERR: u64 = 0xffff_ffff_ffff_ffffu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+priv fn quant(score: f64) -> u64 {
+    std.f64.round(score * 1_000_000.0).to_u64()
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+@inline(always)
+priv fn read_u16_le(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u16_le(data, at).to_u64()
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { std.Malformed } {
+    let n: u64 = data.len()
+    if n < 16u64 {
+        return REJECTED
+    }
+    // Header magic "STR1"
+    if data[0u64] != 0x53u8 || data[1u64] != 0x54u8 || data[2u64] != 0x52u8 || data[3u64] != 0x31u8 {
+        return REJECTED
+    }
+    let count: u64 = read_u32_le(data, 4u64)
+    let expected_bytes: u64 = read_u32_le(data, 8u64)
+    if count == 0u64 {
+        return REJECTED
+    }
+
+    let pos: u64 = 16u64
+    let h: u64 = FNV_OFFSET
+    let total_bytes: u64 = 0u64
+
+    let idx: u64 = 0u64
+    while idx < count {
+        if pos + 4u64 > n {
+            return REJECTED
+        }
+        let len_a: u64 = read_u16_le(data, pos)
+        let len_b: u64 = read_u16_le(data, pos + 2u64)
+        pos += 4u64
+        if pos + len_a + len_b > n {
+            return REJECTED
+        }
+        let a: [u8] = data[pos..pos + len_a]
+        pos += len_a
+        let b: [u8] = data[pos..pos + len_b]
+        pos += len_b
+        total_bytes += len_a + len_b
+
+        // Symmetric UTF-8 validation (matches Rust `std::str::from_utf8`) with 0 heap allocs.
+        std.bytes.validate_utf8(a)?
+        std.bytes.validate_utf8(b)?
+
+        let ham: u64 = strsim.hamming_utf8(a, b) catch {
+            strsim.StrSimError.DifferentLengthArgs => HAMMING_ERR,
+        }
+        let lev: u64 = strsim.levenshtein_utf8(a, b)
+        let nlev: u64 = quant(strsim.normalized_levenshtein_utf8(a, b))
+        let osa: u64 = strsim.osa_distance_utf8(a, b)
+        let dl: u64 = strsim.damerau_levenshtein_utf8(a, b)
+        let ndl: u64 = quant(strsim.normalized_damerau_levenshtein_utf8(a, b))
+        let jr: u64 = quant(strsim.jaro_utf8(a, b))
+        let jw: u64 = quant(strsim.jaro_winkler_utf8(a, b))
+        let sd: u64 = quant(strsim.sorensen_dice_utf8(a, b))
+
+        h = mix(h, ham)
+        h = mix(h, lev)
+        h = mix(h, nlev)
+        h = mix(h, osa)
+        h = mix(h, dl)
+        h = mix(h, ndl)
+        h = mix(h, jr)
+        h = mix(h, jw)
+        h = mix(h, sd)
+
+        idx += 1u64
+    }
+
+    if pos != n || total_bytes != expected_bytes {
+        return REJECTED
+    }
+
+    h = mix(h, count)
+    h = mix(h, total_bytes)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        std.Malformed { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+priv fn push_pair(mut out: std.bytes.Bytes, a: str, b: str) {
+    out.push_u16_le(a.len().to_u16())
+    out.push_u16_le(b.len().to_u16())
+    out.push_str(a)
+    out.push_str(b)
+}
+
+test "bench_kernel_smoke_zero_alloc_strsim" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pairs_a: [str; 6] = [
+        "kitten",
+        "ca",
+        "hamming",
+        "levenshtein",
+        "web applications",
+        "café",
+    ]
+    let pairs_b: [str; 6] = [
+        "sitting",
+        "abc",
+        "h香mmüng",
+        "löwenbräu",
+        "applications of the web",
+        "café!",
+    ]
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 6u64 {
+        total += pairs_a[i].len() + pairs_b[i].len()
+        i += 1u64
+    }
+
+    b.push_str("STR1")
+    b.push_u32_le(6u32)
+    b.push_u32_le(total.to_u32())
+    b.push_u32_le(0u32)
+    let j: u64 = 0u64
+    while j < 6u64 {
+        push_pair(mut b, pairs_a[j], pairs_b[j])
+        j += 1u64
+    }
+
+    let cs: u64 = zero_alloc_one_call(b.view_of())
+    assert cs != REJECTED
+    assert run_kernel(b.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("BAD1") == REJECTED
+}

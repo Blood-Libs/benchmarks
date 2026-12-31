@@ -306,6 +306,16 @@ const ALL_SLUGS = [
   '288-zxcvbn',
   '289-eth-abi',
   '290-content-disposition',
+  '291-bip32-hd',
+  '292-git-url-parse',
+  '293-cookie',
+  '294-mediatype',
+  '295-pem-rfc7468',
+  '296-asn1-der',
+  '297-strsim',
+  '298-glob-match',
+  '299-unicode-bidi',
+  '300-aho-corasick',
 ];
 
 const P = 0x100000001b3n;

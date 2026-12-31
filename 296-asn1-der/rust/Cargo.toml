@@ -1,0 +1,27 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Upstream `der 0.8.3` (`RustCrypto/formats`, Apache-2.0 OR MIT, crates.io VCS
+# commit `ea3b305a38f96c03b49a54c9ec54ef2a2ca04629`). With `default-features = false`
+# and `features = ["oid", "alloc"]`, `der` builds `#![no_std]` + `alloc` with only
+# `const-oid 0.10`, compiling 100% freestanding on `wasm32-unknown-unknown` with
+# 0 host imports.
+der = { version = "=0.8.3", default-features = false, features = ["oid", "alloc"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
