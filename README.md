@@ -1,18 +1,18 @@
-# Blood-Libs/benchmarks — Blood `v0.0.26` vs Rust `1.101` (172 Libraries)
+# Blood-Libs/benchmarks — Blood `v0.0.26` vs Rust `1.101` (180 Libraries)
 
-Reproducible, anti-cheat-verified **Native Linux x86_64 + Freestanding `wasm32-unknown-unknown`** benchmark suite comparing all **172 pure-Blood libraries** in [`Blood-Libs`](https://github.com/Blood-Libs) against their upstream Rust crates.
+Reproducible, anti-cheat-verified **Native Linux x86_64 + Freestanding `wasm32-unknown-unknown`** benchmark suite comparing all **180 pure-Blood libraries** in [`Blood-Libs`](https://github.com/Blood-Libs) against their upstream Rust crates.
 
-## Summary Across All 172 Libraries (No Cherry-Picking)
+## Summary Across All 180 Libraries (No Cherry-Picking)
 
-| Metric | All 172 Libraries (Score) | Geometric Mean (All 172) | Wave 1 Optimized (14 Libs) |
+| Metric | All 180 Libraries (Score) | Geometric Mean (All 180) | Wave 1 Optimized (14 Libs) |
 |---|---|---|---|
-| **Native LLVM Tests (`--engine native`)** | **172/172 repos · 5,784/5,784 tests** | — | `0 failed, 0 refused` (284.0s across 1,132,057 LOC) |
-| **Native x86_64 Speed** | **Blood 165/172** · Rust 7/172 | **Blood 2.40× faster** | **Blood 14/14** (**Blood 2.03× faster**; **2.44×** over `v0.1.0`) |
-| **Freestanding `wasm32-unknown-unknown` (0 imports)** | **Blood 172/172 (100%)** · Rust 148/172 (86%) | — | 24 Rust crates require `wasm-bindgen` / fail freestanding |
-| **WASM32 Speed (Node v22 V8, 148 shared pairs)** | **Blood 132/148** · Rust 16/148 | **Blood 2.08× faster** | **Blood 6/9** (**Blood 1.46× faster**) |
-| **WASM32 Size (`size + wasm-opt -Oz` gz, 148 pairs)** | **Blood 131/148** | **-55%** (2.24× smaller) | Smallest: `2.4 KiB` (`netlink-wire`), `3.0 KiB` (`fix-protocol`), up to -96% |
-| **Native ELF Binary Size** | **Blood 169/172** | **-55%** (2.24× smaller) | Up to −87% (`rrule`, `sqlparser`, `tantivy`) |
-| **Native Peak RSS** | **Blood 165/172** | **-24%** | Up to −74% (`tantivy`), −69% (`fst`), −63% (`rrule`) |
+| **Native LLVM Tests (`--engine native`)** | **180/180 repos · 5,947/5,947 tests** | — | `0 failed, 0 refused` (290.9s across 1,173,822 LOC) |
+| **Native x86_64 Speed** | **Blood 172/180** · Rust 8/180 | **Blood 2.43× faster** | **Blood 14/14** (**Blood 2.03× faster**; **2.44×** over `v0.1.0`) |
+| **Freestanding `wasm32-unknown-unknown` (0 imports)** | **Blood 180/180 (100%)** · Rust 154/180 (86%) | — | 26 Rust crates require `wasm-bindgen` / fail freestanding |
+| **WASM32 Speed (Node v22 V8, 154 shared pairs)** | **Blood 138/154** · Rust 16/154 | **Blood 2.14× faster** | **Blood 6/9** (**Blood 1.46× faster**) |
+| **WASM32 Size (`size + wasm-opt -Oz` gz, 154 pairs)** | **Blood 137/154** | **-56%** (2.25× smaller) | Smallest: `2.4 KiB` (`netlink-wire`), `3.0 KiB` (`fix-protocol`), up to -96% |
+| **Native ELF Binary Size** | **Blood 177/180** | **-55%** (2.23× smaller) | Up to −87% (`rrule`, `sqlparser`, `tantivy`) |
+| **Native Peak RSS** | **Blood 173/180** | **-24%** | Up to −74% (`tantivy`), −69% (`fst`), −63% (`rrule`) |
 
 ## Hardware, Toolchains & Anti-Cheat Gates
 
@@ -21,7 +21,7 @@ Reproducible, anti-cheat-verified **Native Linux x86_64 + Freestanding `wasm32-u
 - **Build flags:** Blood uses `0 unsafe`, `caps: []`, default overflow traps enabled (`--release --opt 3 --lto thin` native; `--opt 3` / `--opt z` WASM). Rust uses `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`, and `+simd128 --stack-first -zstack-size=1048576` for WASM32.
 - **Hard anti-cheat gates:** deterministic fixture SHA-256; exact FNV-1a 64-bit payload checksum equality (`Blood Native == Rust Native == Blood WASM == Rust WASM`); `imports.length === 0` and stripped `name` section in WASM; `5×` liveness scaling check (`T(5·iters)/T(iters) ∈ [3.2, 7.0]`); 15 ABBA samples (native) and 21 ABBA samples (WASM).
 
-## Native x86_64 Results (172/172)
+## Native x86_64 Results (180/180)
 
 | # | Library | Ver | Blood ms/call | Rust ms/call | Faster | Blood RSS | Rust RSS | Blood ELF | Rust ELF | Δ ELF |
 |---|---|---|---:|---:|---|---:|---:|---:|---:|---:|
@@ -197,6 +197,14 @@ Reproducible, anti-cheat-verified **Native Linux x86_64 + Freestanding `wasm32-u
 | 170 | [`ipp-print`](https://github.com/Blood-Libs/ipp-print) | `v0.1.0` | 0.277 | 0.886 | **Blood 3.19×** | 1860 KiB | 2116 KiB | 153.6 KiB | 330.8 KiB | -54% |
 | 171 | [`fits-astro`](https://github.com/Blood-Libs/fits-astro) | `v0.1.0` | 0.106 | 0.248 | **Blood 2.33×** | 1944 KiB | 2544 KiB | 204.4 KiB | 426.0 KiB | -52% |
 | 172 | [`ntlm-wire`](https://github.com/Blood-Libs/ntlm-wire) | `v0.1.0` | 0.716 | 1.106 | **Blood 1.55×** | 1828 KiB | 2116 KiB | 169.8 KiB | 339.3 KiB | -50% |
+| 173 | [`apple-plist`](https://github.com/Blood-Libs/apple-plist) | `v0.1.0` | 0.367 | 0.962 | **Blood 2.63×** | 1904 KiB | 2672 KiB | 200.8 KiB | 410.4 KiB | -51% |
+| 174 | [`hls-m3u8`](https://github.com/Blood-Libs/hls-m3u8) | `v0.1.0` | 0.312 | 1.193 | **Blood 3.83×** | 2100 KiB | 2948 KiB | 279.5 KiB | 418.1 KiB | -33% |
+| 175 | [`fatfs-image`](https://github.com/Blood-Libs/fatfs-image) | `v0.1.0` | 0.100 | 0.128 | **Blood 1.28×** | 1880 KiB | 2204 KiB | 157.1 KiB | 321.9 KiB | -51% |
+| 176 | [`ext4-image`](https://github.com/Blood-Libs/ext4-image) | `v0.1.0` | 0.192 | 0.905 | **Blood 4.72×** | 2116 KiB | 2428 KiB | 163.6 KiB | 371.9 KiB | -56% |
+| 177 | [`squashfs`](https://github.com/Blood-Libs/squashfs) | `v0.1.0` | 0.488 | 0.741 | **Blood 1.52×** | 2380 KiB | 2696 KiB | 293.3 KiB | 474.3 KiB | -38% |
+| 178 | [`vdf-keyvalues`](https://github.com/Blood-Libs/vdf-keyvalues) | `v0.1.0` | 0.250 | 4.430 | **Blood 17.69×** | 1876 KiB | 3216 KiB | 151.6 KiB | 362.5 KiB | -58% |
+| 179 | [`win-evtx`](https://github.com/Blood-Libs/win-evtx) | `v0.1.0` | 0.665 | 0.358 | Rust 1.86× | 2184 KiB | 3372 KiB | 245.1 KiB | 1026.0 KiB | -76% |
+| 180 | [`fbx-3d`](https://github.com/Blood-Libs/fbx-3d) | `v0.1.0` | 0.230 | 1.339 | **Blood 5.82×** | 1916 KiB | 2200 KiB | 208.3 KiB | 359.9 KiB | -42% |
 
 ## WASM32 Results (`wasm32-unknown-unknown`, Node v22 V8, 0 Host Imports)
 
@@ -374,6 +382,14 @@ Reproducible, anti-cheat-verified **Native Linux x86_64 + Freestanding `wasm32-u
 | 170 | [`ipp-print`](https://github.com/Blood-Libs/ipp-print) | 0.371 | 1.252 | **Blood 3.37×** | 5.2 KiB | 18.1 KiB | **4.0 KiB** | 25.7 KiB | -85% |
 | 171 | [`fits-astro`](https://github.com/Blood-Libs/fits-astro) | 0.118 | 0.363 | **Blood 3.09×** | 31.7 KiB | 69.8 KiB | **26.3 KiB** | 66.2 KiB | -60% |
 | 172 | [`ntlm-wire`](https://github.com/Blood-Libs/ntlm-wire) | 0.767 | N/A | **Blood only** | 11.1 KiB | N/A | **8.1 KiB** | N/A | — |
+| 173 | [`apple-plist`](https://github.com/Blood-Libs/apple-plist) | 0.552 | 1.152 | **Blood 2.09×** | 32.9 KiB | 64.3 KiB | **29.4 KiB** | 62.1 KiB | -53% |
+| 174 | [`hls-m3u8`](https://github.com/Blood-Libs/hls-m3u8) | 0.374 | 1.338 | **Blood 3.58×** | 55.1 KiB | 58.5 KiB | **39.2 KiB** | 59.4 KiB | -34% |
+| 175 | [`fatfs-image`](https://github.com/Blood-Libs/fatfs-image) | 0.107 | 0.159 | **Blood 1.48×** | 8.1 KiB | 29.8 KiB | **6.7 KiB** | 28.0 KiB | -76% |
+| 176 | [`ext4-image`](https://github.com/Blood-Libs/ext4-image) | 0.196 | 0.947 | **Blood 4.84×** | 11.2 KiB | 39.4 KiB | **9.4 KiB** | 35.5 KiB | -74% |
+| 177 | [`squashfs`](https://github.com/Blood-Libs/squashfs) | 0.573 | N/A | **Blood only** | 51.7 KiB | N/A | **35.9 KiB** | N/A | — |
+| 178 | [`vdf-keyvalues`](https://github.com/Blood-Libs/vdf-keyvalues) | 0.320 | 7.448 | **Blood 23.26×** | 6.3 KiB | 30.3 KiB | **6.7 KiB** | 31.5 KiB | -79% |
+| 179 | [`win-evtx`](https://github.com/Blood-Libs/win-evtx) | 0.975 | N/A | **Blood only** | 56.5 KiB | N/A | **46.0 KiB** | N/A | — |
+| 180 | [`fbx-3d`](https://github.com/Blood-Libs/fbx-3d) | 0.297 | 2.295 | **Blood 7.73×** | 29.4 KiB | 39.1 KiB | **26.7 KiB** | 36.2 KiB | -26% |
 
 ## Wave 1 Optimization Evolution (`v0.1.0` → `v0.2.0`)
 
@@ -568,6 +584,14 @@ Reproducible, anti-cheat-verified **Native Linux x86_64 + Freestanding `wasm32-u
 - **`ipp-print`**: **Blood is 3.19× faster natively** (`0.277 ms` vs `0.886 ms`) and **Blood is 3.37× faster in WASM32** (-85% `Oz` gz), with `0 unsafe`, `caps: []`, -54% native ELF, and -12% Peak RSS.
 - **`fits-astro`**: **Blood is 2.33× faster natively** (`0.106 ms` vs `0.248 ms`) and **Blood is 3.09× faster in WASM32** (-60% `Oz` gz), with `0 unsafe`, `caps: []`, -52% native ELF, and -24% Peak RSS.
 - **`ntlm-wire`**: **Blood is 1.55× faster natively** (`0.716 ms` vs `1.106 ms`) and Blood runs **100% freestanding in WASM32** (`0.767 ms`, `8.1 KiB` `Oz` gz, `0` host imports), whereas `ntlmclient` 0.2.0 + `hmac` 0.12 + `md-5` 0.10 fails freestanding `wasm32-unknown-unknown`, with `0 unsafe`, `caps: []`, -50% native ELF, and -14% Peak RSS.
+- **`apple-plist`**: **Blood is 2.63× faster natively** (`0.367 ms` vs `0.962 ms`) and **Blood is 2.09× faster in WASM32** (-53% `Oz` gz), with `0 unsafe`, `caps: []`, -51% native ELF, and -29% Peak RSS.
+- **`hls-m3u8`**: **Blood is 3.83× faster natively** (`0.312 ms` vs `1.193 ms`) and **Blood is 3.58× faster in WASM32** (-34% `Oz` gz), with `0 unsafe`, `caps: []`, -33% native ELF, and -29% Peak RSS.
+- **`fatfs-image`**: **Blood is 1.28× faster natively** (`0.100 ms` vs `0.128 ms`) and **Blood is 1.48× faster in WASM32** (-76% `Oz` gz), with `0 unsafe`, `caps: []`, -51% native ELF, and -15% Peak RSS.
+- **`ext4-image`**: **Blood is 4.72× faster natively** (`0.192 ms` vs `0.905 ms`) and **Blood is 4.84× faster in WASM32** (-74% `Oz` gz), with `0 unsafe`, `caps: []`, -56% native ELF, and -13% Peak RSS.
+- **`squashfs`**: **Blood is 1.52× faster natively** (`0.488 ms` vs `0.741 ms`) and Blood runs **100% freestanding in WASM32** (`0.573 ms`, `35.9 KiB` `Oz` gz, `0` host imports), whereas `backhand` 0.25.5 fails freestanding `wasm32-unknown-unknown`, with `0 unsafe`, `caps: []`, -38% native ELF, and -12% Peak RSS.
+- **`vdf-keyvalues`**: **Blood is 17.69× faster natively** (`0.250 ms` vs `4.430 ms`) and **Blood is 23.26× faster in WASM32** (-79% `Oz` gz), with `0 unsafe`, `caps: []`, -58% native ELF, and -42% Peak RSS.
+- **`win-evtx`**: Rust leads **1.86×** natively (`0.665 ms` vs `0.358 ms`) and Blood runs **100% freestanding in WASM32** (`0.975 ms`, `46.0 KiB` `Oz` gz, `0` host imports), whereas `evtx` 0.18.0 fails freestanding `wasm32-unknown-unknown`, with `0 unsafe`, `caps: []`, -76% native ELF, and -35% Peak RSS.
+- **`fbx-3d`**: **Blood is 5.82× faster natively** (`0.230 ms` vs `1.339 ms`) and **Blood is 7.73× faster in WASM32** (-26% `Oz` gz), with `0 unsafe`, `caps: []`, -42% native ELF, and -13% Peak RSS.
 
 ## License
 

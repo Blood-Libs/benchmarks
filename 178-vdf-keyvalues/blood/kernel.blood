@@ -1,0 +1,323 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_key_bytes(b: [u8]) -> u64 {
+    let h: u64 = mix(FNV_OFFSET, 0x4bu64)
+    h = mix(h, b.len())
+    fold_bytes(h, b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_str_bytes(b: [u8]) -> u64 {
+    let h: u64 = mix(FNV_OFFSET, 1u64)
+    h = mix(h, b.len())
+    fold_bytes(h, b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_obj(cnt: u64, sum: u64, xor_acc: u64) -> u64 {
+    let h: u64 = mix(FNV_OFFSET, 2u64)
+    h = mix(h, cnt)
+    h = mix(h, sum)
+    mix(h, xor_acc)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_pair(kh: u64, vh: u64) -> u64 {
+    let p: u64 = mix(mix(FNV_OFFSET, kh), vh)
+    mix(p, p >> 32u64)
+}
+
+@inline(always)
+priv fn hash_key_span(sp: vdf_keyvalues.VdfSpan, mut scratch: [u8]) -> u64 fails { vdf_keyvalues.VdfError } {
+    if !sp.needs_unescape() {
+        return hash_key_bytes(sp.raw)
+    }
+    let n: u64 = sp.decode_into(mut scratch)?
+    hash_key_bytes(scratch[0u64..n])
+}
+
+@inline(always)
+priv fn hash_str_span(sp: vdf_keyvalues.VdfSpan, mut scratch: [u8]) -> u64 fails { vdf_keyvalues.VdfError } {
+    if !sp.needs_unescape() {
+        return hash_str_bytes(sp.raw)
+    }
+    let n: u64 = sp.decode_into(mut scratch)?
+    hash_str_bytes(scratch[0u64..n])
+}
+
+@overflow(wrap)
+priv fn fold_doc(h0: u64, blob: [u8]) -> u64 fails { vdf_keyvalues.VdfError } {
+    std.bytes.validate_utf8(blob) catch {
+        std.Malformed { at } => fail vdf_keyvalues.VdfError.InvalidUtf8 { offset: at },
+    }
+
+    let opts: vdf_keyvalues.VdfOptions = vdf_keyvalues.VdfOptions.strict_vdf_rs()
+    let it: vdf_keyvalues.VdfEventIter = vdf_keyvalues.VdfEventIter.with_options(blob, opts)
+    let stack_key_h: [u64; 65] = [0u64; 65]
+    let stack_sum: [u64; 65] = [0u64; 65]
+    let stack_xor: [u64; 65] = [0u64; 65]
+    let stack_cnt: [u64; 65] = [0u64; 65]
+    let scratch: [u8; 4096] = [0u8; 4096]
+
+    let h: u64 = h0
+    let base_count: u64 = 0u64
+    let folded_bases: bool = false
+    let depth: u64 = 0u64
+    let root_pair_h: u64 = 0u64
+    let saw_root: bool = false
+
+    loop {
+        let .Some(ev) = it.next()? else { break }
+        match ev {
+            .Directive { kind, path } => {
+                if kind != .Base || folded_bases {
+                    fail vdf_keyvalues.VdfError.InvalidDirective { offset: path.offset }
+                }
+                h = mix(h, 0x42u64)
+                h = mix(h, path.raw.len())
+                h = fold_bytes(h, path.raw)
+                base_count += 1u64
+            },
+            .BeginObj { key, .. } => {
+                if !folded_bases {
+                    h = mix(h, base_count)
+                    folded_bases = true
+                }
+                if depth >= 64u64 {
+                    fail vdf_keyvalues.VdfError.MaxDepthExceeded { offset: key.offset, limit: 64u64 }
+                }
+                let kh: u64 = hash_key_span(key, mut scratch)?
+                stack_key_h[depth] = kh
+                stack_sum[depth] = 0u64
+                stack_xor[depth] = 0u64
+                stack_cnt[depth] = 0u64
+                depth += 1u64
+            },
+            .StrPair { key, value, .. } => {
+                if !folded_bases {
+                    h = mix(h, base_count)
+                    folded_bases = true
+                }
+                let kh: u64 = hash_key_span(key, mut scratch)?
+                let vh: u64 = hash_str_span(value, mut scratch)?
+                let ph: u64 = hash_pair(kh, vh)
+                if depth == 0u64 {
+                    root_pair_h = ph
+                    saw_root = true
+                } else {
+                    let top: u64 = depth - 1u64
+                    stack_sum[top] = stack_sum[top] + ph
+                    stack_xor[top] = stack_xor[top] ^ ph
+                    stack_cnt[top] = stack_cnt[top] + 1u64
+                }
+            },
+            .EndObj { .. } => {
+                if depth == 0u64 {
+                    fail vdf_keyvalues.VdfError.UnexpectedCloseBrace { offset: 0u64 }
+                }
+                depth -= 1u64
+                let obj_h: u64 = hash_obj(stack_cnt[depth], stack_sum[depth], stack_xor[depth])
+                let ph: u64 = hash_pair(stack_key_h[depth], obj_h)
+                if depth == 0u64 {
+                    root_pair_h = ph
+                    saw_root = true
+                } else {
+                    let parent: u64 = depth - 1u64
+                    stack_sum[parent] = stack_sum[parent] + ph
+                    stack_xor[parent] = stack_xor[parent] ^ ph
+                    stack_cnt[parent] = stack_cnt[parent] + 1u64
+                }
+            },
+        }
+    }
+
+    if !saw_root || depth != 0u64 {
+        fail vdf_keyvalues.VdfError.EmptyDocument
+    }
+    mix(h, root_pair_h)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { vdf_keyvalues.VdfError } {
+    let n: u64 = data.len()
+    if n < 8u64 {
+        fail vdf_keyvalues.VdfError.EmptyDocument
+    }
+    // Magic "VDF1"
+    if data[0u64] != 86u8 || data[1u64] != 68u8 || data[2u64] != 70u8 || data[3u64] != 49u8 {
+        fail vdf_keyvalues.VdfError.UnexpectedToken { offset: 0u64, byte: data[0u64] }
+    }
+
+    let n_docs: u64 = std.bytes.load_u32_le(data, 4u64).to_u64()
+    if n_docs == 0u64 {
+        fail vdf_keyvalues.VdfError.EmptyDocument
+    }
+
+    let pos: u64 = 8u64
+    let h: u64 = mix(FNV_OFFSET, n_docs)
+    let total_bytes: u64 = 0u64
+    let di: u64 = 0u64
+
+    while di < n_docs {
+        if n - pos < 4u64 {
+            fail vdf_keyvalues.VdfError.UnexpectedEof { offset: pos }
+        }
+        let doc_len: u64 = std.bytes.load_u32_le(data, pos).to_u64()
+        pos += 4u64
+        if doc_len == 0u64 || doc_len > n - pos {
+            fail vdf_keyvalues.VdfError.UnexpectedEof { offset: pos }
+        }
+        let blob: [u8] = data[pos..(pos + doc_len)]
+        pos += doc_len
+        total_bytes += doc_len
+
+        h = mix(h, doc_len)
+        h = fold_doc(h, blob)?
+        di += 1u64
+    }
+
+    if pos != n {
+        fail vdf_keyvalues.VdfError.TrailingContent { offset: pos }
+    }
+
+    h = mix(h, total_bytes)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        vdf_keyvalues.VdfError.EmptyDocument
+        | vdf_keyvalues.VdfError.UnexpectedEof { .. }
+        | vdf_keyvalues.VdfError.UnterminatedString { .. }
+        | vdf_keyvalues.VdfError.InvalidEscape { .. }
+        | vdf_keyvalues.VdfError.UnexpectedToken { .. }
+        | vdf_keyvalues.VdfError.UnexpectedCloseBrace { .. }
+        | vdf_keyvalues.VdfError.UnclosedObject { .. }
+        | vdf_keyvalues.VdfError.MaxDepthExceeded { .. }
+        | vdf_keyvalues.VdfError.ExpectedKey { .. }
+        | vdf_keyvalues.VdfError.ExpectedValue { .. }
+        | vdf_keyvalues.VdfError.TrailingContent { .. }
+        | vdf_keyvalues.VdfError.InvalidConditional { .. }
+        | vdf_keyvalues.VdfError.InvalidDirective { .. }
+        | vdf_keyvalues.VdfError.InvalidUtf8 { .. }
+        | vdf_keyvalues.VdfError.BufferTooSmall { .. }
+        | vdf_keyvalues.VdfError.UnknownBinaryTag { .. }
+        | vdf_keyvalues.VdfError.UnterminatedCString { .. }
+        | vdf_keyvalues.VdfError.UnterminatedWideString { .. }
+        | vdf_keyvalues.VdfError.TruncatedBinary { .. }
+        | vdf_keyvalues.VdfError.UnexpectedBinaryEnd { .. }
+        | vdf_keyvalues.VdfError.InvalidWriterState => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+pub fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_and_order_invariance" {
+    let doc_a: str = """
+#base "common\\defaults.vdf"
+// Smoke doc A
+"Root"
+{
+	"zeta"		"last"
+	"dup"		"first\\tval"
+	"alpha"		"C:\\\\Steam\\\\\"bin\""
+	"dup"		"second\\nval"
+	"sub"
+	{
+		"b"		"2"
+		"a"		"1"
+	}
+}
+"""
+    // Same logical tree with keys in sorted BTreeMap order
+    let doc_b: str = """
+#base "common\\defaults.vdf"
+"Root"
+{
+	"alpha"		"C:\\\\Steam\\\\\"bin\""
+	"dup"		"first\\tval"
+	"dup"		"second\\nval"
+	"sub"
+	{
+		"a"		"1"
+		"b"		"2"
+	}
+	"zeta"		"last"
+}
+"""
+    let sa: std.bytes.Bytes = std.bytes.Bytes.new()
+    sa.push_str("VDF1")
+    sa.push_u32_le(1u32)
+    let ba: [u8] = doc_a
+    sa.push_u32_le(ba.len().to_u32())
+    sa.push_bytes(ba)
+
+    let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+    sb.push_str("VDF1")
+    sb.push_u32_le(1u32)
+    let bb: [u8] = doc_b
+    sb.push_u32_le(bb.len().to_u32())
+    sb.push_bytes(bb)
+
+    let csa: u64 = zero_alloc_one_call(sa.view_of())
+    let csb: u64 = zero_alloc_one_call(sb.view_of())
+    assert csa != REJECTED
+    assert csb != REJECTED
+    // Commutative object hash guarantees identical tree hash regardless of key order
+    // (only doc_len differs between doc_a and doc_b, so test fold_doc directly!)
+    let fa: u64 = fold_doc(FNV_OFFSET, ba)?
+    let fb: u64 = fold_doc(FNV_OFFSET, bb)?
+    assert fa == fb
+
+    assert run_kernel(sa.view_of(), 0u32, 1u32) == csa
+    assert one_call([]) == REJECTED
+    assert one_call(b"VDF1") == REJECTED
+}

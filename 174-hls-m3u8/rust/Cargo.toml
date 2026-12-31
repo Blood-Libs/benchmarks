@@ -1,0 +1,25 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Apple HLS M3U8 playlist parser (rutgersc/m3u8-rs, MIT).
+# Pulls only `nom 7` (pure Rust) and `chrono 0.4` (`default-features = false, features = ["std"]`,
+# no `clock`/`wasmbind` -> 0 host imports on freestanding `wasm32-unknown-unknown`).
+m3u8-rs = "6.0.1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

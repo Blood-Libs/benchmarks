@@ -171,3 +171,11 @@ repo	exit_code	elapsed_s	summary
 170-ipp-print	0	0.91	ok listed=0 picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0
 171-fits-astro	0	0.87	ok listed=0 picked=19 executed=19 passed=19 failed=0 skipped=0 refused=0
 172-ntlm-wire	0	0.74	ok listed=0 picked=24 executed=24 passed=24 failed=0 skipped=0 refused=0
+173-apple-plist	0	0.83	ok listed=0 picked=25 executed=25 passed=25 failed=0 skipped=0 refused=0
+174-hls-m3u8	0	1.00	ok listed=0 picked=21 executed=21 passed=21 failed=0 skipped=0 refused=0
+175-fatfs-image	0	0.75	ok listed=0 picked=19 executed=19 passed=19 failed=0 skipped=0 refused=0
+176-ext4-image	0	0.71	ok listed=0 picked=18 executed=18 passed=18 failed=0 skipped=0 refused=0
+177-squashfs	0	1.02	ok listed=0 picked=17 executed=17 passed=17 failed=0 skipped=0 refused=0 
+178-vdf-keyvalues	0	0.84	ok listed=0 picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0
+179-win-evtx	0	1.04	ok listed=0 picked=18 executed=18 passed=18 failed=0 skipped=0 refused=0
+180-fbx-3d	0	0.70	ok listed=0 picked=23 executed=23 passed=23 failed=0 skipped=0 refused=0

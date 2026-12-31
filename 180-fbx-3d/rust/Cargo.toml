@@ -1,0 +1,25 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Autodesk FBX Binary pull-parser (lo48576/fbxcel, MIT OR Apache-2.0, 254K+ downloads).
+# `default-features = false` keeps the pure-Rust pull_parser (v7400 + v7500+) with only
+# `libflate 1.x` (pure Rust zlib/deflate) and `log 0.4` -> 0 host imports on wasm32-unknown-unknown.
+fbxcel = { version = "0.9.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

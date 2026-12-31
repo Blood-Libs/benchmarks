@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# FAT12/FAT16/FAT32 + VFAT LFN filesystem library (`rafalh/rust-fatfs`, MIT, 2.35M+ downloads).
+# `default-features = false` disables `chrono` (clock/OS syscalls) so `fatfs` uses its built-in
+# zero-syscall DOS minimal time provider and compiles freestanding to `wasm32-unknown-unknown`
+# with 0 host imports. `features = ["std", "alloc"]` enables in-memory `std::io` + LFN support.
+fatfs = { version = "0.3.6", default-features = false, features = ["std", "alloc"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

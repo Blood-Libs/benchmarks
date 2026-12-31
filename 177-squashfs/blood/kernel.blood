@@ -1,0 +1,337 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_uncompressed_image(h0: u64, blob: [u8]) -> u64 fails { squashfs.SquashfsError } {
+    let zv: squashfs.ZeroAllocSquashfsView = squashfs.ZeroAllocSquashfsView.open(blob)?
+    let sb: squashfs.Superblock = zv.superblock
+
+    let h: u64 = mix(h0, sb.block_size.to_u64())
+    h = mix(h, sb.block_log.to_u64())
+    h = mix(h, sb.mod_time.to_u64())
+    h = mix(h, sb.id_count.to_u64())
+
+    let idi: u16 = 0u16
+    while idi < sb.id_count {
+        let idv: u32 = zv.lookup_id(idi)?
+        h = mix(h, idv.to_u64())
+        idi += 1u16
+    }
+    h = mix(h, sb.frag_count.to_u64())
+
+    let node_count: u64 = 0u64
+    zv.visit_dfs(|path, ino, uid, gid| {
+        h = mix(h, path.len())
+        h = fold_bytes(h, path)
+        h = mix(h, ino.header.permissions.to_u64())
+        h = mix(h, uid.to_u64())
+        h = mix(h, gid.to_u64())
+        h = mix(h, ino.header.mtime.to_u64())
+
+        match ino.header.inode_type {
+            .BasicDirectory | .ExtendedDirectory => {
+                h = mix(h, 1u64)
+            },
+            .BasicFile | .ExtendedFile => {
+                h = mix(h, 2u64)
+                h = mix(h, ino.file_size)
+                let _ = zv.stream_file_chunks(ino, |chunk| {
+                    h = fold_bytes(h, chunk)
+                })?
+            },
+            .BasicSymlink | .ExtendedSymlink => {
+                h = mix(h, 3u64)
+                h = mix(h, ino.target_size.to_u64())
+                let _ = zv.stream_symlink_target(ino, |chunk| {
+                    h = fold_bytes(h, chunk)
+                })?
+            },
+            .BasicBlockDevice | .ExtendedBlockDevice => {
+                h = mix(h, 4u64)
+                h = mix(h, ino.device_number.to_u64())
+            },
+            .BasicCharDevice | .ExtendedCharDevice => {
+                h = mix(h, 5u64)
+                h = mix(h, ino.device_number.to_u64())
+            },
+            .BasicFifo | .ExtendedFifo => {
+                h = mix(h, 6u64)
+            },
+            .BasicSocket | .ExtendedSocket => {
+                h = mix(h, 7u64)
+            },
+        }
+        node_count += 1u64
+    })?
+
+    if node_count != sb.inode_count.to_u64() {
+        fail squashfs.SquashfsError.InodeCountMismatch {
+            expected: sb.inode_count,
+            found: node_count.to_u32(),
+        }
+    }
+    mix(h, node_count)
+}
+
+@overflow(wrap)
+priv fn fold_compressed_image(h0: u64, blob: [u8]) -> u64 fails { squashfs.SquashfsError } {
+    let ar: squashfs.SquashfsArchive = squashfs.SquashfsArchive.open(blob)?
+    let sb: squashfs.Superblock = ar.superblock
+    let cache: squashfs.SquashfsCache = ar.new_cache()
+
+    let h: u64 = mix(h0, sb.block_size.to_u64())
+    h = mix(h, sb.block_log.to_u64())
+    h = mix(h, sb.mod_time.to_u64())
+    h = mix(h, ar.ids.len())
+
+    let idi: u64 = 0u64
+    while idi < ar.ids.len() {
+        h = mix(h, ar.ids[idi].to_u64())
+        idi += 1u64
+    }
+    h = mix(h, ar.fragments.len())
+
+    let node_count: u64 = 0u64
+    ar.visit_dfs(|path, ino, uid, gid| {
+        h = mix(h, path.len())
+        h = fold_bytes(h, path)
+        h = mix(h, ino.header.permissions.to_u64())
+        h = mix(h, uid.to_u64())
+        h = mix(h, gid.to_u64())
+        h = mix(h, ino.header.mtime.to_u64())
+
+        match ino.body {
+            .BasicDirectory(_) | .ExtendedDirectory(_) => {
+                h = mix(h, 1u64)
+            },
+            .BasicFile(bf) => {
+                h = mix(h, 2u64)
+                h = mix(h, bf.file_size.to_u64())
+                let _ = ar.stream_file_chunks(
+                    bf.blocks_start.to_u64(),
+                    bf.file_size.to_u64(),
+                    bf.frag_index,
+                    bf.block_offset,
+                    bf.block_sizes.view_of(),
+                    mut cache,
+                    |chunk| { h = fold_bytes(h, chunk) },
+                )?
+            },
+            .ExtendedFile(ef) => {
+                h = mix(h, 2u64)
+                h = mix(h, ef.file_size)
+                let _ = ar.stream_file_chunks(
+                    ef.blocks_start,
+                    ef.file_size,
+                    ef.frag_index,
+                    ef.block_offset,
+                    ef.block_sizes.view_of(),
+                    mut cache,
+                    |chunk| { h = fold_bytes(h, chunk) },
+                )?
+            },
+            .BasicSymlink(s) => {
+                h = mix(h, 3u64)
+                h = mix(h, s.target_path.len())
+                h = fold_bytes(h, s.target_path.view_of())
+            },
+            .ExtendedSymlink(s) => {
+                h = mix(h, 3u64)
+                h = mix(h, s.target_path.len())
+                h = fold_bytes(h, s.target_path.view_of())
+            },
+            .BasicBlockDevice(d) => {
+                h = mix(h, 4u64)
+                h = mix(h, d.device_number.to_u64())
+            },
+            .ExtendedBlockDevice(d) => {
+                h = mix(h, 4u64)
+                h = mix(h, d.device_number.to_u64())
+            },
+            .BasicCharDevice(d) => {
+                h = mix(h, 5u64)
+                h = mix(h, d.device_number.to_u64())
+            },
+            .ExtendedCharDevice(d) => {
+                h = mix(h, 5u64)
+                h = mix(h, d.device_number.to_u64())
+            },
+            .BasicFifo(_) | .ExtendedFifo(_) => {
+                h = mix(h, 6u64)
+            },
+            .BasicSocket(_) | .ExtendedSocket(_) => {
+                h = mix(h, 7u64)
+            },
+        }
+        node_count += 1u64
+    })?
+
+    if node_count != sb.inode_count.to_u64() {
+        fail squashfs.SquashfsError.InodeCountMismatch {
+            expected: sb.inode_count,
+            found: node_count.to_u32(),
+        }
+    }
+    mix(h, node_count)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { squashfs.SquashfsError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    let img_count: u64 = 0u64
+
+    while pos < n {
+        if n - pos < 4u64 {
+            fail squashfs.SquashfsError.Truncated { needed: 4u64, available: n - pos }
+        }
+        let blen: u64 = std.bytes.load_u32_be(data, pos).to_u64()
+        pos += 4u64
+        if blen == 0u64 || blen > n - pos {
+            fail squashfs.SquashfsError.Truncated { needed: blen, available: n - pos }
+        }
+        let blob: [u8] = data[pos..pos + blen]
+        pos += blen
+
+        h = mix(h, blen)
+        let sb: squashfs.Superblock = squashfs.Superblock.parse(blob)?
+        if sb.all_uncompressed() {
+            h = fold_uncompressed_image(h, blob)?
+        } else {
+            h = fold_compressed_image(h, blob)?
+        }
+        img_count += 1u64
+    }
+
+    if img_count == 0u64 {
+        fail squashfs.SquashfsError.Truncated { needed: 4u64, available: 0u64 }
+    }
+    h = mix(h, img_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        squashfs.SquashfsError.Truncated { .. }
+        | squashfs.SquashfsError.IntegerOverflow
+        | squashfs.SquashfsError.InvalidMagic { .. }
+        | squashfs.SquashfsError.UnsupportedVersion { .. }
+        | squashfs.SquashfsError.InvalidBlockSize { .. }
+        | squashfs.SquashfsError.InvalidCompressor { .. }
+        | squashfs.SquashfsError.UnsupportedCompressor { .. }
+        | squashfs.SquashfsError.SectionOutOfBounds { .. }
+        | squashfs.SquashfsError.InvalidMetadataBlock { .. }
+        | squashfs.SquashfsError.MetadataOutOfBounds { .. }
+        | squashfs.SquashfsError.DecompressFailed { .. }
+        | squashfs.SquashfsError.InvalidInodeType { .. }
+        | squashfs.SquashfsError.UnexpectedInode { .. }
+        | squashfs.SquashfsError.InvalidInodeRef { .. }
+        | squashfs.SquashfsError.InodeCountMismatch { .. }
+        | squashfs.SquashfsError.InvalidDirHeader { .. }
+        | squashfs.SquashfsError.InvalidDirEntry
+        | squashfs.SquashfsError.InvalidPath
+        | squashfs.SquashfsError.DirectoryCycle { .. }
+        | squashfs.SquashfsError.MaxDepthExceeded { .. }
+        | squashfs.SquashfsError.NotFound
+        | squashfs.SquashfsError.InvalidFragmentIndex { .. }
+        | squashfs.SquashfsError.InvalidFragmentRange { .. }
+        | squashfs.SquashfsError.InvalidIdIndex { .. }
+        | squashfs.SquashfsError.InvalidDataBlockSize { .. }
+        | squashfs.SquashfsError.InvalidSymlinkTargetSize { .. }
+        | squashfs.SquashfsError.InvalidFileSize { .. }
+        | squashfs.SquashfsError.InvalidCompressionOptions
+        | squashfs.SquashfsError.CompressedBlockInZeroAllocView { .. }
+        | squashfs.SquashfsError.InvalidWriterInput
+        | squashfs.SquashfsError.DuplicatePath => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_uncompressed_smoke(blob: [u8]) -> u64 fails { squashfs.SquashfsError } {
+    fold_uncompressed_image(FNV_OFFSET, blob)?
+}
+
+test "bench_kernel_smoke_gzip_and_uncompressed" {
+    // 1. Build a small Gzip image (with subdir, multi-block + tail fragment, sparse hole, symlink, char dev)
+    let gcfg: squashfs.SquashfsWriterConfig = squashfs.SquashfsWriterConfig.gzip(4096u32)
+    gcfg.mod_time = 1_735_600_000u32
+    let gw: squashfs.SquashfsWriter = squashfs.SquashfsWriter.new(gcfg)?
+    gw.add_dir("etc", squashfs.NodeMeta.default_dir())?
+    gw.add_file("etc/a.txt", "hello gzip squashfs\n", squashfs.NodeMeta.default_file())?
+    let big: Vec<u8> = Vec.with_capacity_u8(4500u64)
+    let i: u64 = 0u64
+    while i < 4500u64 {
+        big.push(((i * 7u64) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    gw.add_file("etc/multi.bin", big.view_of(), squashfs.NodeMeta.default_file())?
+    gw.add_symlink("etc/link", "a.txt", squashfs.NodeMeta.default_symlink())?
+    let gimg: Vec<u8> = gw.finish()?
+
+    // 2. Build a small Uncompressed image and prove 0-alloc walk + extraction
+    let ucfg: squashfs.SquashfsWriterConfig = squashfs.SquashfsWriterConfig.uncompressed(4096u32)
+    ucfg.mod_time = 1_735_700_000u32
+    let uw: squashfs.SquashfsWriter = squashfs.SquashfsWriter.new(ucfg)?
+    uw.add_dir("bin", squashfs.NodeMeta.default_dir())?
+    uw.add_file("bin/run", big.view_of(), squashfs.NodeMeta.new(0o755u16, 1000u32, 1000u32, 1u32))?
+    uw.add_char_device("bin/null", 0x0103u32, squashfs.NodeMeta.default_file())?
+    let uimg: Vec<u8> = uw.finish()?
+
+    let zcs: u64 = zero_alloc_uncompressed_smoke(uimg.view_of())?
+    assert zcs != 0u64
+
+    // Verify compressed and zero-alloc readers agree bit-for-bit on the uncompressed image!
+    let ccs: u64 = fold_compressed_image(FNV_OFFSET, uimg.view_of())?
+    assert zcs == ccs
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_u32_be(gimg.len().to_u32())
+    stream.push_bytes(gimg.view_of())
+    stream.push_u32_be(uimg.len().to_u32())
+    stream.push_bytes(uimg.view_of())
+
+    let cs: u64 = one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

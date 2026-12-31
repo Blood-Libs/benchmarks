@@ -1,0 +1,430 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_span(h0: u64, src: [u8], sp: hls_m3u8.Span) -> u64 {
+    let b: [u8] = sp.slice(src)
+    let h: u64 = mix(h0, b.len())
+    fold_bytes(h, b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_span(h0: u64, src: [u8], opt: Option<hls_m3u8.Span>) -> u64 {
+    match opt {
+        .None => mix(h0, 0u64),
+        .Some(sp) => fold_span(mix(h0, 1u64), src, sp),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_u64(h0: u64, opt: Option<u64>) -> u64 {
+    match opt {
+        .None => mix(h0, 0u64),
+        .Some(v) => mix(mix(h0, 1u64), v),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_u32(h0: u64, opt: Option<u32>) -> u64 {
+    match opt {
+        .None => mix(h0, 0u64),
+        .Some(v) => mix(mix(h0, 1u64), v.to_u64()),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bool(h0: u64, b: bool) -> u64 {
+    mix(h0, if b { 1u64 } else { 0u64 })
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_f32(h0: u64, v: f32) -> u64 {
+    let bits: u64 = if v == 0.0f32 { 0u64 } else { std.f32.to_bits(v).to_u64() }
+    mix(h0, bits)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_f64(h0: u64, v: f64) -> u64 {
+    let bits: u64 = if v == 0.0 { 0u64 } else { v.to_bits() }
+    mix(h0, bits)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_f64(h0: u64, opt: Option<f64>) -> u64 {
+    match opt {
+        .None => mix(h0, 0u64),
+        .Some(v) => fold_f64(mix(h0, 1u64), v),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_byterange_opt(h0: u64, opt: Option<hls_m3u8.ByteRange>) -> u64 {
+    match opt {
+        .None => mix(h0, 0u64),
+        .Some(br) => {
+            let h: u64 = mix(mix(h0, 1u64), br.length)
+            fold_opt_u64(h, br.offset)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn fold_key_view(h0: u64, src: [u8], k: hls_m3u8.KeyView) -> u64 {
+    let h: u64 = mix(h0, 1u64)
+    h = match k.method.kind {
+        .None => mix(h, 0u64),
+        .Aes128 => mix(h, 1u64),
+        .SampleAes => mix(h, 2u64),
+        .SampleAesCtr | .Other => fold_span(mix(h, 3u64), src, k.method.raw),
+    }
+    h = fold_opt_span(h, src, k.uri)
+    h = fold_opt_span(h, src, k.iv)
+    h = fold_opt_span(h, src, k.keyformat)
+    fold_opt_span(h, src, k.keyformatversions)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_key_opt(h0: u64, src: [u8], opt: Option<hls_m3u8.KeyView>) -> u64 {
+    match opt {
+        .None => mix(h0, 0u64),
+        .Some(k) => fold_key_view(h0, src, k),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_map_opt(h0: u64, src: [u8], opt: Option<hls_m3u8.MapView>) -> u64 {
+    match opt {
+        .None => mix(h0, 0u64),
+        .Some(m) => {
+            let h: u64 = fold_span(mix(h0, 1u64), src, m.uri)
+            fold_byterange_opt(h, m.byte_range)
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_start_opt(h0: u64, opt: Option<hls_m3u8.Start>) -> u64 {
+    match opt {
+        .None => mix(h0, 0u64),
+        .Some(s) => {
+            let h: u64 = fold_f64(mix(h0, 1u64), s.time_offset)
+            fold_bool(h, s.is_precise())
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_datetime(h0: u64, dt: hls_m3u8.IsoDateTime) -> u64 {
+    let h: u64 = mix(h0, 1u64)
+    h = mix(h, dt.to_unix_millis().to_u64())
+    mix(h, dt.offset_seconds.to_i64().to_u64())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_datetime_opt(h0: u64, opt: Option<hls_m3u8.IsoDateTime>) -> u64 {
+    match opt {
+        .None => mix(h0, 0u64),
+        .Some(dt) => fold_datetime(h0, dt),
+    }
+}
+
+@overflow(wrap)
+priv fn fold_master(h0: u64, blob: [u8]) -> u64 fails { hls_m3u8.HlsError } {
+    let it: hls_m3u8.MasterStreamIter = hls_m3u8.MasterStreamIter.parse(blob)?
+    let h: u64 = mix(h0, 1u64)
+
+    let h_var: u64 = FNV_OFFSET
+    let var_count: u64 = 0u64
+    let h_alt: u64 = FNV_OFFSET
+    let alt_count: u64 = 0u64
+    let h_sdata: u64 = FNV_OFFSET
+    let sdata_count: u64 = 0u64
+    let h_skey: u64 = FNV_OFFSET
+    let skey_count: u64 = 0u64
+
+    loop {
+        let .Some(ev) = it.next()? else { break }
+        match ev {
+            .Variant(v) => {
+                h_var = fold_bool(h_var, v.is_i_frame)
+                h_var = fold_span(h_var, blob, v.uri)
+                h_var = mix(h_var, v.bandwidth)
+                h_var = fold_opt_u64(h_var, v.average_bandwidth)
+                h_var = fold_opt_span(h_var, blob, v.codecs)
+                h_var = match v.resolution {
+                    .None => mix(h_var, 0u64),
+                    .Some(r) => mix(mix(mix(h_var, 1u64), r.width), r.height),
+                }
+                h_var = fold_opt_f64(h_var, v.frame_rate)
+                h_var = match v.hdcp_level {
+                    .None => mix(h_var, 0u64),
+                    .Some(hl) => match hl.kind {
+                        .None => mix(h_var, 1u64),
+                        .Type0 => mix(h_var, 2u64),
+                        .Type1 => mix(h_var, 3u64),
+                        .Other => fold_span(mix(h_var, 4u64), blob, hl.raw),
+                    },
+                }
+                h_var = fold_opt_span(h_var, blob, v.audio)
+                h_var = fold_opt_span(h_var, blob, v.video)
+                h_var = fold_opt_span(h_var, blob, v.subtitles)
+                h_var = match v.closed_captions {
+                    .None => mix(h_var, 0u64),
+                    .Some(cc) => match cc {
+                        .None => mix(h_var, 1u64),
+                        .GroupId(sp) => fold_span(mix(h_var, 2u64), blob, sp),
+                        .Other(sp) => fold_span(mix(h_var, 3u64), blob, sp),
+                    },
+                }
+                var_count += 1u64
+            }
+            .Media(a) => {
+                h_alt = match a.media_type.kind {
+                    .Audio => mix(h_alt, 0u64),
+                    .Video => mix(h_alt, 1u64),
+                    .Subtitles => mix(h_alt, 2u64),
+                    .ClosedCaptions => mix(h_alt, 3u64),
+                    .Other => fold_span(mix(h_alt, 4u64), blob, a.media_type.raw),
+                }
+                h_alt = fold_opt_span(h_alt, blob, a.uri)
+                h_alt = fold_span(h_alt, blob, a.group_id)
+                h_alt = fold_opt_span(h_alt, blob, a.language)
+                h_alt = fold_opt_span(h_alt, blob, a.assoc_language)
+                h_alt = fold_span(h_alt, blob, a.name)
+                h_alt = fold_bool(h_alt, a.default)
+                h_alt = fold_bool(h_alt, a.autoselect)
+                h_alt = fold_bool(h_alt, a.forced)
+                h_alt = match a.instream_id {
+                    .None => mix(h_alt, 0u64),
+                    .Some(iid) => match iid {
+                        .CC(n) => mix(mix(h_alt, 1u64), n.to_u64()),
+                        .Service(n) => mix(mix(h_alt, 2u64), n.to_u64()),
+                        .Other(sp) => fold_span(mix(h_alt, 3u64), blob, sp),
+                    },
+                }
+                h_alt = fold_opt_span(h_alt, blob, a.characteristics)
+                h_alt = fold_opt_span(h_alt, blob, a.channels)
+                alt_count += 1u64
+            }
+            .SessionData(sd) => {
+                h_sdata = fold_span(h_sdata, blob, sd.data_id)
+                h_sdata = match sd.field {
+                    .Value(sp) => fold_span(mix(h_sdata, 1u64), blob, sp),
+                    .Uri(sp) => fold_span(mix(h_sdata, 2u64), blob, sp),
+                }
+                h_sdata = fold_opt_span(h_sdata, blob, sd.language)
+                sdata_count += 1u64
+            }
+            .SessionKey(sk) => {
+                h_skey = fold_key_view(h_skey, blob, sk)
+                skey_count += 1u64
+            }
+            .Version(_) | .IndependentSegments | .Start(_) | .ContentSteering(_) | .Unknown(_) => {}
+        }
+    }
+
+    let hdr: hls_m3u8.MasterHeader = it.header()
+    h = fold_opt_u32(h, hdr.version)
+    h = fold_bool(h, hdr.independent_segments)
+    h = fold_start_opt(h, hdr.start)
+    h = mix(mix(h, var_count), h_var)
+    h = mix(mix(h, alt_count), h_alt)
+    h = mix(mix(h, sdata_count), h_sdata)
+    mix(mix(h, skey_count), h_skey)
+}
+
+@overflow(wrap)
+priv fn fold_media(h0: u64, blob: [u8], mut total_segs: u64) -> u64 fails { hls_m3u8.HlsError } {
+    let it: hls_m3u8.SegmentIter = hls_m3u8.SegmentIter.parse(blob)?
+    let h: u64 = mix(h0, 2u64)
+    let seg_count: u64 = 0u64
+
+    loop {
+        let .Some(seg) = it.next()? else { break }
+        h = fold_span(h, blob, seg.uri)
+        h = fold_f32(h, seg.duration_f32)
+        h = fold_opt_span(h, blob, seg.title)
+        h = fold_byterange_opt(h, seg.byte_range)
+        h = fold_bool(h, seg.discontinuity)
+        h = fold_key_opt(h, blob, seg.key)
+        h = fold_map_opt(h, blob, seg.map)
+        h = fold_datetime_opt(h, seg.program_date_time)
+        h = match seg.daterange {
+            .None => mix(h, 0u64),
+            .Some(dr) => {
+                let hd: u64 = mix(h, 1u64)
+                hd = fold_span(hd, blob, dr.id)
+                hd = fold_opt_span(hd, blob, dr.class)
+                hd = fold_datetime(hd, dr.start_date)
+                hd = fold_datetime_opt(hd, dr.end_date)
+                hd = fold_opt_f64(hd, dr.duration)
+                hd = fold_opt_f64(hd, dr.planned_duration)
+                fold_bool(hd, dr.end_on_next)
+            }
+        }
+        seg_count += 1u64
+    }
+
+    total_segs += seg_count
+    let hdr: hls_m3u8.MediaHeader = it.header()
+    h = mix(h, seg_count)
+    h = fold_opt_u32(h, hdr.version)
+    h = mix(h, hdr.target_duration)
+    h = mix(h, hdr.media_sequence)
+    h = mix(h, hdr.discontinuity_sequence)
+    h = fold_bool(h, hdr.end_list)
+    h = match hdr.playlist_type {
+        .None => mix(h, 0u64),
+        .Some(pt) => match pt.kind {
+            .Event => mix(h, 1u64),
+            .Vod => mix(h, 2u64),
+            .Other => fold_span(mix(h, 3u64), blob, pt.raw),
+        },
+    }
+    h = fold_bool(h, hdr.i_frames_only)
+    h = fold_bool(h, hdr.independent_segments)
+    fold_start_opt(h, hdr.start)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { hls_m3u8.HlsError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    let master_count: u64 = 0u64
+    let media_count: u64 = 0u64
+    let total_segs: u64 = 0u64
+
+    while pos < n {
+        if n - pos < 4u64 {
+            fail hls_m3u8.HlsError.MissingExtM3u
+        }
+        let blen: u64 = std.bytes.load_u32_be(data, pos).to_u64()
+        pos += 4u64
+        if blen == 0u64 || blen > n - pos {
+            fail hls_m3u8.HlsError.MissingExtM3u
+        }
+        let blob: [u8] = data[pos..pos + blen]
+        pos += blen
+
+        h = mix(h, blen)
+        match hls_m3u8.detect_playlist_kind(blob)? {
+            .Master => {
+                h = fold_master(h, blob)?
+                master_count += 1u64
+            }
+            .Media => {
+                h = fold_media(h, blob, mut total_segs)?
+                media_count += 1u64
+            }
+        }
+    }
+
+    let total: u64 = master_count + media_count
+    if total == 0u64 {
+        fail hls_m3u8.HlsError.MissingExtM3u
+    }
+    h = mix(h, master_count)
+    h = mix(h, media_count)
+    h = mix(h, total)
+    h = mix(h, total_segs)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        hls_m3u8.HlsError.MissingExtM3u
+        | hls_m3u8.HlsError.MalformedAttribute { .. }
+        | hls_m3u8.HlsError.UnterminatedQuote { .. }
+        | hls_m3u8.HlsError.MissingAttribute { .. }
+        | hls_m3u8.HlsError.InvalidAttributeQuoting { .. }
+        | hls_m3u8.HlsError.InvalidAttributeValue { .. }
+        | hls_m3u8.HlsError.InvalidNumber { .. }
+        | hls_m3u8.HlsError.IntegerOverflow
+        | hls_m3u8.HlsError.InvalidResolution { .. }
+        | hls_m3u8.HlsError.InvalidByteRange { .. }
+        | hls_m3u8.HlsError.InvalidHexSequence { .. }
+        | hls_m3u8.HlsError.InvalidDateTime { .. }
+        | hls_m3u8.HlsError.InvalidExtInf { .. }
+        | hls_m3u8.HlsError.MissingVariantUri { .. }
+        | hls_m3u8.HlsError.InvalidMediaTag { .. }
+        | hls_m3u8.HlsError.InvalidSessionData { .. }
+        | hls_m3u8.HlsError.InvalidUtf8 { .. }
+        | hls_m3u8.HlsError.InvalidWriterInput => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_master_and_media" {
+    let master: [u8] = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MEDIA:TYPE=AUDIO,URI=\"a/en.m3u8\",GROUP-ID=\"aud\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES,AUTOSELECT=YES,CHANNELS=\"2\"\n#EXT-X-STREAM-INF:BANDWIDTH=6500000,AVERAGE-BANDWIDTH=5800000,CODECS=\"avc1.64002a,mp4a.40.2\",RESOLUTION=1920x1080,FRAME-RATE=60.0,HDCP-LEVEL=TYPE-0,AUDIO=\"aud\",CLOSED-CAPTIONS=NONE\n1080p/index.m3u8\n#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=450000,CODECS=\"avc1.640028\",RESOLUTION=1920x1080,URI=\"1080p/iframe.m3u8\"\n#EXT-X-SESSION-DATA:DATA-ID=\"com.example.title\",VALUE=\"Smoke\",LANGUAGE=\"en\"\n#EXT-X-SESSION-KEY:METHOD=AES-128,URI=\"https://drm.example/k\",IV=0x00000000000000000000000000000001\n#EXT-X-START:TIME-OFFSET=2.5,PRECISE=YES\n"
+
+    let media: [u8] = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"720@0\"\n#EXT-X-BYTERANGE:32768@720\n#EXT-X-KEY:METHOD=AES-128,URI=\"https://keys.example/k0\",IV=0x0000000000000000000000000000000a\n#EXT-X-PROGRAM-DATE-TIME:2026-01-15T12:00:00.000Z\n#EXT-X-DATERANGE:ID=\"ad1\",CLASS=\"ad\",START-DATE=\"2026-01-15T12:00:00.000Z\",DURATION=4.0,PLANNED-DURATION=4.0\n#EXTINF:4.0,seg-10\nseg10.m4s\n#EXT-X-DISCONTINUITY\n#EXTINF:3.25,\nseg11.m4s\n#EXT-X-ENDLIST\n"
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_u32_be(master.len().to_u32())
+    stream.push_bytes(master)
+    stream.push_u32_be(media.len().to_u32())
+    stream.push_bytes(media)
+
+    let cs: u64 = zero_alloc_one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

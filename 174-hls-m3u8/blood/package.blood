@@ -1,0 +1,8 @@
+Package {
+    name: "bench_kernel"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "hls_m3u8", caps: [] }
+    ]
+}

@@ -188,6 +188,15 @@ const ALL_SLUGS = [
   '170-ipp-print',
   '171-fits-astro',
   '172-ntlm-wire',
+  '173-apple-plist',
+  '174-hls-m3u8',
+  '175-fatfs-image',
+  '176-ext4-image',
+  '177-squashfs',
+  '178-vdf-keyvalues',
+  '179-win-evtx',
+  '180-fbx-3d',
+  '181-mcap-robotics',
 ];
 
 const P = 0x100000001b3n;

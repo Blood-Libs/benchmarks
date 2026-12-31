@@ -1,0 +1,28 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official upstream Rust SquashFS v4.0 library (`wcampbell0x2a/backhand`, MIT OR Apache-2.0, 765K+ downloads).
+# `default-features = false, features = ["gzip"]` enables pure-Rust `flate2` (`zlib-rs` backend) with
+# zero C dependencies (no liblzma/zstd/lzo/rayon/tracing).
+# Note: `backhand 0.25.5`'s `src/v4/unix_string.rs` only implements `OsStrExt`/`OsStringExt` under
+# `#[cfg(unix)]` and `#[cfg(windows)]` with no `wasm32-unknown-unknown` fallback, so native Linux x86_64
+# compiles and benchmarks cleanly while freestanding `wasm32-unknown-unknown` is Blood-only (see WORKLOAD.md).
+backhand = { version = "0.25.5", default-features = false, features = ["gzip"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
