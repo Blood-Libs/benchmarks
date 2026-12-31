@@ -1,0 +1,382 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix_f32(h: u64, v: f32) -> u64 {
+    mix(h, std.f32.to_bits(v).to_u64())
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { gltf_glb.GltfError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+
+    while pos < n {
+        if n - pos < 4u64 {
+            fail gltf_glb.GltfError.UnexpectedEof { offset: pos, needed: 4u64 }
+        }
+        let glb_len: u64 = std.bytes.load_u32_be(data, pos).to_u64()
+        pos += 4u64
+        if glb_len == 0u64 || n - pos < glb_len {
+            fail gltf_glb.GltfError.UnexpectedEof { offset: pos, needed: glb_len }
+        }
+        let glb_bytes: [u8] = data[pos..pos + glb_len]
+        pos += glb_len
+
+        let loaded: gltf_glb.LoadedGlb = gltf_glb.parse_glb_document(glb_bytes)?
+        gltf_glb.validate_with_bin(loaded.document, loaded.bin)?
+        let .Some(bin) = loaded.bin else {
+            fail gltf_glb.GltfError.MissingBufferData { buffer: 0u32 }
+        }
+        let doc: view gltf_glb.GltfDocument = loaded.document
+
+        // 1. Fold section counts
+        h = mix(h, doc.scenes.len())
+        h = mix(h, doc.nodes.len())
+        h = mix(h, doc.meshes.len())
+        h = mix(h, doc.materials.len())
+        h = mix(h, doc.cameras.len())
+        h = mix(h, doc.skins.len())
+        h = mix(h, doc.animations.len())
+        h = mix(h, doc.buffer_views.len())
+        h = mix(h, doc.accessors.len())
+
+        // 2. Default scene + scenes
+        let def_sc: u64 = match doc.scene {
+            .Some(si) => si.to_u64() + 1u64,
+            .None => 0u64,
+        }
+        h = mix(h, def_sc)
+        let si: u64 = 0u64
+        while si < doc.scenes.len() {
+            let sc: view gltf_glb.Scene = doc.scenes[si]
+            h = mix(h, sc.nodes.len())
+            let ni: u64 = 0u64
+            while ni < sc.nodes.len() {
+                h = mix(h, sc.nodes[ni].to_u64())
+                ni += 1u64
+            }
+            si += 1u64
+        }
+
+        // 3. Nodes + transforms
+        let ni: u64 = 0u64
+        while ni < doc.nodes.len() {
+            let nd: view gltf_glb.Node = doc.nodes[ni]
+            h = mix(h, nd.children.len())
+            let ci: u64 = 0u64
+            while ci < nd.children.len() {
+                h = mix(h, nd.children[ci].to_u64())
+                ci += 1u64
+            }
+            h = mix(h, match nd.mesh { .Some(v) => v.to_u64() + 1u64, .None => 0u64 })
+            h = mix(h, match nd.camera { .Some(v) => v.to_u64() + 1u64, .None => 0u64 })
+            h = mix(h, match nd.skin { .Some(v) => v.to_u64() + 1u64, .None => 0u64 })
+
+            match nd.transform() {
+                .Matrix { matrix } => {
+                    h = mix(h, 1u64)
+                    let k: u64 = 0u64
+                    while k < 16u64 {
+                        h = mix_f32(h, matrix[k].to_f32())
+                        k += 1u64
+                    }
+                },
+                .Decomposed { translation, rotation, scale } => {
+                    h = mix(h, 2u64)
+                    h = mix_f32(h, translation[0u64].to_f32())
+                    h = mix_f32(h, translation[1u64].to_f32())
+                    h = mix_f32(h, translation[2u64].to_f32())
+                    h = mix_f32(h, rotation[0u64].to_f32())
+                    h = mix_f32(h, rotation[1u64].to_f32())
+                    h = mix_f32(h, rotation[2u64].to_f32())
+                    h = mix_f32(h, rotation[3u64].to_f32())
+                    h = mix_f32(h, scale[0u64].to_f32())
+                    h = mix_f32(h, scale[1u64].to_f32())
+                    h = mix_f32(h, scale[2u64].to_f32())
+                },
+            }
+            ni += 1u64
+        }
+
+        // 4. PBR materials
+        let mati: u64 = 0u64
+        while mati < doc.materials.len() {
+            let mat: view gltf_glb.Material = doc.materials[mati]
+            let bcf: [f64; 4] = mat.pbr_metallic_roughness.base_color_factor
+            h = mix_f32(h, bcf[0u64].to_f32())
+            h = mix_f32(h, bcf[1u64].to_f32())
+            h = mix_f32(h, bcf[2u64].to_f32())
+            h = mix_f32(h, bcf[3u64].to_f32())
+            h = mix_f32(h, mat.pbr_metallic_roughness.metallic_factor.to_f32())
+            h = mix_f32(h, mat.pbr_metallic_roughness.roughness_factor.to_f32())
+            let em: [f64; 3] = mat.emissive_factor
+            h = mix_f32(h, em[0u64].to_f32())
+            h = mix_f32(h, em[1u64].to_f32())
+            h = mix_f32(h, em[2u64].to_f32())
+            let am_tag: u64 = match mat.alpha_mode {
+                .Opaque => 0u64,
+                .Mask => 1u64,
+                .Blend => 2u64,
+            }
+            h = mix(h, am_tag)
+            h = mix_f32(h, mat.alpha_cutoff.to_f32())
+            h = mix(h, if mat.double_sided { 1u64 } else { 0u64 })
+            let bct: u64 = match mat.pbr_metallic_roughness.base_color_texture {
+                .Some(ti) => (ti.index.to_u64() + 1u64) | (ti.tex_coord.to_u64() << 16u64),
+                .None => 0u64,
+            }
+            h = mix(h, bct)
+            mati += 1u64
+        }
+
+        // 5. Cameras
+        let cami: u64 = 0u64
+        while cami < doc.cameras.len() {
+            match doc.cameras[cami].projection {
+                .Perspective(p) => {
+                    h = mix(h, 1u64)
+                    h = mix_f32(h, p.yfov.to_f32())
+                    h = mix_f32(h, p.znear.to_f32())
+                    h = mix_f32(h, (p.aspect_ratio ?? 0.0).to_f32())
+                    h = mix_f32(h, (p.zfar ?? 0.0).to_f32())
+                },
+                .Orthographic(o) => {
+                    h = mix(h, 2u64)
+                    h = mix_f32(h, o.xmag.to_f32())
+                    h = mix_f32(h, o.ymag.to_f32())
+                    h = mix_f32(h, o.znear.to_f32())
+                    h = mix_f32(h, o.zfar.to_f32())
+                },
+            }
+            cami += 1u64
+        }
+
+        // 6. Skins
+        let ski: u64 = 0u64
+        while ski < doc.skins.len() {
+            let sk: view gltf_glb.Skin = doc.skins[ski]
+            h = mix(h, sk.joints.len())
+            let ji: u64 = 0u64
+            while ji < sk.joints.len() {
+                h = mix(h, sk.joints[ji].to_u64())
+                ji += 1u64
+            }
+            h = mix(h, match sk.skeleton { .Some(v) => v.to_u64() + 1u64, .None => 0u64 })
+            h = mix(h, match sk.inverse_bind_matrices { .Some(v) => v.to_u64() + 1u64, .None => 0u64 })
+            ski += 1u64
+        }
+
+        // 7. Animations
+        let ani: u64 = 0u64
+        while ani < doc.animations.len() {
+            let an: view gltf_glb.Animation = doc.animations[ani]
+            h = mix(h, an.samplers.len())
+            let asi: u64 = 0u64
+            while asi < an.samplers.len() {
+                let smp: gltf_glb.AnimationSampler = an.samplers[asi]
+                h = mix(h, smp.input.to_u64())
+                h = mix(h, smp.output.to_u64())
+                let itag: u64 = match smp.interpolation {
+                    .Linear => 0u64,
+                    .Step => 1u64,
+                    .CubicSpline => 2u64,
+                }
+                h = mix(h, itag)
+                asi += 1u64
+            }
+            h = mix(h, an.channels.len())
+            let chi: u64 = 0u64
+            while chi < an.channels.len() {
+                let ch: gltf_glb.AnimationChannel = an.channels[chi]
+                h = mix(h, ch.sampler.to_u64())
+                h = mix(h, match ch.target.node { .Some(v) => v.to_u64() + 1u64, .None => 0u64 })
+                let ptag: u64 = match ch.target.path {
+                    .Translation => 0u64,
+                    .Rotation => 1u64,
+                    .Scale => 2u64,
+                    .Weights => 3u64,
+                }
+                h = mix(h, ptag)
+                chi += 1u64
+            }
+            ani += 1u64
+        }
+
+        // 8. Meshes + Primitives + Binary Geometry (POSITION f32 bits + INDICES u16/u32)
+        let mi: u64 = 0u64
+        while mi < doc.meshes.len() {
+            let n_prims: u64 = doc.meshes[mi].primitives.len()
+            h = mix(h, n_prims)
+            let pi: u64 = 0u64
+            while pi < n_prims {
+                let prim_mode: u64 = doc.meshes[mi].primitives[pi].mode.to_gl().to_u64()
+                let prim_mat: u64 = match doc.meshes[mi].primitives[pi].material {
+                    .Some(v) => v.to_u64() + 1u64,
+                    .None => 0u64,
+                }
+                h = mix(h, prim_mode)
+                h = mix(h, prim_mat)
+
+                let .Some(pos_acc) = doc.meshes[mi].primitives[pi].position_accessor() else {
+                    fail gltf_glb.GltfError.AccessorMissingBounds {
+                        mesh: mi.to_u32(),
+                        primitive: pi.to_u32(),
+                        accessor: 0u32,
+                    }
+                }
+                let vcur: gltf_glb.Vec3Cursor = gltf_glb.open_vec3_cursor(loaded.document, pos_acc, bin)?
+                let vcount: u64 = 0u64
+                loop {
+                    let .Some(v) = vcur.next() else { break }
+                    h = mix_f32(h, v[0u64])
+                    h = mix_f32(h, v[1u64])
+                    h = mix_f32(h, v[2u64])
+                    vcount += 1u64
+                }
+                h = mix(h, vcount)
+
+                let .Some(idx_acc) = doc.meshes[mi].primitives[pi].indices else {
+                    fail gltf_glb.GltfError.MissingRequiredField { section: .Primitive, index: pi.to_u32() }
+                }
+                let icur: gltf_glb.IndexCursor = gltf_glb.open_index_cursor(loaded.document, idx_acc, bin)?
+                let icount: u64 = 0u64
+                loop {
+                    let .Some(ix) = icur.next() else { break }
+                    h = mix(h, ix.to_u64())
+                    icount += 1u64
+                }
+                h = mix(h, icount)
+
+                pi += 1u64
+            }
+            mi += 1u64
+        }
+
+        count += 1u64
+    }
+
+    if count == 0u64 {
+        fail gltf_glb.GltfError.UnexpectedEof { offset: 0u64, needed: 4u64 }
+    }
+    mix(h, count)
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        gltf_glb.GltfError.UnexpectedEof { .. }
+        | gltf_glb.GltfError.InvalidMagic { .. }
+        | gltf_glb.GltfError.UnsupportedGlbVersion { .. }
+        | gltf_glb.GltfError.InvalidGlbLength { .. }
+        | gltf_glb.GltfError.UnalignedChunk { .. }
+        | gltf_glb.GltfError.MissingJsonChunk
+        | gltf_glb.GltfError.InvalidChunkType { .. }
+        | gltf_glb.GltfError.ChunkLengthOutOfBounds { .. }
+        | gltf_glb.GltfError.DuplicateBinChunk { .. }
+        | gltf_glb.GltfError.JsonSyntax { .. }
+        | gltf_glb.GltfError.MissingRequiredField { .. }
+        | gltf_glb.GltfError.InvalidEnumValue { .. }
+        | gltf_glb.GltfError.InvalidEnumString { .. }
+        | gltf_glb.GltfError.InvalidArrayLength { .. }
+        | gltf_glb.GltfError.InvalidAttributeSemantic { .. }
+        | gltf_glb.GltfError.UnsupportedVersion
+        | gltf_glb.GltfError.UnsupportedRequiredExtension { .. }
+        | gltf_glb.GltfError.IndexOutOfBounds { .. }
+        | gltf_glb.GltfError.NodeCycle { .. }
+        | gltf_glb.GltfError.NodeMatrixAndTrs { .. }
+        | gltf_glb.GltfError.NodeMultipleParents { .. }
+        | gltf_glb.GltfError.BufferViewOutOfBounds { .. }
+        | gltf_glb.GltfError.InvalidByteStride { .. }
+        | gltf_glb.GltfError.AccessorOutOfBounds { .. }
+        | gltf_glb.GltfError.AccessorAlignment { .. }
+        | gltf_glb.GltfError.AccessorStrideTooSmall { .. }
+        | gltf_glb.GltfError.AccessorSparseInvalid { .. }
+        | gltf_glb.GltfError.AccessorMissingBounds { .. }
+        | gltf_glb.GltfError.InvalidCamera { .. }
+        | gltf_glb.GltfError.InvalidImage { .. }
+        | gltf_glb.GltfError.InvalidAnimation { .. }
+        | gltf_glb.GltfError.InvalidSkin { .. }
+        | gltf_glb.GltfError.InvalidTexture { .. }
+        | gltf_glb.GltfError.InvalidMaterial { .. }
+        | gltf_glb.GltfError.InvalidDataUri { .. }
+        | gltf_glb.GltfError.InvalidBase64 { .. }
+        | gltf_glb.GltfError.MissingBufferData { .. }
+        | gltf_glb.GltfError.BufferTooShort { .. }
+        | gltf_glb.GltfError.IncompatibleAccessorType { .. }
+        | gltf_glb.GltfError.IntegerOverflow => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let bin: std.bytes.Bytes = std.bytes.Bytes.new()
+    // 3 vertices (36B) + 3 u16 indices (6B) + 2B pad = 44B
+    bin.push_u32_le(std.f32.to_bits(0.0f32))
+    bin.push_u32_le(std.f32.to_bits(0.0f32))
+    bin.push_u32_le(std.f32.to_bits(0.0f32))
+    bin.push_u32_le(std.f32.to_bits(1.0f32))
+    bin.push_u32_le(std.f32.to_bits(0.0f32))
+    bin.push_u32_le(std.f32.to_bits(0.0f32))
+    bin.push_u32_le(std.f32.to_bits(0.0f32))
+    bin.push_u32_le(std.f32.to_bits(1.0f32))
+    bin.push_u32_le(std.f32.to_bits(0.0f32))
+    bin.push_u16_le(0u16)
+    bin.push_u16_le(1u16)
+    bin.push_u16_le(2u16)
+    bin.push_u16_le(0u16)
+
+    let raw_json: str = """
+    {
+      "asset": { "version": "2.0" },
+      "scene": 0,
+      "scenes": [{ "nodes": [0] }],
+      "nodes": [{ "mesh": 0, "translation": [1.0, 0.5, -0.25] }],
+      "materials": [{ "pbrMetallicRoughness": { "metallicFactor": 0.5, "roughnessFactor": 0.25 } }],
+      "buffers": [{ "byteLength": 44 }],
+      "bufferViews": [
+        { "buffer": 0, "byteOffset": 0, "byteLength": 36, "target": 34962 },
+        { "buffer": 0, "byteOffset": 36, "byteLength": 6, "target": 34963 }
+      ],
+      "accessors": [
+        { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0] },
+        { "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" }
+      ],
+      "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "indices": 1, "material": 0 }] }]
+    }
+    """
+    let glb: Vec<u8> = gltf_glb.encode_glb(raw_json, .Some(bin.view_of()))?
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_u32_be(glb.len().to_u32())
+    stream.push_bytes(glb.view_of())
+
+    let cs: u64 = one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

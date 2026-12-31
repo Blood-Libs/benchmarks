@@ -1,0 +1,31 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Note on WASM32 compatibility:
+# webrtc-rs `rtp 0.17.5` / `rtcp 0.17.5` (and `rtc-rtp`/`rtc-rtcp 0.22.0-alpha.2`) unconditionally
+# depend on `webrtc-util` / `rtc-shared`, which pull `tokio` (fs/net/rt-multi-thread), `nix` under
+# `cfg(not(windows))`, and `rand` 0.9/0.10 (`getrandom`), failing freestanding wasm32-unknown-unknown.
+# `rtp-types 0.2.0` (599k+ downloads) + `rtcp-types 0.3.1` (560k+ downloads, GStreamer Rust stack,
+# MIT OR Apache-2.0) are zero-copy pure-Rust RFC 3550/4585/5104/8285 codecs depending only on
+# `smallvec` and `thiserror`, compiling cleanly to native and freestanding wasm32-unknown-unknown
+# with 0 host imports.
+rtp-types = { version = "0.2.0", default-features = false }
+rtcp-types = { version = "0.3.1", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

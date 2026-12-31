@@ -1,0 +1,500 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix_i16(h: u64, x: i16) -> u64 {
+    mix(h, x.to_u16().to_u64())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix_i32(h: u64, x: i32) -> u64 {
+    mix(h, x.to_u32().to_u64())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix_i64(h: u64, x: i64) -> u64 {
+    mix(h, x.to_u64())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix_bool(h: u64, b: bool) -> u64 {
+    mix(h, if b { 1u64 } else { 0u64 })
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = mix(h0, b.len())
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_str(h0: u64, s: str) -> u64 {
+    let n: u64 = s.len()
+    let h: u64 = mix(h0, n)
+    let i: u64 = 0u64
+    while i < n {
+        h = (h ^ s.byte(i).to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_bytes(h0: u64, opt: Option<[u8]>) -> u64 {
+    match opt {
+        .None => mix(h0, 0u64),
+        .Some(b) => fold_bytes(mix(h0, 1u64), b),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_str(h0: u64, opt: Option<str>) -> u64 {
+    match opt {
+        .None => mix(h0, 0u64),
+        .Some(s) => fold_str(mix(h0, 1u64), s),
+    }
+}
+
+@overflow(wrap)
+priv fn fold_record_batches(h0: u64, opt: Option<Vec<u8>>) -> u64 fails { kafka_wire.KafkaError } {
+    let .Some(raw_vec) = opt else {
+        return mix(h0, 0u64)
+    }
+    let h: u64 = mix(h0, 1u64)
+    let br: kafka_wire.Reader = kafka_wire.Reader.new(raw_vec.view_of())
+    let batch_count: u64 = 0u64
+    while !br.is_empty() {
+        let batch: kafka_wire.RecordBatchReader = kafka_wire.RecordBatchReader.decode(mut br)?
+        let hdr: kafka_wire.RecordBatchHeader = batch.header()
+        let comp_u64: u64 = batch.compression().to_bits().to_u64()
+        let ts_type_u64: u64 = if hdr.timestamp_type() is .LogAppendTime { 1u64 } else { 0u64 }
+        let is_txn: bool = hdr.is_transactional()
+        let is_ctrl: bool = hdr.is_control_batch()
+        let has_dh: bool = hdr.has_delete_horizon()
+
+        h = mix(h, hdr.magic.to_u8().to_u64())
+        h = mix(h, comp_u64)
+        h = mix(h, hdr.records_count.to_u64())
+
+        loop {
+            let .Some(rec) = batch.next_record()? else { break }
+            h = mix_bool(h, is_txn)
+            h = mix_bool(h, is_ctrl)
+            h = mix_bool(h, has_dh)
+            h = mix_i32(h, hdr.partition_leader_epoch)
+            h = mix_i64(h, hdr.producer_id)
+            h = mix_i16(h, hdr.producer_epoch)
+            h = mix(h, ts_type_u64)
+            h = mix_i64(h, rec.offset(hdr))
+            h = mix_i32(h, rec.sequence(hdr))
+            h = mix_i64(h, rec.timestamp(hdr))
+            h = fold_opt_bytes(h, rec.key)
+            h = fold_opt_bytes(h, rec.value)
+            h = mix(h, rec.headers_count.to_u64())
+            let hit: kafka_wire.RecordHeaderIter = rec.headers()
+            loop {
+                let .Some(rh) = hit.next()? else { break }
+                h = fold_bytes(h, rh.key)
+                h = fold_opt_bytes(h, rh.value)
+            }
+        }
+        batch_count += 1u64
+    }
+    mix(h, batch_count)
+}
+
+@overflow(wrap)
+priv fn fold_api_versions_resp_v3(h0: u64, frame: [u8]) -> u64 fails { kafka_wire.KafkaError } {
+    let fr: kafka_wire.Reader = kafka_wire.Reader.new(frame)
+    let rh: kafka_wire.ResponseHeader = kafka_wire.ResponseHeader.decode(mut fr, 0i16)?
+    let resp: kafka_wire.ApiVersionsResponse = kafka_wire.ApiVersionsResponse.decode(mut fr, 3i16)?
+    fr.ensure_empty()?
+
+    let h: u64 = mix_i32(h0, rh.correlation_id)
+    h = mix_i16(h, resp.error_code)
+    h = mix(h, resp.api_keys.len())
+    let i: u64 = 0u64
+    while i < resp.api_keys.len() {
+        let k: kafka_wire.ApiVersion = resp.api_keys[i]
+        h = mix_i16(h, k.api_key)
+        h = mix_i16(h, k.min_version)
+        h = mix_i16(h, k.max_version)
+        i += 1u64
+    }
+    h = mix_i32(h, resp.throttle_time_ms)
+    h = mix(h, resp.supported_features.len())
+    let j: u64 = 0u64
+    while j < resp.supported_features.len() {
+        let sf: kafka_wire.SupportedFeatureKey = resp.supported_features[j]
+        h = fold_str(h, sf.name)
+        h = mix_i16(h, sf.min_version)
+        h = mix_i16(h, sf.max_version)
+        j += 1u64
+    }
+    h = mix_i64(h, resp.finalized_features_epoch)
+    mix_bool(h, resp.zk_migration_ready)
+}
+
+@overflow(wrap)
+priv fn fold_metadata_resp_v9(h0: u64, frame: [u8]) -> u64 fails { kafka_wire.KafkaError } {
+    let fr: kafka_wire.Reader = kafka_wire.Reader.new(frame)
+    let rh: kafka_wire.ResponseHeader = kafka_wire.ResponseHeader.decode(mut fr, 1i16)?
+    let resp: kafka_wire.MetadataResponse = kafka_wire.MetadataResponse.decode(mut fr, 9i16)?
+    fr.ensure_empty()?
+
+    let h: u64 = mix_i32(h0, rh.correlation_id)
+    h = mix_i32(h, resp.throttle_time_ms)
+    h = mix(h, resp.brokers.len())
+    let bi: u64 = 0u64
+    while bi < resp.brokers.len() {
+        let b: kafka_wire.MetadataResponseBroker = resp.brokers[bi]
+        h = mix_i32(h, b.node_id)
+        h = fold_str(h, b.host)
+        h = mix_i32(h, b.port)
+        h = fold_opt_str(h, b.rack)
+        bi += 1u64
+    }
+    h = fold_opt_str(h, resp.cluster_id)
+    h = mix_i32(h, resp.controller_id)
+    h = mix(h, resp.topics.len())
+    let ti: u64 = 0u64
+    while ti < resp.topics.len() {
+        let t: kafka_wire.MetadataResponseTopic = resp.topics[ti]
+        h = mix_i16(h, t.error_code)
+        h = fold_opt_str(h, t.name)
+        h = mix_bool(h, t.is_internal)
+        h = mix(h, t.partitions.len())
+        let pi: u64 = 0u64
+        while pi < t.partitions.len() {
+            let p: kafka_wire.MetadataResponsePartition = t.partitions[pi]
+            h = mix_i16(h, p.error_code)
+            h = mix_i32(h, p.partition_index)
+            h = mix_i32(h, p.leader_id)
+            h = mix_i32(h, p.leader_epoch)
+            h = mix(h, p.replica_nodes.len())
+            let ri: u64 = 0u64
+            while ri < p.replica_nodes.len() {
+                h = mix_i32(h, p.replica_nodes[ri])
+                ri += 1u64
+            }
+            h = mix(h, p.isr_nodes.len())
+            let ii: u64 = 0u64
+            while ii < p.isr_nodes.len() {
+                h = mix_i32(h, p.isr_nodes[ii])
+                ii += 1u64
+            }
+            h = mix(h, p.offline_replicas.len())
+            let oi: u64 = 0u64
+            while oi < p.offline_replicas.len() {
+                h = mix_i32(h, p.offline_replicas[oi])
+                oi += 1u64
+            }
+            pi += 1u64
+        }
+        h = mix_i32(h, t.topic_authorized_operations)
+        ti += 1u64
+    }
+    mix_i32(h, resp.cluster_authorized_operations)
+}
+
+@overflow(wrap)
+priv fn fold_produce_req_v9(h0: u64, frame: [u8]) -> u64 fails { kafka_wire.KafkaError } {
+    let fr: kafka_wire.Reader = kafka_wire.Reader.new(frame)
+    let rh: kafka_wire.RequestHeader = kafka_wire.RequestHeader.decode(mut fr, 2i16)?
+    let req: kafka_wire.ProduceRequest = kafka_wire.ProduceRequest.decode(mut fr, 9i16)?
+    fr.ensure_empty()?
+
+    let h: u64 = mix_i16(h0, rh.api_key)
+    h = mix_i16(h, rh.api_version)
+    h = mix_i32(h, rh.correlation_id)
+    h = fold_opt_str(h, rh.client_id)
+    h = fold_opt_str(h, req.transactional_id)
+    h = mix_i16(h, req.acks)
+    h = mix_i32(h, req.timeout_ms)
+    h = mix(h, req.topic_data.len())
+    let ti: u64 = 0u64
+    while ti < req.topic_data.len() {
+        let td: kafka_wire.TopicProduceData = req.topic_data[ti]
+        h = fold_str(h, td.name)
+        h = mix(h, td.partition_data.len())
+        let pi: u64 = 0u64
+        while pi < td.partition_data.len() {
+            let pd: kafka_wire.PartitionProduceData = td.partition_data[pi]
+            h = mix_i32(h, pd.index)
+            h = fold_record_batches(h, pd.records)?
+            pi += 1u64
+        }
+        ti += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_produce_resp_v9(h0: u64, frame: [u8]) -> u64 fails { kafka_wire.KafkaError } {
+    let fr: kafka_wire.Reader = kafka_wire.Reader.new(frame)
+    let rh: kafka_wire.ResponseHeader = kafka_wire.ResponseHeader.decode(mut fr, 1i16)?
+    let resp: kafka_wire.ProduceResponse = kafka_wire.ProduceResponse.decode(mut fr, 9i16)?
+    fr.ensure_empty()?
+
+    let h: u64 = mix_i32(h0, rh.correlation_id)
+    h = mix(h, resp.responses.len())
+    let ti: u64 = 0u64
+    while ti < resp.responses.len() {
+        let tr: kafka_wire.TopicProduceResponse = resp.responses[ti]
+        h = fold_str(h, tr.name)
+        h = mix(h, tr.partition_responses.len())
+        let pi: u64 = 0u64
+        while pi < tr.partition_responses.len() {
+            let pr: kafka_wire.PartitionProduceResponse = tr.partition_responses[pi]
+            h = mix_i32(h, pr.index)
+            h = mix_i16(h, pr.error_code)
+            h = mix_i64(h, pr.base_offset)
+            h = mix_i64(h, pr.log_append_time_ms)
+            h = mix_i64(h, pr.log_start_offset)
+            h = mix(h, pr.record_errors.len())
+            let ei: u64 = 0u64
+            while ei < pr.record_errors.len() {
+                let re: kafka_wire.BatchIndexAndErrorMessage = pr.record_errors[ei]
+                h = mix_i32(h, re.batch_index)
+                h = fold_opt_str(h, re.batch_index_error_message)
+                ei += 1u64
+            }
+            h = fold_opt_str(h, pr.error_message)
+            pi += 1u64
+        }
+        ti += 1u64
+    }
+    mix_i32(h, resp.throttle_time_ms)
+}
+
+@overflow(wrap)
+priv fn fold_fetch_resp_v11(h0: u64, frame: [u8]) -> u64 fails { kafka_wire.KafkaError } {
+    let fr: kafka_wire.Reader = kafka_wire.Reader.new(frame)
+    let rh: kafka_wire.ResponseHeader = kafka_wire.ResponseHeader.decode(mut fr, 0i16)?
+    let resp: kafka_wire.FetchResponse = kafka_wire.FetchResponse.decode(mut fr, 11i16)?
+    fr.ensure_empty()?
+
+    let h: u64 = mix_i32(h0, rh.correlation_id)
+    h = mix_i32(h, resp.throttle_time_ms)
+    h = mix_i16(h, resp.error_code)
+    h = mix_i32(h, resp.session_id)
+    h = mix(h, resp.responses.len())
+    let ti: u64 = 0u64
+    while ti < resp.responses.len() {
+        let tr: kafka_wire.FetchableTopicResponse = resp.responses[ti]
+        h = fold_str(h, tr.topic)
+        h = mix(h, tr.partitions.len())
+        let pi: u64 = 0u64
+        while pi < tr.partitions.len() {
+            let p: kafka_wire.FetchPartitionData = tr.partitions[pi]
+            h = mix_i32(h, p.partition_index)
+            h = mix_i16(h, p.error_code)
+            h = mix_i64(h, p.high_watermark)
+            h = mix_i64(h, p.last_stable_offset)
+            h = mix_i64(h, p.log_start_offset)
+            match p.aborted_transactions {
+                .None => { h = mix(h, 0u64) },
+                .Some(ab_list) => {
+                    h = mix(h, 1u64)
+                    h = mix(h, ab_list.len())
+                    let ai: u64 = 0u64
+                    while ai < ab_list.len() {
+                        let ab: kafka_wire.AbortedTransaction = ab_list[ai]
+                        h = mix_i64(h, ab.producer_id)
+                        h = mix_i64(h, ab.first_offset)
+                        ai += 1u64
+                    }
+                },
+            }
+            h = mix_i32(h, p.preferred_read_replica)
+            h = fold_record_batches(h, p.records)?
+            pi += 1u64
+        }
+        ti += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { kafka_wire.KafkaError } {
+    let r: kafka_wire.Reader = kafka_wire.Reader.new(data)
+    let h: u64 = FNV_OFFSET
+    let frame_count: u64 = 0u64
+
+    while !r.is_empty() {
+        let kind: u8 = r.read_u8()?
+        let api_version: u8 = r.read_u8()?
+        let reserved: u16 = r.read_u16()?
+        if reserved != 0u16 {
+            fail kafka_wire.KafkaError.UnsupportedHeaderVersion { version: reserved.to_i16() }
+        }
+        let frame: [u8] = r.read_frame()?
+        h = mix(h, kind.to_u64())
+        h = mix(h, api_version.to_u64())
+
+        if kind == 0u8 && api_version == 3u8 {
+            h = fold_api_versions_resp_v3(h, frame)?
+        } else if kind == 1u8 && api_version == 9u8 {
+            h = fold_metadata_resp_v9(h, frame)?
+        } else if kind == 2u8 && api_version == 9u8 {
+            h = fold_produce_req_v9(h, frame)?
+        } else if kind == 3u8 && api_version == 9u8 {
+            h = fold_produce_resp_v9(h, frame)?
+        } else if kind == 4u8 && api_version == 11u8 {
+            h = fold_fetch_resp_v11(h, frame)?
+        } else {
+            fail kafka_wire.KafkaError.UnsupportedVersion {
+                api_key: kind.to_i16(),
+                version: api_version.to_i16(),
+            }
+        }
+        frame_count += 1u64
+    }
+
+    if frame_count == 0u64 {
+        fail kafka_wire.KafkaError.UnexpectedEof { offset: 0u64, needed: 8u64 }
+    }
+    mix(h, frame_count)
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        kafka_wire.KafkaError.UnexpectedEof { .. }
+        | kafka_wire.KafkaError.VarintOverflow { .. }
+        | kafka_wire.KafkaError.InvalidUtf8 { .. }
+        | kafka_wire.KafkaError.NegativeLength { .. }
+        | kafka_wire.KafkaError.UnexpectedNull { .. }
+        | kafka_wire.KafkaError.SizeLimit { .. }
+        | kafka_wire.KafkaError.InvalidTaggedFieldOrder { .. }
+        | kafka_wire.KafkaError.UnsupportedVersion { .. }
+        | kafka_wire.KafkaError.UnsupportedHeaderVersion { .. }
+        | kafka_wire.KafkaError.UnknownApiKey { .. }
+        | kafka_wire.KafkaError.InvalidRecordBatchMagic { .. }
+        | kafka_wire.KafkaError.InvalidRecordBatchLength { .. }
+        | kafka_wire.KafkaError.CrcMismatch { .. }
+        | kafka_wire.KafkaError.UnsupportedCompression { .. }
+        | kafka_wire.KafkaError.InvalidRecordLength { .. }
+        | kafka_wire.KafkaError.InvalidRecordCount { .. }
+        | kafka_wire.KafkaError.InvalidFieldForVersion { .. }
+        | kafka_wire.KafkaError.TrailingBytes { .. }
+        | kafka_wire.KafkaError.LengthOverflow { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    // Build a 2-frame stream: ApiVersionsResponse v3 + ProduceRequest v9 (with CRC32C RecordBatch v2)
+    let stream: kafka_wire.Writer = kafka_wire.Writer.with_capacity(512u64)
+
+    // Frame 0: ApiVersionsResponse v3
+    let f0: kafka_wire.Writer = kafka_wire.Writer.with_capacity(128u64)
+    let rh0: kafka_wire.ResponseHeader = kafka_wire.ResponseHeader.new(100i32)
+    rh0.encode(mut f0, 0i16)?
+    let av: kafka_wire.ApiVersionsResponse = kafka_wire.ApiVersionsResponse {
+        error_code: 0i16,
+        api_keys: [kafka_wire.ApiVersion.new(0i16, 0i16, 9i16), kafka_wire.ApiVersion.new(18i16, 0i16, 3i16)],
+        throttle_time_ms: 5i32,
+        supported_features: [],
+        finalized_features_epoch: -1i64,
+        finalized_features: [],
+        zk_migration_ready: false,
+        tagged_fields: [],
+    }
+    av.encode(mut f0, 3i16)?
+    stream.write_u8(0u8)
+    stream.write_u8(3u8)
+    stream.write_u16(0u16)
+    stream.write_frame(f0.as_bytes())?
+
+    // Frame 1: ProduceRequest v9 with real RecordBatch v2
+    let rb_w: kafka_wire.Writer = kafka_wire.Writer.with_capacity(128u64)
+    let meta: kafka_wire.RecordBatchMeta = kafka_wire.RecordBatchMeta {
+        base_offset: 500i64,
+        partition_leader_epoch: 3i32,
+        timestamp_type: .CreateTime,
+        is_transactional: false,
+        is_control_batch: false,
+        has_delete_horizon: false,
+        base_timestamp: 1_735_600_000_000i64,
+        producer_id: 77i64,
+        producer_epoch: 1i16,
+        base_sequence: 0i32,
+    }
+    let rec0: kafka_wire.Record = kafka_wire.Record {
+        attributes: 0i8,
+        timestamp_delta: 10i64,
+        offset_delta: 0i32,
+        key: .Some(std.bytes.of_str("k0")),
+        value: .Some(std.bytes.of_str("hello-kafka")),
+        headers: [kafka_wire.RecordHeader { key: "trace-id", value: .Some(std.bytes.of_str("t1")) }],
+    }
+    kafka_wire.RecordBatchEncoder.encode(mut rb_w, meta, [rec0])?
+    let rb_vec: Vec<u8> = Vec.with_capacity<u8>(rb_w.len())
+    rb_vec.push_bytes(rb_w.as_bytes())
+
+    let f1: kafka_wire.Writer = kafka_wire.Writer.with_capacity(256u64)
+    let rq_hdr: kafka_wire.RequestHeader = kafka_wire.RequestHeader.new(0i16, 9i16, 101i32, .Some("smoke-cli"))
+    rq_hdr.encode(mut f1, 2i16)?
+    let pr: kafka_wire.ProduceRequest = kafka_wire.ProduceRequest {
+        transactional_id: .None,
+        acks: -1i16,
+        timeout_ms: 5000i32,
+        topic_data: [kafka_wire.TopicProduceData {
+            name: "orders.v1",
+            partition_data: [kafka_wire.PartitionProduceData {
+                index: 0i32,
+                records: .Some(rb_vec),
+                tagged_fields: [],
+            }],
+            tagged_fields: [],
+        }],
+        tagged_fields: [],
+    }
+    pr.encode(mut f1, 9i16)?
+    stream.write_u8(2u8)
+    stream.write_u8(9u8)
+    stream.write_u16(0u16)
+    stream.write_frame(f1.as_bytes())?
+
+    let cs: u64 = one_call(stream.as_bytes())
+    assert cs != REJECTED
+    assert run_kernel(stream.as_bytes(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

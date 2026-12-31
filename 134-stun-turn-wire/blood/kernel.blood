@@ -1,0 +1,229 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_addr(h0: u64, addr: stun_turn_wire.SocketAddr) -> u64 {
+    match addr.ip {
+        .V4 { octets } => {
+            let h: u64 = mix(h0, 4u64)
+            h = mix(h, addr.port.to_u64())
+            fold_bytes(h, octets)
+        },
+        .V6 { octets } => {
+            let h: u64 = mix(h0, 6u64)
+            h = mix(h, addr.port.to_u64())
+            fold_bytes(h, octets)
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { stun_turn_wire.StunError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let msg_count: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+
+    while pos < n {
+        if n - pos < 2u64 {
+            fail stun_turn_wire.StunError.Truncated { expected: pos + 2u64, actual: n }
+        }
+        let msg_len: u64 = std.bytes.load_u16_be(data, pos).to_u64()
+        pos += 2u64
+        if msg_len < stun_turn_wire.HEADER_LEN || n - pos < msg_len {
+            fail stun_turn_wire.StunError.Truncated { expected: pos + msg_len, actual: n }
+        }
+        let msg: [u8] = data[pos..pos + msg_len]
+        pos += msg_len
+
+        let view: stun_turn_wire.StunMessageView = stun_turn_wire.StunMessageView.parse_verified(msg)?
+        if view.total_len.to_u64() != msg_len {
+            fail stun_turn_wire.StunError.Truncated {
+                expected: view.total_len.to_u64(),
+                actual: msg_len,
+            }
+        }
+        if !view.has_fingerprint() {
+            fail stun_turn_wire.StunError.MissingAttribute {
+                attr_type: stun_turn_wire.ATTR_FINGERPRINT,
+            }
+        }
+
+        let tid: stun_turn_wire.TransactionId = view.transaction_id()
+        h = mix(h, view.class().to_u8().to_u64())
+        h = mix(h, view.method().raw.to_u64())
+        h = fold_bytes(h, tid.bytes)
+
+        let it: stun_turn_wire.AttrIter = view.attrs()
+        let attr_count: u64 = 0u64
+        let saw_fp: bool = false
+        loop {
+            let .Some(raw) = it.next_valid(msg) else { break }
+            h = mix(h, raw.attr_type.to_u64())
+            let dec: stun_turn_wire.AttrView = stun_turn_wire.decode_attr_view(raw, msg, tid)?
+            match dec {
+                .MappedAddress(addr) | .AlternateServer(addr)
+                | .XorMappedAddress(addr) | .XorPeerAddress(addr) | .XorRelayedAddress(addr) => {
+                    h = fold_addr(h, addr)
+                },
+                .Username(sp) | .Realm(sp) | .Nonce(sp) | .Software(sp) | .Data(sp) => {
+                    h = mix(h, sp.len)
+                    h = fold_bytes(h, sp.slice(msg))
+                },
+                .ErrorCode(ec) => {
+                    h = mix(h, ec.code.to_u64())
+                    h = mix(h, ec.reason.len)
+                    h = fold_bytes(h, ec.reason.slice(msg))
+                },
+                .UnknownAttributes(sp) => {
+                    let uai: stun_turn_wire.UnknownAttrsIter = stun_turn_wire.UnknownAttrsIter.from_span(sp)
+                    h = mix(h, uai.remaining_count())
+                    loop {
+                        let .Some(id) = uai.next(msg) else { break }
+                        h = mix(h, id.to_u64())
+                    }
+                },
+                .ChannelNumber(ch) => h = mix(h, ch.to_u64()),
+                .Lifetime(v) | .Priority(v) => h = mix(h, v.to_u64()),
+                .EvenPort { reserve_next } => h = mix(h, if reserve_next { 1u64 } else { 0u64 }),
+                .RequestedTransport(proto) => h = mix(h, proto.to_u64()),
+                .DontFragment | .UseCandidate => h = mix(h, 1u64),
+                .ReservationToken(v) | .IceControlled(v) | .IceControlling(v) => h = mix(h, v),
+                .Fingerprint { crc32, .. } => {
+                    saw_fp = true
+                    h = mix(h, crc32.to_u64())
+                },
+                _ => fail stun_turn_wire.StunError.InvalidAttributeData { attr_type: raw.attr_type },
+            }
+            attr_count += 1u64
+        }
+
+        if !saw_fp {
+            fail stun_turn_wire.StunError.MissingAttribute {
+                attr_type: stun_turn_wire.ATTR_FINGERPRINT,
+            }
+        }
+        h = mix(h, attr_count)
+        msg_count += 1u64
+    }
+
+    if msg_count == 0u64 {
+        fail stun_turn_wire.StunError.Truncated { expected: 2u64, actual: 0u64 }
+    }
+    mix(h, msg_count)
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        stun_turn_wire.StunError.NotStun
+        | stun_turn_wire.StunError.Truncated { .. }
+        | stun_turn_wire.StunError.UnalignedLength { .. }
+        | stun_turn_wire.StunError.InvalidChannelNumber { .. }
+        | stun_turn_wire.StunError.InvalidMethod { .. }
+        | stun_turn_wire.StunError.InvalidAddressFamily { .. }
+        | stun_turn_wire.StunError.InvalidAttributeLength { .. }
+        | stun_turn_wire.StunError.InvalidAttributeData { .. }
+        | stun_turn_wire.StunError.InvalidErrorCode { .. }
+        | stun_turn_wire.StunError.InvalidUtf8 { .. }
+        | stun_turn_wire.StunError.MissingAttribute { .. }
+        | stun_turn_wire.StunError.FingerprintMismatch { .. }
+        | stun_turn_wire.StunError.IntegrityMismatch
+        | stun_turn_wire.StunError.AttributeOrder { .. }
+        | stun_turn_wire.StunError.MessageTooLarge { .. }
+        | stun_turn_wire.StunError.BufferTooSmall { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_one_call_zero_alloc(stream: [u8]) -> u64 {
+    one_call(stream)
+}
+
+test "bench_kernel_smoke_and_zero_alloc" {
+    let tid1: stun_turn_wire.TransactionId = stun_turn_wire.TransactionId.from_u32s(
+        0x1122_3344u32, 0x5566_7788u32, 0x99AA_BBCCu32,
+    )
+    let b1: stun_turn_wire.StunMessageBuilder = stun_turn_wire.StunMessageBuilder.request(
+        stun_turn_wire.METHOD_BINDING,
+        tid1,
+    )
+    b1.add_username("iceL:iceR")?
+    b1.add_priority(0x6E00_1EFFu32)?
+    b1.add_ice_controlling(0xCAFE_BABE_1234_5678u64)?
+    b1.add_use_candidate()?
+    b1.add_software("stun_turn_wire/0.1.0")?
+    b1.add_fingerprint()?
+
+    let b2: stun_turn_wire.StunMessageBuilder = stun_turn_wire.StunMessageBuilder.success_response(
+        stun_turn_wire.METHOD_ALLOCATE,
+        tid1,
+    )
+    b2.add_xor_relayed_address(stun_turn_wire.SocketAddr.v6_segments(
+        0x2001u16, 0x0DB8u16, 0x0001u16, 0x0002u16,
+        0x0003u16, 0x0004u16, 0x0005u16, 0x0006u16,
+        49152u16,
+    ))?
+    b2.add_xor_mapped_address(stun_turn_wire.SocketAddr.v4(198u8, 51u8, 100u8, 7u8, 54321u16))?
+    b2.add_lifetime(600u32)?
+    b2.add_reservation_token(0x0123_4567_89AB_CDEFu64)?
+    b2.add_fingerprint()?
+
+    let b3: stun_turn_wire.StunMessageBuilder = stun_turn_wire.StunMessageBuilder.error_response(
+        stun_turn_wire.METHOD_BINDING,
+        tid1,
+    )
+    b3.add_error_code(420u16, "Unknown Attribute")?
+    b3.add_unknown_attributes([0x0017u16, 0x0018u16])?
+    b3.add_fingerprint()?
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_u16_be(b1.len().to_u16())
+    stream.push_bytes(b1.as_bytes())
+    stream.push_u16_be(b2.len().to_u16())
+    stream.push_bytes(b2.as_bytes())
+    stream.push_u16_be(b3.len().to_u16())
+    stream.push_bytes(b3.as_bytes())
+
+    let cs: u64 = run_one_call_zero_alloc(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

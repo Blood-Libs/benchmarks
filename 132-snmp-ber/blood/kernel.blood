@@ -1,0 +1,279 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_len_bytes(h0: u64, b: [u8]) -> u64 {
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_oid(h0: u64, oid: snmp_ber.Oid) -> u64 fails { snmp_ber.SnmpError } {
+    let h: u64 = h0
+    let it: snmp_ber.OidIter = oid.iter()
+    let count: u64 = 0u64
+    loop {
+        match it.next_arc()? {
+            .Some(arc) => {
+                h = (h ^ arc) * FNV_PRIME
+                count += 1u64
+            },
+            .None => break mix(h, count),
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_varbind_value(h0: u64, val: snmp_ber.VarBindValue) -> u64 fails { snmp_ber.SnmpError } {
+    match val {
+        .Integer(n) => mix(mix(h0, 1u64), n.to_u64()),
+        .OctetString(b) => fold_len_bytes(mix(h0, 2u64), b.view_of()),
+        .Null => mix(h0, 3u64),
+        .Oid(o) => fold_oid(mix(h0, 4u64), o)?,
+        .IpAddress(ip) => fold_bytes(mix(h0, 5u64), ip),
+        .Counter32(c) => mix(mix(h0, 6u64), c.to_u64()),
+        .Gauge32(g) => mix(mix(h0, 7u64), g.to_u64()),
+        .TimeTicks(t) => mix(mix(h0, 8u64), t.to_u64()),
+        .Opaque(b) => fold_len_bytes(mix(h0, 9u64), b.view_of()),
+        .NsapAddress(b) => fold_len_bytes(mix(h0, 10u64), b.view_of()),
+        .Counter64(c) => mix(mix(h0, 11u64), c),
+        .UInteger32(u) => mix(mix(h0, 12u64), u.to_u64()),
+        .NoSuchObject => mix(h0, 13u64),
+        .NoSuchInstance => mix(h0, 14u64),
+        .EndOfMibView => mix(h0, 15u64),
+        .BitString(bs) => fold_len_bytes(mix(mix(h0, 16u64), bs.unused_bits.to_u64()), bs.data.view_of()),
+    }
+}
+
+@overflow(wrap)
+priv fn fold_varbinds(h0: u64, vbs: [snmp_ber.VarBind]) -> u64 fails { snmp_ber.SnmpError } {
+    let h: u64 = mix(h0, vbs.len())
+    let i: u64 = 0u64
+    let n: u64 = vbs.len()
+    while i < n {
+        h = fold_oid(h, vbs[i].oid)?
+        h = fold_varbind_value(h, vbs[i].value)?
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_pdu(h0: u64, pdu: snmp_ber.SnmpPdu) -> u64 fails { snmp_ber.SnmpError } {
+    match pdu {
+        .Generic(g) => {
+            let h: u64 = mix(h0, g.pdu_type.to_tag().to_u64())
+            h = mix(h, g.request_id.to_u64())
+            h = mix(h, g.error_status.to_u32().to_u64())
+            h = mix(h, g.error_index.to_u64())
+            fold_varbinds(h, g.var_binds.view_of())?
+        },
+        .Bulk(b) => {
+            let h: u64 = mix(h0, 5u64)
+            h = mix(h, b.request_id.to_u64())
+            h = mix(h, b.non_repeaters.to_u64())
+            h = mix(h, b.max_repetitions.to_u64())
+            fold_varbinds(h, b.var_binds.view_of())?
+        },
+        .TrapV1(t) => {
+            let h: u64 = mix(h0, 4u64)
+            h = fold_oid(h, t.enterprise)?
+            h = fold_bytes(h, t.agent_addr)
+            h = mix(h, t.generic_trap.to_u32().to_u64())
+            h = mix(h, t.specific_trap.to_u64())
+            h = mix(h, t.timestamp.to_u64())
+            fold_varbinds(h, t.var_binds.view_of())?
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn fold_packet(h0: u64, pkt: snmp_ber.SnmpPacket) -> u64 fails { snmp_ber.SnmpError } {
+    match pkt {
+        .V1(m) => {
+            let h: u64 = mix(h0, 0u64)
+            let cb: [u8] = m.community
+            h = fold_len_bytes(h, cb)
+            fold_pdu(h, m.pdu)?
+        },
+        .V2c(m) => {
+            let h: u64 = mix(h0, 1u64)
+            let cb: [u8] = m.community
+            h = fold_len_bytes(h, cb)
+            fold_pdu(h, m.pdu)?
+        },
+        .V3(m) => {
+            let h: u64 = mix(h0, 3u64)
+            h = mix(h, m.header_data.msg_id.to_u64())
+            h = mix(h, m.header_data.msg_max_size.to_u64())
+            h = mix(h, m.header_data.msg_flags.raw.to_u64())
+            h = mix(h, m.header_data.msg_security_model.to_u32().to_u64())
+            match m.security_params {
+                .Usm(u) => {
+                    h = mix(h, 3u64)
+                    h = fold_len_bytes(h, u.msg_authoritative_engine_id.view_of())
+                    h = mix(h, u.msg_authoritative_engine_boots.to_u64())
+                    h = mix(h, u.msg_authoritative_engine_time.to_u64())
+                    let ub: [u8] = u.msg_user_name
+                    h = fold_len_bytes(h, ub)
+                    h = fold_len_bytes(h, u.msg_authentication_parameters.view_of())
+                    h = fold_len_bytes(h, u.msg_privacy_parameters.view_of())
+                },
+                .Raw(raw) => {
+                    h = mix(h, 0u64)
+                    h = fold_len_bytes(h, raw.view_of())
+                },
+            }
+            match m.data {
+                .Plaintext(sp) => {
+                    h = mix(h, 1u64)
+                    h = fold_len_bytes(h, sp.context_engine_id.view_of())
+                    h = fold_len_bytes(h, sp.context_name.view_of())
+                    fold_pdu(h, sp.pdu)?
+                },
+                .Encrypted(enc) => {
+                    h = mix(h, 2u64)
+                    fold_len_bytes(h, enc.view_of())
+                },
+            }
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn run_one_pass(data: [u8]) -> u64 fails { snmp_ber.SnmpError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    while pos < n {
+        if n - pos < 2u64 {
+            return REJECTED
+        }
+        let pkt_len: u64 = ((data[pos].to_u64() << 8u64) | data[pos + 1u64].to_u64())
+        pos += 2u64
+        if pkt_len == 0u64 || n - pos < pkt_len {
+            return REJECTED
+        }
+        let msg: [u8] = data[pos..pos + pkt_len]
+        pos += pkt_len
+        let pkt: snmp_ber.SnmpPacket = snmp_ber.parse_snmp(msg)?
+        h = fold_packet(h, pkt)?
+        count += 1u64
+    }
+    if count == 0u64 {
+        return REJECTED
+    }
+    mix(h, count)
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let res: Result<u64, snmp_ber.SnmpError> = try run_one_pass(data)
+    match res {
+        .Ok(cs) => cs,
+        .Err(_) => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+test "kernel_smoke_v1_v2c_v3_and_rejection" {
+    let oid1: snmp_ber.Oid = snmp_ber.Oid.parse("1.3.6.1.2.1.1.1.0")?
+    let oid2: snmp_ber.Oid = snmp_ber.Oid.parse("1.3.6.1.2.1.2.2.1.10.1")?
+    let p1: Vec<u8> = snmp_ber.encode_snmp_v1(snmp_ber.SnmpMessage {
+        version: .V1,
+        community: "public",
+        pdu: .Generic(snmp_ber.GenericPdu {
+            pdu_type: .Response,
+            request_id: 1001i64,
+            error_status: .NoError,
+            error_index: 0u32,
+            var_binds: [
+                snmp_ber.VarBind.new(oid1.clone(), .OctetString([0x4Cu8, 0x69u8, 0x6Eu8, 0x75u8, 0x78u8])),
+                snmp_ber.VarBind.new(oid2.clone(), .Counter32(99999u32)),
+            ],
+        }),
+    })?
+    let p2: Vec<u8> = snmp_ber.encode_snmp_v2c(snmp_ber.SnmpMessage {
+        version: .V2c,
+        community: "telemetry",
+        pdu: .Bulk(snmp_ber.BulkPdu {
+            request_id: 1002i64,
+            non_repeaters: 1u32,
+            max_repetitions: 16u32,
+            var_binds: [
+                snmp_ber.VarBind.new(oid1.clone(), .Null),
+                snmp_ber.VarBind.new(oid2.clone(), .EndOfMibView),
+            ],
+        }),
+    })?
+    let p3: Vec<u8> = snmp_ber.encode_snmp_v3(snmp_ber.SnmpV3Message {
+        version: 3u32,
+        header_data: snmp_ber.HeaderData {
+            msg_id: 500001u32,
+            msg_max_size: 65507u32,
+            msg_flags: snmp_ber.MsgFlags.from_level(.AuthPriv, true),
+            msg_security_model: .Usm,
+        },
+        security_params: .Usm(snmp_ber.UsmSecurityParameters {
+            msg_authoritative_engine_id: [0x80u8, 0x00u8, 0x1Fu8, 0x88u8],
+            msg_authoritative_engine_boots: 7u32,
+            msg_authoritative_engine_time: 12345u32,
+            msg_user_name: "netops_ro",
+            msg_authentication_parameters: [1u8, 2u8, 3u8, 4u8],
+            msg_privacy_parameters: [5u8, 6u8, 7u8, 8u8],
+        }),
+        data: .Encrypted([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x01u8, 0x02u8]),
+    })?
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_u16_be(p1.len().to_u16())
+    stream.push_bytes(p1.view_of())
+    stream.push_u16_be(p2.len().to_u16())
+    stream.push_bytes(p2.view_of())
+    stream.push_u16_be(p3.len().to_u16())
+    stream.push_bytes(p3.view_of())
+
+    let cs: u64 = one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call([0x00u8, 0x05u8, 0x30u8]) == REJECTED
+}

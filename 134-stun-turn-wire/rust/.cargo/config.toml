@@ -1,0 +1,7 @@
+[target.wasm32-unknown-unknown]
+rustflags = [
+  "-C", "target-feature=+simd128",
+  "-C", "link-arg=--stack-first",
+  "-C", "link-arg=-zstack-size=1048576",
+  "--cfg", "getrandom_backend=\"unsupported\"",
+]

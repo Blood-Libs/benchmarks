@@ -1,0 +1,134 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    let r: ihex_srec.IhexReader = ihex_srec.IhexReader.new(data)
+    let rec: ihex_srec.IhexRecordStack = ihex_srec.IhexRecordStack.empty()
+    let line_buf: [u8; 521] = [0u8; 521]
+
+    let h: u64 = FNV_OFFSET
+    let rec_count: u64 = 0u64
+    let reenc_count: u64 = 0u64
+    let saw_eof: bool = false
+
+    loop {
+        let step: Result<Option<ihex_srec.IhexRecordKind>, ihex_srec.IhexError> =
+            try r.next_into(mut rec)
+        match step {
+            .Err(_) => return REJECTED,
+            .Ok(.None) => break,
+            .Ok(.Some(kind)) => {
+                let do_reencode: bool = match kind {
+                    .Data => {
+                        let plen: u64 = rec.len.to_u64()
+                        h = mix(h, 0u64)
+                        h = mix(h, rec.offset.to_u64())
+                        h = mix(h, plen)
+                        h = fold_bytes(h, rec.data[0u64..plen])
+                        (rec_count & 7u64) == 0u64
+                    },
+                    .EndOfFile => {
+                        h = mix(h, 1u64)
+                        saw_eof = true
+                        true
+                    },
+                    .ExtendedSegmentAddress => {
+                        h = mix(h, 2u64)
+                        h = mix(h, rec.seg_or_ela.to_u64())
+                        true
+                    },
+                    .StartSegmentAddress => {
+                        h = mix(h, 3u64)
+                        h = mix(h, rec.seg_or_ela.to_u64())
+                        h = mix(h, rec.ip.to_u64())
+                        true
+                    },
+                    .ExtendedLinearAddress => {
+                        h = mix(h, 4u64)
+                        h = mix(h, rec.seg_or_ela.to_u64())
+                        true
+                    },
+                    .StartLinearAddress => {
+                        h = mix(h, 5u64)
+                        h = mix(h, rec.sla.to_u64())
+                        true
+                    },
+                }
+
+                if do_reencode {
+                    let elen: u64 = ihex_srec.encode_ihex_stack_buf(rec, mut line_buf)
+                    h = mix(h, elen)
+                    h = fold_bytes(h, line_buf[0u64..elen])
+                    reenc_count += 1u64
+                }
+
+                rec_count += 1u64
+            },
+        }
+    }
+
+    if rec_count == 0u64 || !saw_eof {
+        return REJECTED
+    }
+    h = mix(h, rec_count)
+    mix(h, reenc_count)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_one_call_zero_alloc(src: [u8]) -> u64 {
+    one_call(src)
+}
+
+test "bench_kernel_smoke" {
+    let sample: Vec<u8> = std.bytes.of_str(
+        ":020000040800F2\r\n:0B0010006164647265737320676170a7\n:020000021200EA\n:0400000312000100E6\n:0400000508000101ED\n:00000001FF\n"
+    )
+    let cs: u64 = run_one_call_zero_alloc(sample.view_of())
+    assert cs != REJECTED
+    assert run_kernel(sample.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    // Missing EOF must be rejected
+    let no_eof: Vec<u8> = std.bytes.of_str(":020000040800F2\n")
+    assert one_call(no_eof.view_of()) == REJECTED
+    // Bad checksum must be rejected
+    let bad_ck: Vec<u8> = std.bytes.of_str(":00000001FE\n")
+    assert one_call(bad_ck.view_of()) == REJECTED
+}

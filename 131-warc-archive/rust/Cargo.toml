@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# default-features = false disables optional gzip/libflate I/O.
+# Note: warc 0.4.0 unconditionally depends on `uuid = { version = "0.8.1", features = ["v4"] }`
+# (which pulls `getrandom 0.1`, unsupported on freestanding `wasm32-unknown-unknown` without
+# JS host imports) and `chrono` default features (`Utc::now()` inside `Record::default()`).
+warc = { version = "0.4.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

@@ -140,6 +140,16 @@ const ALL_SLUGS = [
   '122-mysql-wire',
   '123-bgp-mrt-wire',
   '124-socks-proxy-wire',
+  '125-sourcemap',
+  '126-mp4-isobmff',
+  '127-cedar-policy',
+  '128-gltf-glb',
+  '129-rtp-rtcp',
+  '130-kafka-wire',
+  '131-warc-archive',
+  '132-snmp-ber',
+  '133-ihex-srec',
+  '134-stun-turn-wire',
 ];
 
 const P = 0x100000001b3n;

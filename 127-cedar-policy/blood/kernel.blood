@@ -1,0 +1,236 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@derive(Copy, Eq, Show)
+priv enum KernelError {
+    BadFixture
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_str(h0: u64, s: str) -> u64 {
+    let b: [u8] = s
+    fold_bytes(mix(h0, b.len), b)
+}
+
+priv fn slice_str(data: [u8], start: u64, len: u64) -> str fails { KernelError } {
+    std.text.from_utf8_slice(data[start..start + len]) catch {
+        std.Malformed { .. } => fail KernelError.BadFixture,
+    }
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { KernelError } {
+    let n: u64 = data.len
+    if n < 20u64 {
+        fail KernelError.BadFixture
+    }
+    // Check magic "CDR4" and version == 1
+    if data[0u64] != 'C' || data[1u64] != 'D' || data[2u64] != 'R' || data[3u64] != '4' {
+        fail KernelError.BadFixture
+    }
+    let ver: u32 = std.bytes.load_u32_le(data, 4u64)
+    if ver != 1u32 {
+        fail KernelError.BadFixture
+    }
+    let pol_len: u64 = std.bytes.load_u32_le(data, 8u64).to_u64()
+    let ent_len: u64 = std.bytes.load_u32_le(data, 12u64).to_u64()
+    let req_cnt: u64 = std.bytes.load_u32_le(data, 16u64).to_u64()
+
+    let pos: u64 = 20u64
+    if n - pos < pol_len {
+        fail KernelError.BadFixture
+    }
+    let pol_str: str = slice_str(data, pos, pol_len)?
+    pos += pol_len
+
+    if n - pos < ent_len {
+        fail KernelError.BadFixture
+    }
+    let ent_slice: [u8] = data[pos..pos + ent_len]
+    pos += ent_len
+
+    let policies: cedar_policy.PolicySet = cedar_policy.PolicySet.parse(pol_str) catch {
+        cedar_policy.ParseError { .. } => fail KernelError.BadFixture,
+    }
+    let entities: cedar_policy.Entities = cedar_policy.Entities.from_json_bytes(ent_slice) catch {
+        cedar_policy.EntityError.InvalidJson { .. }
+        | cedar_policy.EntityError.DuplicateEntity { .. }
+        | cedar_policy.EntityError.DuplicateKey { .. }
+        | cedar_policy.EntityError.InvalidEntityUid { .. }
+        | cedar_policy.EntityError.InvalidAttribute { .. }
+        | cedar_policy.EntityError.ExtensionError { .. }
+        | cedar_policy.EntityError.DepthLimit { .. } => fail KernelError.BadFixture,
+    }
+    let auth: cedar_policy.Authorizer = cedar_policy.Authorizer.new()
+    let ctx_parser: cedar_policy.ContextParser = cedar_policy.ContextParser.new()
+
+    let h: u64 = FNV_OFFSET
+    h = mix(h, policies.len())
+    h = mix(h, entities.len())
+
+    let i: u64 = 0u64
+    while i < req_cnt {
+        if n - pos < 10u64 {
+            fail KernelError.BadFixture
+        }
+        let p_len: u64 = std.bytes.load_u16_le(data, pos).to_u64()
+        let a_len: u64 = std.bytes.load_u16_le(data, pos + 2u64).to_u64()
+        let r_len: u64 = std.bytes.load_u16_le(data, pos + 4u64).to_u64()
+        let c_len: u64 = std.bytes.load_u32_le(data, pos + 6u64).to_u64()
+        pos += 10u64
+
+        if n - pos < p_len + a_len + r_len + c_len {
+            fail KernelError.BadFixture
+        }
+        let p_str: str = slice_str(data, pos, p_len)?
+        pos += p_len
+        let a_str: str = slice_str(data, pos, a_len)?
+        pos += a_len
+        let r_str: str = slice_str(data, pos, r_len)?
+        pos += r_len
+        let c_slice: [u8] = data[pos..pos + c_len]
+        pos += c_len
+
+        let principal: cedar_policy.EntityUid = cedar_policy.parse_entity_uid(p_str) catch {
+            cedar_policy.ParseError { .. } => fail KernelError.BadFixture,
+        }
+        let action: cedar_policy.EntityUid = cedar_policy.parse_entity_uid(a_str) catch {
+            cedar_policy.ParseError { .. } => fail KernelError.BadFixture,
+        }
+        let resource: cedar_policy.EntityUid = cedar_policy.parse_entity_uid(r_str) catch {
+            cedar_policy.ParseError { .. } => fail KernelError.BadFixture,
+        }
+        let context: cedar_policy.Record = ctx_parser.parse_bytes(c_slice) catch {
+            cedar_policy.EntityError.InvalidJson { .. }
+            | cedar_policy.EntityError.DuplicateEntity { .. }
+            | cedar_policy.EntityError.DuplicateKey { .. }
+            | cedar_policy.EntityError.InvalidEntityUid { .. }
+            | cedar_policy.EntityError.InvalidAttribute { .. }
+            | cedar_policy.EntityError.ExtensionError { .. }
+            | cedar_policy.EntityError.DepthLimit { .. } => fail KernelError.BadFixture,
+        }
+        let req: cedar_policy.Request = cedar_policy.Request.new(
+            move principal,
+            move action,
+            move resource,
+            move context,
+        )
+        let resp: cedar_policy.Response = auth.is_authorized(req, policies, entities)
+
+        h = mix(h, if resp.decision is .Allow { 1u64 } else { 0u64 })
+        let det: Vec<str> = move resp.determining_policies
+        if det.len() > 1u64 {
+            det.sort()
+        }
+        h = mix(h, det.len())
+        let k: u64 = 0u64
+        while k < det.len() {
+            h = fold_str(h, det[k])
+            k += 1u64
+        }
+        h = mix(h, resp.errors.len())
+        i += 1u64
+    }
+
+    if pos != n {
+        fail KernelError.BadFixture
+    }
+    mix(h, req_cnt)
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        KernelError.BadFixture => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let pol: str = """
+permit(principal is User in Group::"eng", action == Action::"view", resource is Doc)
+when { context.src_ip.isInRange(ip("10.0.0.0/8")) && context.amount.lessThan(decimal("100.00")) };
+forbid(principal is User, action, resource) when { principal.suspended };
+"""
+    let ent: str = """
+[
+  {"uid":{"type":"User","id":"alice"},"attrs":{"suspended":false},"parents":[{"type":"Group","id":"eng"}]},
+  {"uid":{"type":"User","id":"mallory"},"attrs":{"suspended":true},"parents":[{"type":"Group","id":"eng"}]},
+  {"uid":{"type":"Group","id":"eng"},"attrs":{},"parents":[]},
+  {"uid":{"type":"Doc","id":"d1"},"attrs":{},"parents":[]}
+]
+"""
+    let p1: str = "User::\"alice\""
+    let p2: str = "User::\"mallory\""
+    let act: str = "Action::\"view\""
+    let res: str = "Doc::\"d1\""
+    let ctx: str = r#"{"src_ip":{"__extn":{"fn":"ip","arg":"10.1.2.3"}},"amount":{"__extn":{"fn":"decimal","arg":"42.50"}}}"#
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("CDR4")
+    out.push_u32_le(1u32)
+    out.push_u32_le(pol.len().to_u32())
+    out.push_u32_le(ent.len().to_u32())
+    out.push_u32_le(2u32)
+    out.push_str(pol)
+    out.push_str(ent)
+
+    out.push_u16_le(p1.len().to_u16())
+    out.push_u16_le(act.len().to_u16())
+    out.push_u16_le(res.len().to_u16())
+    out.push_u32_le(ctx.len().to_u32())
+    out.push_str(p1)
+    out.push_str(act)
+    out.push_str(res)
+    out.push_str(ctx)
+
+    out.push_u16_le(p2.len().to_u16())
+    out.push_u16_le(act.len().to_u16())
+    out.push_u16_le(res.len().to_u16())
+    out.push_u32_le(ctx.len().to_u32())
+    out.push_str(p2)
+    out.push_str(act)
+    out.push_str(res)
+    out.push_str(ctx)
+
+    let cs: u64 = one_call(out.view_of())
+    assert cs != REJECTED
+    assert run_kernel(out.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

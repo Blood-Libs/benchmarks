@@ -1,0 +1,455 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_report_block(h0: u64, rb: rtp_rtcp.ReceptionReport) -> u64 {
+    let h: u64 = h0
+    h = mix(h, rb.ssrc.to_u64())
+    h = mix(h, rb.fraction_lost.to_u64())
+    h = mix(h, rb.total_lost.to_u64())
+    h = mix(h, rb.last_seq.to_u64())
+    h = mix(h, rb.jitter.to_u64())
+    h = mix(h, rb.last_sr.to_u64())
+    mix(h, rb.delay.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn fold_rtp_packet(h0: u64, pkt: [u8]) -> u64 fails { rtp_rtcp.RtpRtcpError } {
+    let hdr: rtp_rtcp.RtpHeaderView = rtp_rtcp.parse_rtp_view(pkt)?
+    let h: u64 = mix(h0, 0x5254_5001u64)
+    h = mix(h, hdr.version.to_u64())
+    h = mix(h, hdr.padding_len.to_u64())
+    h = mix(h, if hdr.marker { 1u64 } else { 0u64 })
+    h = mix(h, hdr.payload_type.to_u64())
+    h = mix(h, hdr.sequence_number.to_u64())
+    h = mix(h, hdr.timestamp.to_u64())
+    h = mix(h, hdr.ssrc.to_u64())
+    h = mix(h, hdr.csrc_count.to_u64())
+
+    let ci: u8 = 0u8
+    while ci < hdr.csrc_count {
+        h = mix(h, hdr.csrc_unchecked(pkt, ci).to_u64())
+        ci += 1u8
+    }
+
+    if hdr.extension {
+        h = mix(h, hdr.ext_profile.to_u64())
+        let it: rtp_rtcp.ExtensionIter = hdr.extensions_iter()
+        let ext_count: u64 = 0u64
+        loop {
+            let opt: Option<rtp_rtcp.ExtensionItemView> = it.next(pkt)?
+            let .Some(ext) = opt else { break }
+            let ed: [u8] = ext.data(pkt)
+            h = mix(h, ext.id.to_u64())
+            h = mix(h, ed.len())
+            h = fold_bytes(h, ed)
+            if ext.id == 1u8 && ed.len() == 1u64 {
+                let al: rtp_rtcp.AudioLevel = rtp_rtcp.parse_audio_level(ed)?
+                h = mix(h, if al.voice { 1u64 } else { 0u64 })
+                h = mix(h, al.level.to_u64())
+            } else if ext.id == 2u8 && ed.len() == 3u64 {
+                let ast: rtp_rtcp.AbsSendTime = rtp_rtcp.parse_abs_send_time(ed)?
+                h = mix(h, ast.timestamp.to_u64())
+            } else if ext.id == 3u8 && ed.len() == 2u64 {
+                let tsn: rtp_rtcp.TransportSequenceNumber = rtp_rtcp.parse_transport_seq(ed)?
+                h = mix(h, tsn.sequence.to_u64())
+            } else if ext.id == 5u8 {
+                let mid: [u8] = rtp_rtcp.parse_mid_view(ed)?
+                h = mix(h, mid.len())
+            }
+            ext_count += 1u64
+        }
+        h = mix(h, ext_count)
+    }
+
+    let payload: [u8] = hdr.payload(pkt)
+    let plen: u64 = payload.len()
+    h = mix(h, plen)
+    if plen > 0u64 {
+        h = mix(h, payload[0u64].to_u64())
+        h = mix(h, payload[plen >> 1u64].to_u64())
+        h = mix(h, payload[plen - 1u64].to_u64())
+    }
+    h
+}
+
+@inline
+@overflow(wrap)
+priv fn fold_rtcp_compound(h0: u64, pkt: [u8]) -> u64 fails { rtp_rtcp.RtpRtcpError } {
+    let h: u64 = mix(h0, 0x5254_4350u64)
+    let it: rtp_rtcp.RtcpIter = rtp_rtcp.RtcpIter.new(pkt)
+    let sub_count: u64 = 0u64
+    loop {
+        let opt: Option<rtp_rtcp.RtcpPacketSlice> = it.next(pkt)?
+        let .Some(sl) = opt else { break }
+        let sub: [u8] = sl.bytes(pkt)
+        let spt: u8 = sl.header.packet_type
+        let cnt: u8 = sl.header.count
+        if spt == rtp_rtcp.PT_SR {
+            let sr: rtp_rtcp.SrView = rtp_rtcp.parse_sr_view(sub)?
+            h = mix(h, 200u64)
+            h = mix(h, sr.ssrc.to_u64())
+            h = mix(h, sr.ntp_time)
+            h = mix(h, sr.rtp_time.to_u64())
+            h = mix(h, sr.packet_count.to_u64())
+            h = mix(h, sr.octet_count.to_u64())
+            h = mix(h, sr.report_count.to_u64())
+            let i: u8 = 0u8
+            while i < sr.report_count {
+                h = fold_report_block(h, sr.report_unchecked(sub, i))
+                i += 1u8
+            }
+        } else if spt == rtp_rtcp.PT_RR {
+            let rr: rtp_rtcp.RrView = rtp_rtcp.parse_rr_view(sub)?
+            h = mix(h, 201u64)
+            h = mix(h, rr.ssrc.to_u64())
+            h = mix(h, rr.report_count.to_u64())
+            let i: u8 = 0u8
+            while i < rr.report_count {
+                h = fold_report_block(h, rr.report_unchecked(sub, i))
+                i += 1u8
+            }
+        } else if spt == rtp_rtcp.PT_SDES {
+            let sdes: rtp_rtcp.SdesView = rtp_rtcp.parse_sdes_view(sub)?
+            h = mix(h, 202u64)
+            h = mix(h, sdes.chunk_count.to_u64())
+            let cit: rtp_rtcp.SdesChunkIter = sdes.chunks_iter()
+            loop {
+                let oc: Option<rtp_rtcp.SdesChunkView> = cit.next(sub)?
+                let .Some(chunk) = oc else { break }
+                h = mix(h, chunk.ssrc.to_u64())
+                let ic: u64 = 0u64
+                let iit: rtp_rtcp.SdesItemIter = chunk.items_iter()
+                loop {
+                    let oi: Option<rtp_rtcp.SdesItemView> = iit.next(sub)?
+                    let .Some(item) = oi else { break }
+                    let iv: [u8] = item.value(sub)
+                    h = mix(h, item.item_type.to_u64())
+                    h = mix(h, iv.len())
+                    h = fold_bytes(h, iv)
+                    ic += 1u64
+                }
+                h = mix(h, ic)
+            }
+        } else if spt == rtp_rtcp.PT_BYE {
+            let bye: rtp_rtcp.ByeView = rtp_rtcp.parse_bye_view(sub)?
+            h = mix(h, 203u64)
+            h = mix(h, bye.source_count.to_u64())
+            let i: u8 = 0u8
+            while i < bye.source_count {
+                h = mix(h, bye.source_unchecked(sub, i).to_u64())
+                i += 1u8
+            }
+            h = mix(h, bye.padding_len.to_u64())
+            if bye.has_reason {
+                let r: [u8] = bye.reason(sub)
+                h = mix(h, 1u64)
+                h = mix(h, r.len())
+                h = fold_bytes(h, r)
+            } else {
+                h = mix(h, 0u64)
+            }
+        } else if spt == rtp_rtcp.PT_RTPFB && cnt == rtp_rtcp.FMT_NACK {
+            let nack: rtp_rtcp.NackView = rtp_rtcp.parse_nack_view(sub)?
+            h = mix(h, 205u64)
+            h = mix(h, 1u64)
+            h = mix(h, nack.sender_ssrc.to_u64())
+            h = mix(h, nack.media_ssrc.to_u64())
+            let ncnt: u64 = 0u64
+            let nit: rtp_rtcp.NackPacketIter = nack.lost_seq_iter()
+            loop {
+                let .Some(seq) = nit.next(sub) else { break }
+                h = mix(h, seq.to_u64())
+                ncnt += 1u64
+            }
+            h = mix(h, ncnt)
+        } else if spt == rtp_rtcp.PT_PSFB && cnt == rtp_rtcp.FMT_PLI {
+            let pli: rtp_rtcp.Pli = rtp_rtcp.parse_pli(sub)?
+            h = mix(h, 206u64)
+            h = mix(h, 1u64)
+            h = mix(h, pli.sender_ssrc.to_u64())
+            h = mix(h, pli.media_ssrc.to_u64())
+        } else if spt == rtp_rtcp.PT_PSFB && cnt == rtp_rtcp.FMT_FIR {
+            let fir: rtp_rtcp.FirView = rtp_rtcp.parse_fir_view(sub)?
+            h = mix(h, 206u64)
+            h = mix(h, 4u64)
+            h = mix(h, fir.sender_ssrc.to_u64())
+            h = mix(h, fir.media_ssrc.to_u64())
+            let i: u64 = 0u64
+            while i < fir.entry_count {
+                let e: rtp_rtcp.FirEntry = fir.entry_unchecked(sub, i)
+                h = mix(h, e.ssrc.to_u64())
+                h = mix(h, e.seq_nr.to_u64())
+                i += 1u64
+            }
+            h = mix(h, fir.entry_count)
+        } else if spt == rtp_rtcp.PT_PSFB && cnt == rtp_rtcp.FMT_REMB {
+            let remb: rtp_rtcp.RembView = rtp_rtcp.parse_remb_view(sub)?
+            h = mix(h, 206u64)
+            h = mix(h, 15u64)
+            h = mix(h, remb.sender_ssrc.to_u64())
+            h = mix(h, remb.bitrate)
+            h = mix(h, remb.ssrc_count.to_u64())
+            let i: u8 = 0u8
+            while i < remb.ssrc_count {
+                h = mix(h, remb.ssrc_unchecked(sub, i).to_u64())
+                i += 1u8
+            }
+        } else {
+            fail rtp_rtcp.RtpRtcpError.InvalidPacketType { expected: 200u8, actual: spt }
+        }
+        sub_count += 1u64
+    }
+    if sub_count == 0u64 {
+        fail rtp_rtcp.RtpRtcpError.PacketTooShort { expected: 4u64, actual: 0u64 }
+    }
+    mix(h, sub_count)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { rtp_rtcp.RtpRtcpError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let rtp_count: u64 = 0u64
+    let rtcp_count: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+
+    while pos < n {
+        if n - pos < 2u64 {
+            fail rtp_rtcp.RtpRtcpError.PacketTooShort { expected: 2u64, actual: n - pos }
+        }
+        let flen: u64 = std.bytes.load_u16_be(data, pos).to_u64()
+        pos += 2u64
+        if flen < 2u64 || n - pos < flen {
+            fail rtp_rtcp.RtpRtcpError.PacketTooShort { expected: flen, actual: n - pos }
+        }
+        let pkt: [u8] = data[pos..pos + flen]
+        pos += flen
+
+        if rtp_rtcp.is_rtcp(pkt) {
+            h = fold_rtcp_compound(h, pkt)?
+            rtcp_count += 1u64
+        } else {
+            h = fold_rtp_packet(h, pkt)?
+            rtp_count += 1u64
+        }
+    }
+
+    if rtp_count + rtcp_count == 0u64 {
+        fail rtp_rtcp.RtpRtcpError.PacketTooShort { expected: 2u64, actual: 0u64 }
+    }
+    h = mix(h, rtp_count)
+    h = mix(h, rtcp_count)
+    mix(h, rtp_count + rtcp_count)
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        rtp_rtcp.RtpRtcpError.PacketTooShort { .. }
+        | rtp_rtcp.RtpRtcpError.UnsupportedVersion { .. }
+        | rtp_rtcp.RtpRtcpError.InvalidPadding { .. }
+        | rtp_rtcp.RtpRtcpError.InvalidExtensionProfile { .. }
+        | rtp_rtcp.RtpRtcpError.InvalidExtensionId { .. }
+        | rtp_rtcp.RtpRtcpError.InvalidExtensionLength { .. }
+        | rtp_rtcp.RtpRtcpError.InvalidPayloadType { .. }
+        | rtp_rtcp.RtpRtcpError.TooManyCsrcs { .. }
+        | rtp_rtcp.RtpRtcpError.InvalidPacketType { .. }
+        | rtp_rtcp.RtpRtcpError.InvalidFormat { .. }
+        | rtp_rtcp.RtpRtcpError.TooManyReports { .. }
+        | rtp_rtcp.RtpRtcpError.TooManySources { .. }
+        | rtp_rtcp.RtpRtcpError.InvalidSdes { .. }
+        | rtp_rtcp.RtpRtcpError.InvalidRembIdentifier
+        | rtp_rtcp.RtpRtcpError.InvalidBitrate
+        | rtp_rtcp.RtpRtcpError.InvalidTwccChunk { .. }
+        | rtp_rtcp.RtpRtcpError.InvalidTwccDelta
+        | rtp_rtcp.RtpRtcpError.InvalidXrBlock { .. }
+        | rtp_rtcp.RtpRtcpError.TrailingBytes { .. }
+        | rtp_rtcp.RtpRtcpError.NonLastCompoundPadding
+        | rtp_rtcp.RtpRtcpError.LengthOverflow { .. }
+        | rtp_rtcp.RtpRtcpError.InvalidAlignment { .. }
+        | rtp_rtcp.RtpRtcpError.InvalidText
+        | rtp_rtcp.RtpRtcpError.InvalidValue => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call_check(stream: [u8]) -> u64 {
+    one_call(stream)
+}
+
+test "bench_kernel_smoke_and_zero_alloc" {
+    // Build 1 One-Byte RTP + 1 Two-Byte RTP + 1 SR+SDES + 1 RR+NACK+REMB + 1 PLI+FIR+BYE
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    // RTP 1: One-Byte
+    let ext1: std.bytes.Bytes = std.bytes.Bytes.new()
+    rtp_rtcp.encode_one_byte_ext_into(mut ext1, 1u8, [0x9Au8])?
+    rtp_rtcp.encode_one_byte_ext_into(mut ext1, 2u8, [0x01u8, 0x02u8, 0x03u8])?
+    rtp_rtcp.encode_one_byte_ext_into(mut ext1, 3u8, [0x10u8, 0x20u8])?
+    rtp_rtcp.encode_one_byte_ext_into(mut ext1, 5u8, "audio0")?
+    rtp_rtcp.finish_ext_block_padding(mut ext1, 0u64)
+    let rtp1: std.bytes.Bytes = std.bytes.Bytes.new()
+    rtp_rtcp.encode_rtp_raw_into(
+        mut rtp1,
+        rtp_rtcp.RtpRawHeader {
+            marker: true,
+            payload_type: 111u8,
+            sequence_number: 100u16,
+            timestamp: 9600u32,
+            ssrc: 0x1122_3344u32,
+            has_extension: true,
+            ext_profile: rtp_rtcp.EXT_PROFILE_ONE_BYTE,
+            padding_len: 4u8,
+        },
+        [0xAABB_CCDDu32],
+        ext1.view_of(),
+        [1u8, 2u8, 3u8, 4u8, 5u8],
+    )?
+    stream.push_u16_be(rtp1.len().to_u16())
+    stream.push_bytes(rtp1.view_of())
+
+    // RTP 2: Two-Byte
+    let ext2: std.bytes.Bytes = std.bytes.Bytes.new()
+    rtp_rtcp.encode_two_byte_ext_into(mut ext2, 1u8, [0x22u8])?
+    rtp_rtcp.encode_two_byte_ext_into(mut ext2, 17u8, [0xAAu8, 0xBBu8])?
+    rtp_rtcp.finish_ext_block_padding(mut ext2, 0u64)
+    let rtp2: std.bytes.Bytes = std.bytes.Bytes.new()
+    rtp_rtcp.encode_rtp_raw_into(
+        mut rtp2,
+        rtp_rtcp.RtpRawHeader {
+            marker: false,
+            payload_type: 96u8,
+            sequence_number: 101u16,
+            timestamp: 12600u32,
+            ssrc: 0x2233_4455u32,
+            has_extension: true,
+            ext_profile: 0x1005u16,
+            padding_len: 0u8,
+        },
+        [],
+        ext2.view_of(),
+        [9u8, 8u8, 7u8, 6u8],
+    )?
+    stream.push_u16_be(rtp2.len().to_u16())
+    stream.push_bytes(rtp2.view_of())
+
+    // RTCP Compound 1: SR + SDES
+    let c1: Vec<u8> = rtp_rtcp.encode_rtcp_compound([
+        .Sr(rtp_rtcp.SenderReport {
+            ssrc: 0x1122_3344u32,
+            ntp_time: 0xE6A1_0000_1234_5678u64,
+            rtp_time: 48000u32,
+            packet_count: 500u32,
+            octet_count: 70000u32,
+            reports: [
+                rtp_rtcp.ReceptionReport {
+                    ssrc: 0x2233_4455u32,
+                    fraction_lost: 5u8,
+                    total_lost: 12u32,
+                    last_seq: 65536u32,
+                    jitter: 300u32,
+                    last_sr: 0x8800_0001u32,
+                    delay: 65536u32,
+                },
+            ],
+            profile_extensions: [],
+            padding_len: 0u8,
+        }),
+        .Sdes(rtp_rtcp.SourceDescription {
+            chunks: [
+                rtp_rtcp.SdesChunk {
+                    ssrc: 0x1122_3344u32,
+                    items: [
+                        rtp_rtcp.SdesItem {
+                            item_type: rtp_rtcp.SDES_CNAME,
+                            value: std.bytes.of_str("alice@sfu-01.rtc.net"),
+                        },
+                    ],
+                },
+            ],
+            padding_len: 0u8,
+        }),
+    ])?
+    stream.push_u16_be(c1.len().to_u16())
+    stream.push_bytes(c1.view_of())
+
+    // RTCP Compound 2: RR + NACK + REMB + PLI + FIR + BYE
+    let c2: Vec<u8> = rtp_rtcp.encode_rtcp_compound([
+        .Rr(rtp_rtcp.ReceiverReport {
+            ssrc: 0x3344_5566u32,
+            reports: [],
+            profile_extensions: [],
+            padding_len: 0u8,
+        }),
+        .Nack(rtp_rtcp.GenericNack {
+            sender_ssrc: 0x3344_5566u32,
+            media_ssrc: 0x1122_3344u32,
+            nacks: [rtp_rtcp.NackPair { packet_id: 4000u16, lost_packets: 0x0005u16 }],
+            padding_len: 0u8,
+        }),
+        .Remb(rtp_rtcp.Remb {
+            sender_ssrc: 0x3344_5566u32,
+            bitrate: 1_048_576u64,
+            ssrcs: [0x1122_3344u32],
+            padding_len: 0u8,
+        }),
+        .Pli(rtp_rtcp.Pli { sender_ssrc: 0x3344_5566u32, media_ssrc: 0x1122_3344u32 }),
+        .Fir(rtp_rtcp.FullIntraRequest {
+            sender_ssrc: 0x3344_5566u32,
+            media_ssrc: 0u32,
+            entries: [rtp_rtcp.FirEntry { ssrc: 0x1122_3344u32, seq_nr: 7u8 }],
+            padding_len: 0u8,
+        }),
+        .Bye(rtp_rtcp.Goodbye {
+            sources: [0x1122_3344u32],
+            reason: .Some(std.bytes.of_str("SessionEnded")),
+            padding_len: 4u8,
+        }),
+    ])?
+    stream.push_u16_be(c2.len().to_u16())
+    stream.push_bytes(c2.view_of())
+
+    let cs: u64 = zero_alloc_one_call_check(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}
