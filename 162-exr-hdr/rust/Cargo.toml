@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Pure-Rust OpenEXR 2.0 HDR image codec (johannesvollmer/exrs, BSD-3-Clause, 108.2M+ downloads).
+# `default-features = false` disables `rayon-core`, keeping only pure-Rust dependencies
+# (`lebe`, `half`, `bit_field`, `miniz_oxide`, `smallvec`, `zune-inflate`) so both native x86_64
+# and freestanding `wasm32-unknown-unknown` run single-threaded with 0 host imports.
+exr = { version = "1.74.3", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

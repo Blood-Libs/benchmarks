@@ -1,0 +1,23 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# ISO/IEC 13818-1 MPEG-2 TS parser (dholroyd/mpeg2ts-reader, MIT/Apache-2.0, pure Rust, 0 host imports on wasm32).
+mpeg2ts-reader = { version = "0.18.2", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

@@ -1,0 +1,268 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+const GENL_FAMILY_APP: u16 = 34u16
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@derive(Copy)
+priv struct NlaFoldOut {
+    priv h: u64
+    priv count: u64
+}
+
+@overflow(wrap)
+priv fn fold_nlas(h0: u64, buf: [u8], depth: u64) -> NlaFoldOut fails { netlink_wire.NetlinkError } {
+    if depth > 8u64 {
+        fail netlink_wire.NetlinkError.NestingTooDeep { max_depth: 8u64 }
+    }
+    let it: netlink_wire.NlaIter = netlink_wire.NlaIter.new(buf)
+    let h: u64 = h0
+    let count: u64 = 0u64
+    loop {
+        let .Some(nla) = it.next()? else { break }
+        let is_nested: bool = nla.is_nested()
+        let is_net_bo: bool = nla.is_net_byteorder()
+        h = mix(h, nla.kind().to_u64())
+        h = mix(h, if is_nested { 1u64 } else { 0u64 })
+        h = mix(h, if is_net_bo { 1u64 } else { 0u64 })
+        h = mix(h, nla.value.len())
+        count += 1u64
+        if is_nested {
+            let sub: NlaFoldOut = fold_nlas(h, nla.value, depth + 1u64)?
+            h = mix(sub.h, sub.count)
+            count += sub.count
+        } else {
+            h = fold_bytes(h, nla.value)
+        }
+    }
+    NlaFoldOut { h, count }
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { netlink_wire.NetlinkError } {
+    let it: netlink_wire.NetlinkMessageIter = netlink_wire.NetlinkMessageIter.new(data)
+    let h: u64 = FNV_OFFSET
+    let msg_count: u64 = 0u64
+    let total_nlas: u64 = 0u64
+
+    loop {
+        let .Some(msg) = it.next()? else { break }
+        let hdr: netlink_wire.NetlinkHeader = msg.header
+        h = mix(h, hdr.length.to_u64())
+        h = mix(h, hdr.message_type.to_u64())
+        h = mix(h, hdr.flags.to_u64())
+        h = mix(h, hdr.sequence_number.to_u64())
+        h = mix(h, hdr.port_number.to_u64())
+
+        let mtype: u16 = hdr.message_type
+        if mtype == netlink_wire.NLMSG_NOOP {
+            h = mix(h, 1u64)
+            h = mix(h, msg.payload.len())
+        } else if mtype == netlink_wire.NLMSG_ERROR {
+            let err: netlink_wire.ErrorMessageView = msg.as_error()?
+            h = mix(h, 2u64)
+            h = mix(h, err.raw_code.to_u32().to_u64())
+            h = mix(h, err.orig_header.len())
+            h = fold_bytes(h, err.orig_header)
+            h = mix(h, err.ext_ack_nlas.len())
+            if err.ext_ack_nlas.len() > 0u64 {
+                let nr: NlaFoldOut = fold_nlas(h, err.ext_ack_nlas, 0u64)?
+                h = mix(nr.h, nr.count)
+                total_nlas += nr.count
+            }
+        } else if mtype == netlink_wire.NLMSG_DONE {
+            let done: netlink_wire.DoneMessageView = msg.as_done()?
+            let has_code: u64 = if done.has_code { 1u64 } else { 0u64 }
+            let code_u32: u64 = if done.has_code { done.code.to_u32().to_u64() } else { 0u64 }
+            h = mix(h, 3u64)
+            h = mix(h, has_code)
+            h = mix(h, code_u32)
+            h = mix(h, done.extended_ack.len())
+            if done.extended_ack.len() > 0u64 {
+                let nr: NlaFoldOut = fold_nlas(h, done.extended_ack, 0u64)?
+                h = mix(nr.h, nr.count)
+                total_nlas += nr.count
+            }
+        } else if mtype == netlink_wire.NLMSG_OVERRUN {
+            let ov: netlink_wire.OverrunMessageView = msg.as_overrun()
+            h = mix(h, 4u64)
+            h = mix(h, ov.data.len())
+            h = fold_bytes(h, ov.data)
+        } else if mtype == netlink_wire.RTM_NEWLINK {
+            let v: netlink_wire.IfInfoMessageView = netlink_wire.IfInfoMessageView.parse(msg.payload)?
+            h = mix(h, v.header.family.to_u64())
+            h = mix(h, v.header.pad.to_u64())
+            h = mix(h, v.header.link_type.to_u64())
+            h = mix(h, v.header.index.to_u32().to_u64())
+            h = mix(h, v.header.flags.to_u64())
+            h = mix(h, v.header.change.to_u64())
+            let nr: NlaFoldOut = fold_nlas(h, v.nlas, 0u64)?
+            h = mix(nr.h, nr.count)
+            total_nlas += nr.count
+        } else if mtype == netlink_wire.RTM_NEWADDR {
+            let v: netlink_wire.IfAddrMessageView = netlink_wire.IfAddrMessageView.parse(msg.payload)?
+            h = mix(h, v.header.family.to_u64())
+            h = mix(h, v.header.prefix_len.to_u64())
+            h = mix(h, v.header.flags.to_u64())
+            h = mix(h, v.header.scope.to_u64())
+            h = mix(h, v.header.index.to_u64())
+            let nr: NlaFoldOut = fold_nlas(h, v.nlas, 0u64)?
+            h = mix(nr.h, nr.count)
+            total_nlas += nr.count
+        } else if mtype == netlink_wire.RTM_NEWROUTE {
+            let v: netlink_wire.RouteMessageView = netlink_wire.RouteMessageView.parse(msg.payload)?
+            h = mix(h, v.header.family.to_u64())
+            h = mix(h, v.header.dst_len.to_u64())
+            h = mix(h, v.header.src_len.to_u64())
+            h = mix(h, v.header.tos.to_u64())
+            h = mix(h, v.header.table.to_u64())
+            h = mix(h, v.header.protocol.to_u64())
+            h = mix(h, v.header.scope.to_u64())
+            h = mix(h, v.header.route_type.to_u64())
+            h = mix(h, v.header.flags.to_u64())
+            let nr: NlaFoldOut = fold_nlas(h, v.nlas, 0u64)?
+            h = mix(nr.h, nr.count)
+            total_nlas += nr.count
+        } else if mtype == netlink_wire.RTM_NEWNEIGH {
+            let v: netlink_wire.NeighbourMessageView = netlink_wire.NeighbourMessageView.parse(msg.payload)?
+            h = mix(h, v.header.family.to_u64())
+            h = mix(h, v.header.pad1.to_u64())
+            h = mix(h, v.header.pad2.to_u64())
+            h = mix(h, v.header.ifindex.to_u32().to_u64())
+            h = mix(h, v.header.state.to_u64())
+            h = mix(h, v.header.flags.to_u64())
+            h = mix(h, v.header.ndm_type.to_u64())
+            let nr: NlaFoldOut = fold_nlas(h, v.nlas, 0u64)?
+            h = mix(nr.h, nr.count)
+            total_nlas += nr.count
+        } else if mtype == GENL_FAMILY_APP {
+            let v: netlink_wire.GenlMessageView = netlink_wire.GenlMessageView.parse(msg.payload)?
+            h = mix(h, v.header.cmd.to_u64())
+            h = mix(h, v.header.version.to_u64())
+            h = mix(h, v.header.reserved.to_u64())
+            let nr: NlaFoldOut = fold_nlas(h, v.nlas, 0u64)?
+            h = mix(nr.h, nr.count)
+            total_nlas += nr.count
+        } else {
+            fail netlink_wire.NetlinkError.InvalidInput
+        }
+        msg_count += 1u64
+    }
+
+    if msg_count == 0u64 {
+        fail netlink_wire.NetlinkError.Truncated { needed: netlink_wire.NETLINK_HEADER_LEN, available: 0u64 }
+    }
+    h = mix(h, msg_count)
+    h = mix(h, total_nlas)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        netlink_wire.NetlinkError.Truncated { .. }
+        | netlink_wire.NetlinkError.InvalidMessageLength { .. }
+        | netlink_wire.NetlinkError.InvalidErrorLength { .. }
+        | netlink_wire.NetlinkError.InvalidDoneLength { .. }
+        | netlink_wire.NetlinkError.InvalidEmbeddedHeader { .. }
+        | netlink_wire.NetlinkError.InvalidNlaLength { .. }
+        | netlink_wire.NetlinkError.InvalidValueLength { .. }
+        | netlink_wire.NetlinkError.InvalidUtf8 { .. }
+        | netlink_wire.NetlinkError.MissingNulTerminator
+        | netlink_wire.NetlinkError.InvalidSubsystemHeader { .. }
+        | netlink_wire.NetlinkError.NlaTooLarge { .. }
+        | netlink_wire.NetlinkError.MessageTooLarge { .. }
+        | netlink_wire.NetlinkError.NestingTooDeep { .. }
+        | netlink_wire.NetlinkError.UnclosedFrame
+        | netlink_wire.NetlinkError.NoOpenFrame
+        | netlink_wire.NetlinkError.MessageAlreadyOpen
+        | netlink_wire.NetlinkError.BufferTooSmall { .. }
+        | netlink_wire.NetlinkError.InvalidInput
+        | netlink_wire.NetlinkError.IntegerOverflow => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_netlink_stream" {
+    let mw: netlink_wire.NetlinkWriter = netlink_wire.NetlinkWriter.new()
+
+    // 1. RTM_NEWLINK with 2-level nested NLAs + NLA_F_NET_BYTEORDER
+    mw.begin_rtnetlink(
+        netlink_wire.RTM_NEWLINK,
+        netlink_wire.NLM_F_MULTI,
+        1u32,
+        4242u32,
+        .IfInfo(netlink_wire.IfInfoHeader.new(netlink_wire.AF_UNSPEC, 1u16, 1i32, netlink_wire.IFF_UP, 0u32)),
+    )?
+    mw.write_nla_str(netlink_wire.IFLA_IFNAME, "eth0")?
+    mw.write_nla_u32_be(21u16, 0x0a00_0001u32)
+    mw.begin_nested(netlink_wire.IFLA_LINKINFO)?
+        mw.write_nla_str(1u16, "vxlan")?
+        mw.begin_nested(2u16)?
+            mw.write_nla_u16_be(1u16, 4789u16)
+            mw.write_nla_ipv4(2u16, netlink_wire.Ipv4Addr.new(10u8, 0u8, 0u8, 1u8))
+        mw.end_nested()?
+    mw.end_nested()?
+    mw.end_message()?
+
+    // 2. NLMSG_ERROR with ext ack
+    let orig: [u8; 16] = [0u8; 16]
+    netlink_wire.NetlinkHeader.from_wire(32u32, netlink_wire.RTM_NEWROUTE, netlink_wire.NLM_F_REQUEST, 2u32, 4242u32)
+        .write_into(mut orig)?
+    let ext: netlink_wire.NlaWriter = netlink_wire.NlaWriter.new()
+    ext.write_str(netlink_wire.NLMSGERR_ATTR_MSG, "smoke err")?
+    let ext_b: Vec<u8> = ext.finish()?
+    mw.write_error(netlink_wire.NLM_F_CAPPED, 2u32, 4242u32, -22i32, orig, ext_b.view_of())?
+
+    // 3. NLMSG_DONE + NLMSG_NOOP + NLMSG_OVERRUN
+    mw.write_done(0u16, 3u32, 4242u32, .Some(0i32), ext_b.view_of())?
+    mw.write_noop(0u16, 4u32, 4242u32)?
+    mw.write_overrun(0u16, 5u32, 4242u32, [1u8, 2u8, 3u8, 4u8, 5u8])?
+
+    let wire: Vec<u8> = mw.finish()?
+    let cs: u64 = zero_alloc_one_call(wire.view_of())
+    assert cs != REJECTED
+    assert run_kernel(wire.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

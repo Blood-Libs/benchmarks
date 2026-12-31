@@ -1,0 +1,300 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01B3u64
+const FNV_OFFSET: u64 = 0xCBF2_9CE4_8422_2325u64
+const REJECTED: u64 = 0xDEAD_BEEF_DEAD_BEEFu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_exr_image(
+    h0: u64,
+    blob: [u8],
+    mut dec: exr_hdr.ExrDecoder,
+) -> u64 fails { exr_hdr.ExrError } {
+    let file: exr_hdr.ExrFileView = exr_hdr.ExrFileView.parse(blob)?
+    let part: exr_hdr.PartHeaderView = file.part0
+    if part.part_type != .ScanlineImage || part.is_deep || part.has_tiles || part.has_subsampling {
+        fail exr_hdr.ExrError.UnsupportedFeature
+    }
+
+    let w: u64 = part.width()
+    let height: u64 = part.height()
+    let ch_count: u64 = part.channel_count
+
+    let h: u64 = mix(h0, w)
+    h = mix(h, height)
+    h = mix(h, part.compression.to_raw().to_u64())
+    h = mix(h, ch_count)
+
+    // Fold channel metadata in canonical alphabetical order and record per-scanline offsets.
+    let ch_offs: [u64; 16] = [0u64; 16]
+    let ch_types: [u8; 16] = [0u8; 16]
+    let scanline_stride: u64 = 0u64
+    let all_half: bool = true
+    let all_float: bool = true
+
+    if ch_count == 0u64 || ch_count > 16u64 {
+        fail exr_hdr.ExrError.UnsupportedFeature
+    }
+
+    let ci: u64 = 0u64
+    let cit: exr_hdr.ChannelIter = part.channels()
+    loop {
+        let .Some(ch) = cit.next()? else { break }
+        let st_raw: u64 = ch.sample_type.to_raw().to_u64()
+        h = mix(h, ch.name.len())
+        h = fold_bytes(h, ch.name)
+        h = mix(h, st_raw)
+
+        ch_offs[ci] = scanline_stride
+        ch_types[ci] = st_raw.to_u8()
+        if ch.sample_type != .Half {
+            all_half = false
+        }
+        if ch.sample_type != .Float {
+            all_float = false
+        }
+        scanline_stride += w * ch.sample_type.bytes_per_sample()
+        ci += 1u64
+    }
+
+    // Decode every scanline block in increasing-Y order and fold raw sample bit patterns
+    // in canonical (y, x, c) order (matching Rust `exr 1.74.3` bit-for-bit).
+    let bi: u64 = 0u64
+    let num_blocks: u64 = part.chunk_count
+    while bi < num_blocks {
+        let blk: exr_hdr.ScanlineBlockView = dec.decode_scanline_block_in_place(part, bi)?
+        let raw: [u8] = blk.raw_bytes
+        let lines: u64 = blk.lines_in_block
+
+        if ch_count == 4u64 && all_half {
+            let off0: u64 = ch_offs[0u64]
+            let off1: u64 = ch_offs[1u64]
+            let off2: u64 = ch_offs[2u64]
+            let off3: u64 = ch_offs[3u64]
+            let ly: u64 = 0u64
+            while ly < lines {
+                let row: u64 = ly * scanline_stride
+                let r0: u64 = row + off0
+                let r1: u64 = row + off1
+                let r2: u64 = row + off2
+                let r3: u64 = row + off3
+                let x: u64 = 0u64
+                while x < w {
+                    let xo: u64 = x << 1u64
+                    h = (h ^ std.bytes.load_u16_le(raw, r0 + xo).to_u64()) * FNV_PRIME
+                    h = (h ^ std.bytes.load_u16_le(raw, r1 + xo).to_u64()) * FNV_PRIME
+                    h = (h ^ std.bytes.load_u16_le(raw, r2 + xo).to_u64()) * FNV_PRIME
+                    h = (h ^ std.bytes.load_u16_le(raw, r3 + xo).to_u64()) * FNV_PRIME
+                    x += 1u64
+                }
+                ly += 1u64
+            }
+        } else if ch_count == 3u64 && all_float {
+            let off0: u64 = ch_offs[0u64]
+            let off1: u64 = ch_offs[1u64]
+            let off2: u64 = ch_offs[2u64]
+            let ly: u64 = 0u64
+            while ly < lines {
+                let row: u64 = ly * scanline_stride
+                let r0: u64 = row + off0
+                let r1: u64 = row + off1
+                let r2: u64 = row + off2
+                let x: u64 = 0u64
+                while x < w {
+                    let xo: u64 = x << 2u64
+                    h = (h ^ std.bytes.load_u32_le(raw, r0 + xo).to_u64()) * FNV_PRIME
+                    h = (h ^ std.bytes.load_u32_le(raw, r1 + xo).to_u64()) * FNV_PRIME
+                    h = (h ^ std.bytes.load_u32_le(raw, r2 + xo).to_u64()) * FNV_PRIME
+                    x += 1u64
+                }
+                ly += 1u64
+            }
+        } else {
+            let ly: u64 = 0u64
+            while ly < lines {
+                let row: u64 = ly * scanline_stride
+                let x: u64 = 0u64
+                while x < w {
+                    let c: u64 = 0u64
+                    while c < ch_count {
+                        let st: u8 = ch_types[c]
+                        if st == 1u8 {
+                            let bits: u64 = std.bytes.load_u16_le(raw, row + ch_offs[c] + (x << 1u64)).to_u64()
+                            h = (h ^ bits) * FNV_PRIME
+                        } else {
+                            let bits: u64 = std.bytes.load_u32_le(raw, row + ch_offs[c] + (x << 2u64)).to_u64()
+                            h = (h ^ bits) * FNV_PRIME
+                        }
+                        c += 1u64
+                    }
+                    x += 1u64
+                }
+                ly += 1u64
+            }
+        }
+        bi += 1u64
+    }
+
+    h
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { exr_hdr.ExrError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    let img_count: u64 = 0u64
+    let dec: exr_hdr.ExrDecoder = exr_hdr.ExrDecoder.new()
+
+    while pos < n {
+        if n - pos < 4u64 {
+            fail exr_hdr.ExrError.Truncated { offset: pos, needed: 4u64, available: n - pos }
+        }
+        let blen: u64 = std.bytes.load_u32_be(data, pos).to_u64()
+        pos += 4u64
+        if blen == 0u64 || blen > n - pos {
+            fail exr_hdr.ExrError.Truncated { offset: pos, needed: blen, available: n - pos }
+        }
+        let blob: [u8] = data[pos..pos + blen]
+        pos += blen
+
+        h = mix(h, blen)
+        h = fold_exr_image(h, blob, mut dec)?
+        img_count += 1u64
+    }
+
+    if img_count == 0u64 {
+        fail exr_hdr.ExrError.Truncated { offset: 0u64, needed: 4u64, available: 0u64 }
+    }
+    h = mix(h, img_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        exr_hdr.ExrError.Truncated { .. }
+        | exr_hdr.ExrError.IntegerOverflow
+        | exr_hdr.ExrError.InvalidMagic { .. }
+        | exr_hdr.ExrError.UnsupportedVersion { .. }
+        | exr_hdr.ExrError.InvalidFlags { .. }
+        | exr_hdr.ExrError.EmptyName { .. }
+        | exr_hdr.ExrError.NameTooLong { .. }
+        | exr_hdr.ExrError.MissingNullTerminator { .. }
+        | exr_hdr.ExrError.InvalidAttributeSize { .. }
+        | exr_hdr.ExrError.InvalidAttributeValue { .. }
+        | exr_hdr.ExrError.MissingRequiredAttribute { .. }
+        | exr_hdr.ExrError.InvalidChannelList { .. }
+        | exr_hdr.ExrError.InvalidWindow { .. }
+        | exr_hdr.ExrError.InvalidCompression { .. }
+        | exr_hdr.ExrError.UnsupportedCompression { .. }
+        | exr_hdr.ExrError.InvalidLineOrder { .. }
+        | exr_hdr.ExrError.InvalidTileDescription { .. }
+        | exr_hdr.ExrError.InvalidPartCount
+        | exr_hdr.ExrError.PartOutOfBounds { .. }
+        | exr_hdr.ExrError.ChunkOutOfBounds { .. }
+        | exr_hdr.ExrError.InvalidChunkOffset { .. }
+        | exr_hdr.ExrError.InvalidChunkHeader { .. }
+        | exr_hdr.ExrError.InvalidRleData { .. }
+        | exr_hdr.ExrError.InvalidZlibHeader { .. }
+        | exr_hdr.ExrError.InvalidDeflateBlock { .. }
+        | exr_hdr.ExrError.InvalidHuffmanTable
+        | exr_hdr.ExrError.InvalidHuffmanCode
+        | exr_hdr.ExrError.InvalidDeflateDistance { .. }
+        | exr_hdr.ExrError.Adler32Mismatch { .. }
+        | exr_hdr.ExrError.DecompressedSizeMismatch { .. }
+        | exr_hdr.ExrError.OutputBufferTooSmall { .. }
+        | exr_hdr.ExrError.ZipBombLimitExceeded { .. }
+        | exr_hdr.ExrError.UnsupportedFeature
+        | exr_hdr.ExrError.InvalidWriterInput => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke_none_rle_zips_zip" {
+    let codecs: [exr_hdr.Compression; 4] = [.None, .Rle, .Zips, .Zip]
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let pb: exr_hdr.ExrPartBuilder = exr_hdr.ExrPartBuilder.new(8u32, 18u32, codecs[ci])?
+        let n: u64 = 144u64
+        if (ci & 1u64) == 0u64 {
+            let r: Vec<u16> = Vec.with_capacity<u16>(n)
+            let g: Vec<u16> = Vec.with_capacity<u16>(n)
+            let b: Vec<u16> = Vec.with_capacity<u16>(n)
+            let a: Vec<u16> = Vec.with_capacity<u16>(n)
+            let i: u64 = 0u64
+            while i < n {
+                r.push(exr_hdr.f32_to_f16((i % 8u64).to_f32() * 0.25f32))
+                g.push(exr_hdr.f32_to_f16((i / 8u64).to_f32() * 0.125f32))
+                b.push(exr_hdr.f32_to_f16(1.5f32))
+                a.push(exr_hdr.HALF_ONE.bits)
+                i += 1u64
+            }
+            pb.add_channel_f16("A", true, a.view_of())?
+            pb.add_channel_f16("B", false, b.view_of())?
+            pb.add_channel_f16("G", false, g.view_of())?
+            pb.add_channel_f16("R", false, r.view_of())?
+        } else {
+            let r: Vec<f32> = Vec.with_capacity<f32>(n)
+            let g: Vec<f32> = Vec.with_capacity<f32>(n)
+            let b: Vec<f32> = Vec.with_capacity<f32>(n)
+            let i: u64 = 0u64
+            while i < n {
+                r.push((i % 8u64).to_f32() * 0.5f32)
+                g.push((i / 8u64).to_f32() * 0.25f32)
+                b.push(2.0f32)
+                i += 1u64
+            }
+            pb.add_channel_f32("B", false, b.view_of())?
+            pb.add_channel_f32("G", false, g.view_of())?
+            pb.add_channel_f32("R", false, r.view_of())?
+        }
+        let wr: exr_hdr.ExrWriter = exr_hdr.ExrWriter.new()
+        wr.add_part(move pb)
+        let img: Vec<u8> = wr.finish()?
+        stream.push_u32_be(img.len().to_u32())
+        stream.push_bytes(img.view_of())
+        ci += 1u64
+    }
+
+    let cs: u64 = one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

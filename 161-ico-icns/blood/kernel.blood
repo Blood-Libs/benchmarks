@@ -1,0 +1,247 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+/// Reusable RGBA scratch capacity covering up to 128x128x4 (`65,536` bytes).
+const SCRATCH_BYTES: u64 = 65_536u64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_ico(
+    h0: u64,
+    blob: [u8],
+    mut scratch: [u8],
+) -> u64 fails { ico_icns.IconError } {
+    let dir: ico_icns.IconDirView = ico_icns.IconDirView.parse(blob)?
+    let h: u64 = mix(h0, dir.resource_type().to_raw().to_u64())
+    h = mix(h, dir.entry_count().to_u64())
+
+    let it: ico_icns.IconEntryIter = dir.entries()
+    loop {
+        let .Some(entry) = it.next() else { break }
+        let info: ico_icns.DecodedIconInfo = ico_icns.decode_entry_rgba_into(entry, mut scratch)?
+        h = mix(h, info.width.to_u64())
+        h = mix(h, info.height.to_u64())
+        h = mix(h, info.hotspot_x.to_u64())
+        h = mix(h, info.hotspot_y.to_u64())
+        h = mix(h, info.bytes_written)
+        h = fold_bytes(h, scratch[0u64..info.bytes_written])
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_icns(
+    h0: u64,
+    blob: [u8],
+    mut scratch: [u8],
+) -> u64 fails { ico_icns.IconError } {
+    let fam: ico_icns.IcnsFamilyView = ico_icns.IcnsFamilyView.parse(blob)?
+
+    // Count available non-mask icons (same predicate & chunk order as icns::IconFamily::available_icons).
+    let avail: u64 = 0u64
+    let c1: ico_icns.IcnsChunkIter = fam.chunks()
+    loop {
+        let .Some(ch) = c1.next() else { break }
+        if ch.icon_type() is .Some(it) {
+            if !it.is_mask() && fam.has_icon(it) {
+                avail += 1u64
+            }
+        }
+    }
+    let h: u64 = mix(h0, avail)
+
+    let c2: ico_icns.IcnsChunkIter = fam.chunks()
+    loop {
+        let .Some(ch) = c2.next() else { break }
+        if ch.icon_type() is .Some(it) {
+            if !it.is_mask() && fam.has_icon(it) {
+                let info: ico_icns.DecodedIconInfo = fam.decode_icon_rgba_into(it, mut scratch)?
+                h = mix(h, it.ostype().raw.to_u64())
+                h = mix(h, info.width.to_u64())
+                h = mix(h, info.height.to_u64())
+                h = mix(h, info.bytes_written)
+                h = fold_bytes(h, scratch[0u64..info.bytes_written])
+            }
+        }
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn one_call_inner(
+    data: [u8],
+    mut scratch: [u8],
+) -> u64 fails { ico_icns.IconError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    let ico_count: u64 = 0u64
+    let icns_count: u64 = 0u64
+
+    while pos < n {
+        if n - pos < 5u64 {
+            fail ico_icns.IconError.Truncated { needed: 5u64, available: n - pos }
+        }
+        let kind: u8 = data[pos]
+        let blen: u64 = std.bytes.load_u32_be(data, pos + 1u64).to_u64()
+        pos += 5u64
+        if blen == 0u64 || blen > n - pos {
+            fail ico_icns.IconError.Truncated { needed: blen, available: n - pos }
+        }
+        let blob: [u8] = data[pos..pos + blen]
+        pos += blen
+
+        h = mix(h, kind.to_u64())
+        h = mix(h, blen)
+        if kind == 0u8 {
+            h = fold_ico(h, blob, mut scratch)?
+            ico_count += 1u64
+        } else if kind == 1u8 {
+            h = fold_icns(h, blob, mut scratch)?
+            icns_count += 1u64
+        } else {
+            fail ico_icns.IconError.InvalidIcnsMagic
+        }
+    }
+
+    let total: u64 = ico_count + icns_count
+    if total == 0u64 {
+        fail ico_icns.IconError.Truncated { needed: 5u64, available: 0u64 }
+    }
+    h = mix(h, ico_count)
+    h = mix(h, icns_count)
+    h = mix(h, total)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+/// Zero-allocation full-stream decode & FNV-1a fold using a caller-supplied scratch buffer.
+pub fn one_call_with_scratch(data: [u8], mut scratch: [u8]) -> u64 {
+    one_call_inner(data, mut scratch) catch {
+        ico_icns.IconError.Truncated { .. }
+        | ico_icns.IconError.IntegerOverflow
+        | ico_icns.IconError.BufferTooSmall { .. }
+        | ico_icns.IconError.InvalidDimensions { .. }
+        | ico_icns.IconError.InvalidIcoReserved { .. }
+        | ico_icns.IconError.InvalidResourceType { .. }
+        | ico_icns.IconError.InvalidEntryReserved { .. }
+        | ico_icns.IconError.EntryOutOfBounds { .. }
+        | ico_icns.IconError.EntryDataOutOfBounds { .. }
+        | ico_icns.IconError.InvalidBmpHeaderSize { .. }
+        | ico_icns.IconError.InvalidBmpHeight { .. }
+        | ico_icns.IconError.UnsupportedBmpDepth { .. }
+        | ico_icns.IconError.UnsupportedBmpCompression { .. }
+        | ico_icns.IconError.PaletteIndexOutOfBounds { .. }
+        | ico_icns.IconError.PngPayloadRequiresExternalDecoder
+        | ico_icns.IconError.DimensionMismatch { .. }
+        | ico_icns.IconError.InvalidIcnsMagic
+        | ico_icns.IconError.InvalidIcnsLength { .. }
+        | ico_icns.IconError.InvalidChunkLength { .. }
+        | ico_icns.IconError.InvalidTocLength { .. }
+        | ico_icns.IconError.UnsupportedOsType { .. }
+        | ico_icns.IconError.MissingMaskChunk { .. }
+        | ico_icns.IconError.InvalidMaskLength { .. }
+        | ico_icns.IconError.InvalidRleData { .. }
+        | ico_icns.IconError.InvalidPayloadLength { .. }
+        | ico_icns.IconError.EncodedPayloadRequiresExternalDecoder
+        | ico_icns.IconError.InvalidWriterInput => REJECTED,
+    }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let scratch: Vec<u8> = Vec.filled(SCRATCH_BYTES, 0u8)
+    let dst: [u8] = scratch.view_of_mut()
+    one_call_with_scratch(data, mut dst)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    // Allocate reusable 64 KiB scratch buffer once across all iterations (0 allocs per iter).
+    let scratch: Vec<u8> = Vec.filled(SCRATCH_BYTES, 0u8)
+    let dst: [u8] = scratch.view_of_mut()
+
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call_with_scratch(data, mut dst)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8], mut scratch: [u8]) -> u64 {
+    one_call_with_scratch(data, mut scratch)
+}
+
+test "bench_kernel_smoke_zero_alloc_ico_cur_and_icns" {
+    // 1. Build a 16x16 ICO (32bpp + 24bpp) and a 16x16 CUR with hotspot (5, 7)
+    let rgba16: Vec<u8> = Vec.with_capacity<u8>(1024u64)
+    let i: u64 = 0u64
+    while i < 256u64 {
+        rgba16.push(((i * 7u64) & 0xFFu64).to_u8())
+        rgba16.push(((i * 13u64) & 0xFFu64).to_u8())
+        rgba16.push(((i * 29u64) & 0xFFu64).to_u8())
+        rgba16.push(if (i % 5u64) == 0u64 { 0u8 } else { 255u8 })
+        i += 1u64
+    }
+    let iw: ico_icns.IconDirWriter = ico_icns.IconDirWriter.new(.Icon)
+    iw.add_bmp_32(16u32, 16u32, rgba16.view_of())?
+    iw.add_bmp_24(16u32, 16u32, rgba16.view_of())?
+    let ico_raw: Vec<u8> = iw.finish()?
+
+    let cw: ico_icns.IconDirWriter = ico_icns.IconDirWriter.new(.Cursor)
+    cw.add_cursor_bmp_32(16u32, 16u32, rgba16.view_of(), 5u16, 7u16)?
+    let cur_raw: Vec<u8> = cw.finish()?
+
+    // 2. Build an ICNS with TOC, is32+s8mk (16x16 RLE24), and ic04 (16x16 ARGB)
+    let mw: ico_icns.IcnsWriter = ico_icns.IcnsWriter.new()
+    mw.set_write_toc(true)
+    mw.add_rle24_with_mask(.Rgb24_16x16, rgba16.view_of())?
+    mw.add_argb(.Rgba32_16x16Argb, rgba16.view_of())?
+    let icns_raw: Vec<u8> = mw.finish()?
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_byte(0u8)
+    stream.push_u32_be(ico_raw.len().to_u32())
+    stream.push_bytes(ico_raw.view_of())
+    stream.push_byte(0u8)
+    stream.push_u32_be(cur_raw.len().to_u32())
+    stream.push_bytes(cur_raw.view_of())
+    stream.push_byte(1u8)
+    stream.push_u32_be(icns_raw.len().to_u32())
+    stream.push_bytes(icns_raw.view_of())
+
+    let scratch: Vec<u8> = Vec.filled(SCRATCH_BYTES, 0u8)
+    let dst: [u8] = scratch.view_of_mut()
+    let cs: u64 = zero_alloc_one_call(stream.view_of(), mut dst)
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

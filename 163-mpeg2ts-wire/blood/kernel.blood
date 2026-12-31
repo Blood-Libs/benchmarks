@@ -1,0 +1,467 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_descriptors(h0: u64, desc_bytes: [u8]) -> u64 fails { mpeg2ts_wire.TsError } {
+    let h: u64 = h0
+    let it: mpeg2ts_wire.DescriptorIter = mpeg2ts_wire.DescriptorIter.new(desc_bytes)
+    let count: u64 = 0u64
+    loop {
+        let .Some(d) = it.next()? else { break }
+        if d.tag == mpeg2ts_wire.DESC_TAG_MAXIMUM_BITRATE {
+            let br: mpeg2ts_wire.MaxBitrateDescriptorView = d.as_max_bitrate()?
+            h = mix(h, 14u64)
+            h = mix(h, br.maximum_bitrate.to_u64())
+            h = mix(h, br.bits_per_second())
+        } else if d.tag == mpeg2ts_wire.DESC_TAG_AVC_VIDEO {
+            let avc: mpeg2ts_wire.AvcVideoDescriptorView = d.as_avc_video()?
+            h = mix(h, 40u64)
+            h = mix(h, avc.profile_idc.to_u64())
+            h = mix(h, avc.level_idc.to_u64())
+            h = mix(h, if avc.avc_still_present { 1u64 } else { 0u64 })
+        } else if d.tag == mpeg2ts_wire.DESC_TAG_ISO_639_LANGUAGE {
+            h = mix(h, 10u64)
+            let lit: mpeg2ts_wire.Iso639LanguageIter = d.as_iso639_languages()?
+            loop {
+                let .Some(lang) = lit.next()? else { break }
+                h = fold_bytes(h, lang.code)
+                h = mix(h, lang.audio_type.to_u64())
+            }
+        } else {
+            h = mix(h, d.tag.to_u64())
+            h = mix(h, d.payload.len())
+            h = fold_bytes(h, d.payload)
+        }
+        count += 1u64
+    }
+    mix(h, count)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { mpeg2ts_wire.TsError } {
+    let n: u64 = data.len()
+    if n < mpeg2ts_wire.TS_PACKET_SIZE || (n % mpeg2ts_wire.TS_PACKET_SIZE) != 0u64 {
+        fail mpeg2ts_wire.TsError.Truncated { needed: mpeg2ts_wire.TS_PACKET_SIZE, available: n }
+    }
+    let expected_pkts: u64 = n / mpeg2ts_wire.TS_PACKET_SIZE
+
+    let h: u64 = FNV_OFFSET
+    let pkt_count: u64 = 0u64
+    let pat_programs: u64 = 0u64
+    let pmt_streams: u64 = 0u64
+    let pcr_count: u64 = 0u64
+    let pes_packets: u64 = 0u64
+    let pts_count: u64 = 0u64
+    let dts_count: u64 = 0u64
+    let null_packets: u64 = 0u64
+    let es_bytes: u64 = 0u64
+    let continuity_errors: u64 = 0u64
+
+    // Fixed stack tables (0 heap allocations) for PAT/PMT dedup & elementary stream state.
+    let pat_version: i16 = -1i16
+    let pmt_pids: [u16; 8] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16]
+    let pmt_vers: [i16; 8] = [-1i16, -1i16, -1i16, -1i16, -1i16, -1i16, -1i16, -1i16]
+    let pmt_count: u64 = 0u64
+
+    let es_pids: [u16; 16] = [
+        0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+        0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+    ]
+    let es_last_cc: [i16; 16] = [
+        -1i16, -1i16, -1i16, -1i16, -1i16, -1i16, -1i16, -1i16,
+        -1i16, -1i16, -1i16, -1i16, -1i16, -1i16, -1i16, -1i16,
+    ]
+    let es_started: [bool; 16] = [
+        false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false,
+    ]
+    let es_count: u64 = 0u64
+
+    let it: mpeg2ts_wire.TsStreamIter = mpeg2ts_wire.TsStreamIter.new(data)
+    loop {
+        let .Some(pk) = it.next()? else { break }
+        if pk.tei || pk.is_scrambled() {
+            continue
+        }
+
+        // 1. Fold TS packet header + Adaptation Field
+        pkt_count += 1u64
+        h = mix(h, pk.pid.to_u64())
+        h = mix(h, if pk.pusi { 1u64 } else { 0u64 })
+        h = mix(h, if pk.transport_priority { 1u64 } else { 0u64 })
+        h = mix(h, pk.continuity_counter.to_u64())
+        h = mix(h, pk.afc.to_u64())
+
+        if pk.adaptation_field()? is .Some(af) {
+            h = mix(h, 1u64)
+            h = mix(h, if af.discontinuity_indicator { 1u64 } else { 0u64 })
+            h = mix(h, if af.random_access_indicator { 1u64 } else { 0u64 })
+            h = mix(h, if af.elementary_stream_priority_indicator { 1u64 } else { 0u64 })
+            if af.pcr is .Some(pcr) {
+                h = mix(h, 1u64)
+                h = mix(h, pcr.base)
+                h = mix(h, pcr.extension.to_u64())
+                h = mix(h, pcr.to_ticks_27mhz())
+                pcr_count += 1u64
+            } else {
+                h = mix(h, 0u64)
+            }
+            if af.opcr is .Some(opcr) {
+                h = mix(h, 1u64)
+                h = mix(h, opcr.base)
+                h = mix(h, opcr.extension.to_u64())
+            } else {
+                h = mix(h, 0u64)
+            }
+            if af.splice_countdown is .Some(sc) {
+                h = mix(h, 1u64)
+                h = mix(h, sc.to_u64())
+            } else {
+                h = mix(h, 0u64)
+            }
+            if af.transport_private_data is .Some(pd) {
+                h = mix(h, 1u64)
+                h = mix(h, pd.len())
+                h = fold_bytes(h, pd)
+            } else {
+                h = mix(h, 0u64)
+            }
+        } else {
+            h = mix(h, 0u64)
+        }
+
+        // 2. Dispatch by PID: PAT -> PMT -> Elementary Stream -> Null
+        if pk.pid == mpeg2ts_wire.PID_PAT && pk.pusi {
+            if pk.payload()? is .Some(pay) {
+                let pat: mpeg2ts_wire.PatSectionView = mpeg2ts_wire.PatSectionView.parse_from_ts_payload(pay, true)?
+                if pat.version_number.to_i16() != pat_version {
+                    pat_version = pat.version_number.to_i16()
+                    let pe: mpeg2ts_wire.PatEntryIter = pat.entries()
+                    loop {
+                        let .Some(ent) = pe.next() else { break }
+                        if ent.is_network_pid() {
+                            h = mix(h, 0x1002u64)
+                            h = mix(h, ent.pid.to_u64())
+                        } else {
+                            h = mix(h, 0x1001u64)
+                            h = mix(h, ent.program_number.to_u64())
+                            h = mix(h, ent.pid.to_u64())
+                            pat_programs += 1u64
+                            // Register or reset PMT PID slot
+                            let found_idx: u64 = pmt_count
+                            let mi: u64 = 0u64
+                            while mi < pmt_count {
+                                if pmt_pids[mi] == ent.pid {
+                                    found_idx = mi
+                                    break
+                                }
+                                mi += 1u64
+                            }
+                            if found_idx == pmt_count && pmt_count < 8u64 {
+                                pmt_pids[pmt_count] = ent.pid
+                                pmt_vers[pmt_count] = -1i16
+                                pmt_count += 1u64
+                            } else if found_idx < 8u64 {
+                                pmt_vers[found_idx] = -1i16
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Check if this PID is a registered PMT PID
+            let pmt_idx: u64 = pmt_count
+            let mi: u64 = 0u64
+            while mi < pmt_count {
+                if pmt_pids[mi] == pk.pid {
+                    pmt_idx = mi
+                    break
+                }
+                mi += 1u64
+            }
+
+            if pmt_idx < pmt_count {
+                if pk.pusi {
+                    if pk.payload()? is .Some(pay) {
+                        let pmt: mpeg2ts_wire.PmtSectionView = mpeg2ts_wire.PmtSectionView.parse_from_ts_payload(pay, true)?
+                        if pmt.version_number.to_i16() != pmt_vers[pmt_idx] {
+                            pmt_vers[pmt_idx] = pmt.version_number.to_i16()
+                            let sit: mpeg2ts_wire.PmtStreamIter = pmt.streams()
+                            loop {
+                                let .Some(st) = sit.next()? else { break }
+                                h = mix(h, 0x2001u64)
+                                h = mix(h, pk.pid.to_u64())
+                                h = mix(h, pmt.pcr_pid.to_u64())
+                                h = mix(h, st.stream_type.to_u64())
+                                h = mix(h, st.elementary_pid.to_u64())
+                                h = fold_descriptors(h, pmt.program_info_bytes)?
+                                h = fold_descriptors(h, st.es_info_bytes)?
+                                pmt_streams += 1u64
+
+                                // Register or reset elementary stream slot
+                                let e_found: u64 = es_count
+                                let ei: u64 = 0u64
+                                while ei < es_count {
+                                    if es_pids[ei] == st.elementary_pid {
+                                        e_found = ei
+                                        break
+                                    }
+                                    ei += 1u64
+                                }
+                                if e_found == es_count && es_count < 16u64 {
+                                    es_pids[es_count] = st.elementary_pid
+                                    es_last_cc[es_count] = -1i16
+                                    es_started[es_count] = false
+                                    es_count += 1u64
+                                } else if e_found < 16u64 {
+                                    es_last_cc[e_found] = -1i16
+                                    es_started[e_found] = false
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Check if this PID is a registered Elementary Stream PID
+                let es_idx: u64 = es_count
+                let ei: u64 = 0u64
+                while ei < es_count {
+                    if es_pids[ei] == pk.pid {
+                        es_idx = ei
+                        break
+                    }
+                    ei += 1u64
+                }
+
+                if es_idx < es_count {
+                    let prev_cc: i16 = es_last_cc[es_idx]
+                    if prev_cc >= 0i16 {
+                        let prev_u8: u8 = prev_cc.to_u8()
+                        let cc_ok: bool = if pk.has_payload() {
+                            ((prev_u8 + 1u8) & 0x0Fu8) == pk.continuity_counter
+                        } else {
+                            prev_u8 == pk.continuity_counter
+                        }
+                        if !cc_ok {
+                            continuity_errors += 1u64
+                        }
+                    }
+                    es_last_cc[es_idx] = pk.continuity_counter.to_i16()
+
+                    if pk.pusi {
+                        if !es_started[es_idx] {
+                            h = mix(h, 0x3001u64)
+                            h = mix(h, pk.pid.to_u64())
+                            es_started[es_idx] = true
+                        }
+                        if pk.payload()? is .Some(pay) {
+                            let ph: mpeg2ts_wire.PesHeaderView = mpeg2ts_wire.PesHeaderView.parse(pay)?
+                            pes_packets += 1u64
+                            h = mix(h, 0x3002u64)
+                            h = mix(h, pk.pid.to_u64())
+                            h = mix(h, ph.pes_packet_length.to_u64())
+                            if ph.has_optional_header {
+                                h = mix(h, 1u64)
+                                h = mix(h, if ph.priority { 1u64 } else { 0u64 })
+                                h = mix(h, if ph.data_alignment { 1u64 } else { 0u64 })
+                                h = mix(h, if ph.original_or_copy { 1u64 } else { 0u64 })
+                                if ph.pts is .Some(pts) {
+                                    if ph.dts is .Some(dts) {
+                                        h = mix(h, 3u64)
+                                        h = mix(h, pts)
+                                        h = mix(h, dts)
+                                        pts_count += 1u64
+                                        dts_count += 1u64
+                                    } else {
+                                        h = mix(h, 2u64)
+                                        h = mix(h, pts)
+                                        pts_count += 1u64
+                                    }
+                                } else {
+                                    h = mix(h, 0u64)
+                                }
+                                if ph.escr is .Some(escr) {
+                                    h = mix(h, 1u64)
+                                    h = mix(h, escr.base)
+                                    h = mix(h, escr.extension.to_u64())
+                                } else {
+                                    h = mix(h, 0u64)
+                                }
+                                if ph.es_rate is .Some(rate) {
+                                    h = mix(h, 1u64)
+                                    h = mix(h, rate.to_u64())
+                                } else {
+                                    h = mix(h, 0u64)
+                                }
+                                h = mix(h, ph.payload.len())
+                                h = fold_bytes(h, ph.payload)
+                                es_bytes += ph.payload.len()
+                            } else {
+                                h = mix(h, 2u64)
+                                h = mix(h, ph.payload.len())
+                                h = fold_bytes(h, ph.payload)
+                                es_bytes += ph.payload.len()
+                            }
+                        }
+                    } else if es_started[es_idx] {
+                        if pk.payload()? is .Some(pay) {
+                            if pay.len() > 0u64 {
+                                h = mix(h, 0x3003u64)
+                                h = mix(h, pk.pid.to_u64())
+                                h = mix(h, pay.len())
+                                h = fold_bytes(h, pay)
+                                es_bytes += pay.len()
+                            }
+                        }
+                    }
+                } else if pk.is_null() {
+                    null_packets += 1u64
+                }
+            }
+        }
+    }
+
+    if pkt_count != expected_pkts
+        || pat_programs == 0u64
+        || pmt_streams == 0u64
+        || pes_packets == 0u64
+        || continuity_errors != 0u64
+    {
+        fail mpeg2ts_wire.TsError.InvalidWriterInput
+    }
+
+    h = mix(h, pkt_count)
+    h = mix(h, pat_programs)
+    h = mix(h, pmt_streams)
+    h = mix(h, pcr_count)
+    h = mix(h, pes_packets)
+    h = mix(h, pts_count)
+    h = mix(h, dts_count)
+    h = mix(h, null_packets)
+    h = mix(h, es_bytes)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        mpeg2ts_wire.TsError.Truncated { .. }
+        | mpeg2ts_wire.TsError.InvalidSyncByte { .. }
+        | mpeg2ts_wire.TsError.ReservedAdaptationControl
+        | mpeg2ts_wire.TsError.InvalidAdaptationLength { .. }
+        | mpeg2ts_wire.TsError.AdaptationFieldTruncated { .. }
+        | mpeg2ts_wire.TsError.AdaptationExtensionTruncated { .. }
+        | mpeg2ts_wire.TsError.InvalidPointerField { .. }
+        | mpeg2ts_wire.TsError.InvalidSectionLength { .. }
+        | mpeg2ts_wire.TsError.UnexpectedTableId { .. }
+        | mpeg2ts_wire.TsError.MissingSectionSyntaxIndicator { .. }
+        | mpeg2ts_wire.TsError.InvalidCrc32 { .. }
+        | mpeg2ts_wire.TsError.InvalidPatLength { .. }
+        | mpeg2ts_wire.TsError.InvalidPmtLayout { .. }
+        | mpeg2ts_wire.TsError.InvalidSiLayout { .. }
+        | mpeg2ts_wire.TsError.InvalidDescriptor { .. }
+        | mpeg2ts_wire.TsError.InvalidPesStartCode { .. }
+        | mpeg2ts_wire.TsError.InvalidPesMarkerBits { .. }
+        | mpeg2ts_wire.TsError.InvalidPtsDtsFlags
+        | mpeg2ts_wire.TsError.InvalidTimestampBits { .. }
+        | mpeg2ts_wire.TsError.InvalidPesHeaderLength { .. }
+        | mpeg2ts_wire.TsError.InvalidPesFieldMarker { .. }
+        | mpeg2ts_wire.TsError.InvalidPid { .. }
+        | mpeg2ts_wire.TsError.ValueOutOfRange
+        | mpeg2ts_wire.TsError.ReassemblyError { .. }
+        | mpeg2ts_wire.TsError.InvalidWriterInput => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_mpeg2ts" {
+    let w: mpeg2ts_wire.TsWriter = mpeg2ts_wire.TsWriter.new()
+    let pat_e: [mpeg2ts_wire.PatEntry; 2] = [
+        mpeg2ts_wire.PatEntry { program_number: 0u16, pid: mpeg2ts_wire.PID_NIT },
+        mpeg2ts_wire.PatEntry { program_number: 1u16, pid: 0x0100u16 },
+    ]
+    w.write_pat(1u16, 1u8, pat_e, 0u32)?
+
+    let br_desc: [u8; 5] = [mpeg2ts_wire.DESC_TAG_MAXIMUM_BITRATE, 3u8, 0xC0u8, 0x61u8, 0xA8u8]
+    let avc_desc: [u8; 6] = [mpeg2ts_wire.DESC_TAG_AVC_VIDEO, 4u8, 100u8, 0u8, 41u8, 0x3Fu8]
+    let lang_desc: [u8; 6] = [mpeg2ts_wire.DESC_TAG_ISO_639_LANGUAGE, 4u8, 0x65u8, 0x6Eu8, 0x67u8, 0u8]
+    let streams: [mpeg2ts_wire.PmtStreamSpec; 2] = [
+        mpeg2ts_wire.PmtStreamSpec { stream_type: mpeg2ts_wire.STREAM_TYPE_H264, elementary_pid: 0x0101u16, es_descriptors: avc_desc },
+        mpeg2ts_wire.PmtStreamSpec { stream_type: mpeg2ts_wire.STREAM_TYPE_AAC_ADTS, elementary_pid: 0x0102u16, es_descriptors: lang_desc },
+    ]
+    w.write_pmt(0x0100u16, 1u16, 1u8, 0x0101u16, br_desc, streams, 0u32)?
+
+    let af: mpeg2ts_wire.AdaptationFieldSpec = mpeg2ts_wire.AdaptationFieldSpec.with_pcr(
+        mpeg2ts_wire.ClockRef.new(90_000u64, 100u16)?, true,
+    )
+    af.opcr = .Some(mpeg2ts_wire.ClockRef.new(89_000u64, 50u16)?)
+    af.splice_countdown = .Some(10u8)
+    af.has_private_data = true
+    af.transport_private_data = [0x42u8, 0x4Cu8, 0x44u8, 0x01u8]
+
+    let vpes: mpeg2ts_wire.PesHeaderSpec = mpeg2ts_wire.PesHeaderSpec.new(0xE0u8, .Some(93_600u64), .Some(90_000u64))
+    vpes.escr = .Some(mpeg2ts_wire.ClockRef.new(89_500u64, 25u16)?)
+    vpes.es_rate = .Some(20_000u32)
+
+    let vpay: Vec<u8> = Vec.with_capacity<u8>(400u64)
+    let i: u64 = 0u64
+    while i < 400u64 {
+        vpay.push(((i * 11u64 + 3u64) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    w.write_pes_packet(0x0101u16, vpes, .Some(af), vpay.view_of(), 0u32)?
+
+    let apes: mpeg2ts_wire.PesHeaderSpec = mpeg2ts_wire.PesHeaderSpec.new(0xC0u8, .Some(90_000u64), .None)
+    apes.auto_length = true
+    w.write_pes_packet(0x0102u16, apes, .None, [0xFFu8, 0xF1u8, 0x50u8, 0x80u8, 0x01u8, 0x02u8], 0u32)?
+    w.write_adaptation_only(0x0101u16, mpeg2ts_wire.AdaptationFieldSpec.with_pcr(mpeg2ts_wire.ClockRef.new(95_000u64, 0u16)?, false), 0u32)?
+    w.write_null_packet(0u32)
+
+    let stream: Vec<u8> = w.finish()
+    let cs: u64 = zero_alloc_one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

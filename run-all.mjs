@@ -175,6 +175,11 @@ const ALL_SLUGS = [
   '157-rpm-package',
   '158-dxf-cad',
   '159-rtsp-wire',
+  '160-netlink-wire',
+  '161-ico-icns',
+  '162-exr-hdr',
+  '163-mpeg2ts-wire',
+  '164-radius-wire',
 ];
 
 const P = 0x100000001b3n;

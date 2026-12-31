@@ -1,0 +1,27 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official upstream Rust RADIUS crate (`moznion/radius-rs`, MIT, 141K+ downloads).
+# Note: `radius 0.4.0` unconditionally depends on `tokio = { version = "1.35.1", features = ["full"] }`
+# and `rand = "0.8.5"` (`getrandom`), so it benchmarks cleanly on Linux x86_64 native but cannot
+# compile to freestanding `wasm32-unknown-unknown` (documented in WORKLOAD.md).
+# Default feature `md5` uses pure-Rust `md5 0.7.0` (no system OpenSSL needed).
+radius = "0.4.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

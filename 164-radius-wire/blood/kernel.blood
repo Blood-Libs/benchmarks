@@ -1,0 +1,273 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+priv const SHARED_SECRET: [u8; 30] = [
+    0x62u8, 0x6cu8, 0x6fu8, 0x6fu8, 0x64u8, 0x2du8, 0x72u8, 0x61u8,
+    0x64u8, 0x69u8, 0x75u8, 0x73u8, 0x2du8, 0x62u8, 0x65u8, 0x6eu8,
+    0x63u8, 0x68u8, 0x2du8, 0x73u8, 0x65u8, 0x63u8, 0x72u8, 0x65u8,
+    0x74u8, 0x2du8, 0x32u8, 0x30u8, 0x32u8, 0x36u8,
+] // "blood-radius-bench-secret-2026"
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_vsa(h0: u64, vsa: radius_wire.VsaView) -> u64 fails { radius_wire.RadiusError } {
+    let h: u64 = mix(h0, vsa.vendor_id.to_u64())
+    let vit: radius_wire.VsaIter = vsa.sub_attrs()
+    let sub_cnt: u64 = 0u64
+    loop {
+        let .Some(sv) = vit.next()? else { break }
+        h = mix(h, sv.vendor_type.to_u64())
+        h = mix(h, sv.value.len())
+        h = fold_bytes(h, sv.value)
+        sub_cnt += 1u64
+    }
+    mix(h, sub_cnt)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { radius_wire.RadiusError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    let has_last_req: bool = false
+    let last_req_auth: [u8; 16] = [0u8; 16]
+    let pw_buf: [u8; 128] = [0u8; 128]
+
+    let c_req: u64 = 0u64
+    let c_acc: u64 = 0u64
+    let c_acct: u64 = 0u64
+    let c_coa: u64 = 0u64
+
+    while pos < n {
+        if n - pos < 2u64 {
+            fail radius_wire.RadiusError.Truncated { needed: 2u64, available: n - pos }
+        }
+        let plen: u64 = std.bytes.load_u16_be(data, pos).to_u64()
+        pos += 2u64
+        if plen < 20u64 || plen > 4096u64 || plen > n - pos {
+            fail radius_wire.RadiusError.Truncated { needed: plen, available: n - pos }
+        }
+        let pkt_bytes: [u8] = data[pos..pos + plen]
+        pos += plen
+
+        let view: radius_wire.PacketView = radius_wire.PacketView.parse(pkt_bytes)?
+        if view.length.to_u64() != plen {
+            fail radius_wire.RadiusError.InvalidAuthenticator
+        }
+
+        let code_u8: u8 = view.code.to_u8()
+        h = mix(h, plen)
+        h = mix(h, code_u8.to_u64())
+        h = mix(h, view.identifier.to_u64())
+        h = fold_bytes(h, view.authenticator)
+
+        match view.code {
+            .AccessRequest => {
+                view.verify_request_authenticator(SHARED_SECRET)?
+                last_req_auth = view.authenticator
+                has_last_req = true
+                h = mix(h, 1u64)
+                c_req += 1u64
+            },
+            .AccessAccept => {
+                if !has_last_req {
+                    fail radius_wire.RadiusError.InvalidAuthenticator
+                }
+                view.verify_response_authenticator(last_req_auth, SHARED_SECRET)?
+                h = mix(h, 2u64)
+                c_acc += 1u64
+            },
+            .AccountingRequest => {
+                view.verify_request_authenticator(SHARED_SECRET)?
+                h = mix(h, 4u64)
+                c_acct += 1u64
+            },
+            .CoARequest => {
+                view.verify_request_authenticator(SHARED_SECRET)?
+                h = mix(h, 43u64)
+                c_coa += 1u64
+            },
+            _ => fail radius_wire.RadiusError.UnsupportedCode { code: code_u8 },
+        }
+
+        let it: radius_wire.AvpIter = view.avps()
+        let avp_count: u64 = 0u64
+        loop {
+            let .Some(avp) = it.next() else { break }
+            let atype: u8 = avp.attr_type
+            h = mix(h, atype.to_u64())
+
+            match atype {
+                1u8 | 11u8 | 18u8 | 22u8 | 30u8 | 31u8 | 32u8 | 44u8 | 50u8 | 77u8 | 87u8 | 88u8 => {
+                    let sb: [u8] = avp.as_utf8_bytes()?
+                    h = mix(h, sb.len())
+                    h = fold_bytes(h, sb)
+                },
+                2u8 => {
+                    let plen_pw: u64 = radius_wire.decrypt_user_password_into(
+                        avp.value,
+                        SHARED_SECRET,
+                        view.authenticator,
+                        mut pw_buf,
+                    )?
+                    h = mix(h, plen_pw)
+                    h = fold_bytes(h, pw_buf[0u64..plen_pw])
+                },
+                4u8 | 8u8 | 9u8 => {
+                    let ip: radius_wire.Ipv4Addr = avp.as_ipv4()?
+                    h = fold_bytes(h, ip.octets)
+                },
+                5u8 | 6u8 | 7u8 | 12u8 | 27u8 | 28u8
+                | 40u8 | 41u8 | 42u8 | 43u8 | 45u8 | 46u8 | 47u8 | 48u8 | 49u8
+                | 52u8 | 53u8 | 55u8 | 61u8 | 85u8 => {
+                    let v: u32 = avp.as_u32()?
+                    h = mix(h, v.to_u64())
+                },
+                24u8 | 25u8 | 80u8 => {
+                    h = mix(h, avp.value.len())
+                    h = fold_bytes(h, avp.value)
+                },
+                26u8 => {
+                    let vsa: radius_wire.VsaView = avp.as_vsa()?
+                    h = fold_vsa(h, vsa)?
+                },
+                _ => fail radius_wire.RadiusError.UnsupportedCode { code: atype },
+            }
+            avp_count += 1u64
+        }
+        h = mix(h, avp_count)
+    }
+
+    let total: u64 = c_req + c_acc + c_acct + c_coa
+    if total == 0u64 {
+        fail radius_wire.RadiusError.Truncated { needed: 2u64, available: 0u64 }
+    }
+    h = mix(h, c_req)
+    h = mix(h, c_acc)
+    h = mix(h, c_acct)
+    h = mix(h, c_coa)
+    h = mix(h, total)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        radius_wire.RadiusError.Truncated { .. }
+        | radius_wire.RadiusError.PacketTooShort { .. }
+        | radius_wire.RadiusError.PacketTooLong { .. }
+        | radius_wire.RadiusError.InvalidAttributeLength { .. }
+        | radius_wire.RadiusError.InvalidVsaLength { .. }
+        | radius_wire.RadiusError.InvalidValueLength { .. }
+        | radius_wire.RadiusError.InvalidUtf8 { .. }
+        | radius_wire.RadiusError.InvalidTag { .. }
+        | radius_wire.RadiusError.InvalidSaltMsb { .. }
+        | radius_wire.RadiusError.InvalidTunnelPasswordLength { .. }
+        | radius_wire.RadiusError.InvalidPrefixLength { .. }
+        | radius_wire.RadiusError.EmptySecret
+        | radius_wire.RadiusError.PasswordTooLong { .. }
+        | radius_wire.RadiusError.AttributeTooLarge { .. }
+        | radius_wire.RadiusError.PacketOverflow { .. }
+        | radius_wire.RadiusError.BufferTooSmall { .. }
+        | radius_wire.RadiusError.MissingMessageAuthenticator
+        | radius_wire.RadiusError.DuplicateMessageAuthenticator
+        | radius_wire.RadiusError.InvalidMessageAuthenticator
+        | radius_wire.RadiusError.InvalidAuthenticator
+        | radius_wire.RadiusError.UnsupportedCode { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_radius_session" {
+    let ra: [u8; 16] = [
+        0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x80u8,
+        0x90u8, 0xa0u8, 0xb0u8, 0xc0u8, 0xd0u8, 0xe0u8, 0xf0u8, 0x01u8,
+    ]
+    let w1: radius_wire.PacketWriter = radius_wire.PacketWriter.new(.AccessRequest, 1u8, ra)
+    w1.add_user_name("smoke@isp.net")?
+    w1.add_user_password("smoke-pass-1234567890", SHARED_SECRET)?
+    w1.add_nas_ip_address(radius_wire.Ipv4Addr.new(10u8, 0u8, 0u8, 1u8))?
+    w1.add_nas_port(1001u32)?
+    w1.reserve_message_authenticator()?
+    let p1: Vec<u8> = w1.finish_access_request(SHARED_SECRET)?
+
+    let w2: radius_wire.PacketWriter = radius_wire.PacketWriter.new(.AccessAccept, 1u8, [0u8; 16])
+    w2.add_service_type(radius_wire.SERVICE_TYPE_FRAMED_USER)?
+    w2.add_framed_ip_address(radius_wire.Ipv4Addr.new(100u8, 64u8, 0u8, 2u8))?
+    w2.add_reply_message("Welcome")?
+    w2.add_vsa_sub_attr(9u32, 1u8, "rate=100m")?
+    w2.add_session_timeout(3600u32)?
+    w2.reserve_message_authenticator()?
+    let p2: Vec<u8> = w2.finish_response(ra, SHARED_SECRET)?
+
+    let w3: radius_wire.PacketWriter = radius_wire.PacketWriter.new(.AccountingRequest, 2u8, [0u8; 16])
+    w3.add_user_name("smoke@isp.net")?
+    w3.add_acct_status_type(radius_wire.ACCT_STATUS_START)?
+    w3.add_acct_input_octets(1000u32)?
+    w3.add_acct_output_octets(2000u32)?
+    w3.add_acct_session_id("sess-1")?
+    w3.add_event_timestamp(1_735_689_600u32)?
+    let p3: Vec<u8> = w3.finish_accounting_request(SHARED_SECRET)?
+
+    let w4: radius_wire.PacketWriter = radius_wire.PacketWriter.new(.CoARequest, 3u8, [0u8; 16])
+    w4.add_user_name("smoke@isp.net")?
+    w4.add_vsa_sub_attr(14988u32, 8u8, "200M/200M")?
+    w4.add_session_timeout(7200u32)?
+    let p4: Vec<u8> = w4.finish_accounting_request(SHARED_SECRET)?
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_u16_be(p1.len().to_u16())
+    stream.push_bytes(p1.view_of())
+    stream.push_u16_be(p2.len().to_u16())
+    stream.push_bytes(p2.view_of())
+    stream.push_u16_be(p3.len().to_u16())
+    stream.push_bytes(p3.view_of())
+    stream.push_u16_be(p4.len().to_u16())
+    stream.push_bytes(p4.view_of())
+
+    let cs: u64 = zero_alloc_one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

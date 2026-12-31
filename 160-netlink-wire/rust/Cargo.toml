@@ -1,0 +1,25 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official rust-netlink/netlink-packet-core 1.0.0 (MIT, 55.7M+ downloads, zero external deps).
+# Uses only pure Rust std in-memory slice/integer parsing — compiles cleanly to both
+# native x86_64 and freestanding wasm32-unknown-unknown with 0 host imports.
+netlink-packet-core = "1.0.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

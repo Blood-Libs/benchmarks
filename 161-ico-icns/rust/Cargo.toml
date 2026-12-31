@@ -1,0 +1,25 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Windows ICO/CUR parser & decoder (mdsteele/rust-ico, MIT; pure Rust deps byteorder + png/miniz_oxide, 0 host imports on wasm32).
+ico = { version = "0.6.0", default-features = false }
+# macOS ICNS parser & decoder (mdsteele/rust-icns, MIT; default-features = false depends ONLY on byteorder, 0 host imports on wasm32).
+icns = { version = "0.5.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
