@@ -132,6 +132,14 @@ const ALL_SLUGS = [
   '114-thrift-wire',
   '115-java-classfile',
   '116-bzip2',
+  '117-python-ast',
+  '118-shapefile-dbf',
+  '119-dicom-wire',
+  '120-ttf-opentype',
+  '121-amqp-wire',
+  '122-mysql-wire',
+  '123-bgp-mrt-wire',
+  '124-socks-proxy-wire',
 ];
 
 const P = 0x100000001b3n;

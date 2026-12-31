@@ -1,0 +1,27 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Pinned to 8.2.2 (edition 2024, nom 8, cookie-factory 0.3) with default-features = false:
+# amq-protocol 8.3+/9.x/10.x unconditionally depend on amq-protocol-tcp -> async-rs/reactor-trait,
+# whose sys/mod.rs only compiles on unix/windows (fails on freestanding wasm32-unknown-unknown).
+# 8.2.2 depends only on pure-Rust nom 8, cookie-factory, serde, url, and tcp-stream 0.30 (cfg-guarded),
+# targeting both native and freestanding wasm32-unknown-unknown with 0 host imports.
+amq-protocol = { version = "=8.2.2", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

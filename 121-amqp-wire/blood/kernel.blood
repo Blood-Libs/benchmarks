@@ -1,0 +1,411 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_str(h0: u64, s: str) -> u64 {
+    let b: [u8] = s
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bin(h0: u64, b: [u8]) -> u64 {
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bool(h0: u64, b: bool) -> u64 {
+    mix(h0, if b { 1u64 } else { 0u64 })
+}
+
+@overflow(wrap)
+priv fn fold_value(h0: u64, v: amqp_wire.AmqpValue) -> u64 {
+    match v {
+        .Boolean(b) => fold_bool(mix(h0, 116u64), b),
+        .ShortShortInt(x) => mix(mix(h0, 98u64), x.to_u8().to_u64()),
+        .ShortShortUInt(x) => mix(mix(h0, 66u64), x.to_u64()),
+        .ShortInt(x) => mix(mix(h0, 115u64), x.to_u16().to_u64()),
+        .ShortUInt(x) => mix(mix(h0, 117u64), x.to_u64()),
+        .LongInt(x) => mix(mix(h0, 73u64), x.to_u32().to_u64()),
+        .LongUInt(x) => mix(mix(h0, 105u64), x.to_u64()),
+        .LongLongInt(x) => mix(mix(h0, 108u64), x.to_u64()),
+        .Float(x) => mix(mix(h0, 102u64), std.f32.to_bits(x).to_u64()),
+        .Double(x) => mix(mix(h0, 100u64), std.f64.to_bits(x)),
+        .DecimalValue(d) => mix(mix(mix(h0, 68u64), d.scale.to_u64()), d.value.to_u64()),
+        .ShortString(s) => fold_str(mix(h0, 95u64), s),
+        .LongString(b) => fold_bin(mix(h0, 83u64), b.view_of()),
+        .FieldArray(arr) => {
+            let h: u64 = mix(mix(h0, 65u64), arr.items.len())
+            let i: u64 = 0u64
+            let n: u64 = arr.items.len()
+            while i < n {
+                h = fold_value(h, arr.items[i])
+                i += 1u64
+            }
+            h
+        },
+        .Timestamp(ts) => mix(mix(h0, 84u64), ts),
+        .FieldTable(tbl) => fold_table(mix(h0, 70u64), tbl),
+        .ByteArray(b) => fold_bin(mix(h0, 120u64), b.view_of()),
+        .Void => mix(h0, 86u64),
+    }
+}
+
+@overflow(wrap)
+priv fn fold_table(h0: u64, tbl: amqp_wire.FieldTable) -> u64 {
+    let n: u64 = tbl.entries.len()
+    let h: u64 = mix(h0, n)
+    let i: u64 = 0u64
+    while i < n {
+        h = fold_str(h, tbl.entries[i].key)
+        h = fold_value(h, tbl.entries[i].value)
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_str(h0: u64, o: Option<str>) -> u64 {
+    match o {
+        .Some(s) => fold_str(mix(h0, 1u64), s),
+        .None => mix(h0, 0u64),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_u8(h0: u64, o: Option<u8>) -> u64 {
+    match o {
+        .Some(v) => mix(mix(h0, 1u64), v.to_u64()),
+        .None => mix(h0, 0u64),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_u64(h0: u64, o: Option<u64>) -> u64 {
+    match o {
+        .Some(v) => mix(mix(h0, 1u64), v),
+        .None => mix(h0, 0u64),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_table(h0: u64, o: Option<amqp_wire.FieldTable>) -> u64 {
+    match o {
+        .Some(t) => fold_table(mix(h0, 1u64), t),
+        .None => mix(h0, 0u64),
+    }
+}
+
+@overflow(wrap)
+priv fn fold_properties(h0: u64, p: amqp_wire.BasicProperties) -> u64 {
+    let h: u64 = mix(h0, p.bitmask().to_u64())
+    h = fold_opt_str(h, p.content_type)
+    h = fold_opt_str(h, p.content_encoding)
+    h = fold_opt_table(h, p.headers)
+    h = fold_opt_u8(h, p.delivery_mode)
+    h = fold_opt_u8(h, p.priority)
+    h = fold_opt_str(h, p.correlation_id)
+    h = fold_opt_str(h, p.reply_to)
+    h = fold_opt_str(h, p.expiration)
+    h = fold_opt_str(h, p.message_id)
+    h = fold_opt_u64(h, p.timestamp)
+    h = fold_opt_str(h, p.kind)
+    h = fold_opt_str(h, p.user_id)
+    h = fold_opt_str(h, p.app_id)
+    fold_opt_str(h, p.cluster_id)
+}
+
+@overflow(wrap)
+priv fn fold_method(h0: u64, method: amqp_wire.AmqpMethod) -> u64 {
+    let h: u64 = mix(mix(h0, method.class_id().to_u64()), method.method_id().to_u64())
+    match method {
+        .Connection(cm) => match cm {
+            .Start(m) => {
+                h = mix(h, m.version_major.to_u64())
+                h = mix(h, m.version_minor.to_u64())
+                h = fold_table(h, m.server_properties)
+                h = fold_bin(h, m.mechanisms.view_of())
+                fold_bin(h, m.locales.view_of())
+            },
+            .StartOk(m) => {
+                h = fold_table(h, m.client_properties)
+                h = fold_str(h, m.mechanism)
+                h = fold_bin(h, m.response.view_of())
+                fold_str(h, m.locale)
+            },
+            .Secure(m) => fold_bin(h, m.challenge.view_of()),
+            .SecureOk(m) => fold_bin(h, m.response.view_of()),
+            .Tune(m) => mix(mix(mix(h, m.channel_max.to_u64()), m.frame_max.to_u64()), m.heartbeat.to_u64()),
+            .TuneOk(m) => mix(mix(mix(h, m.channel_max.to_u64()), m.frame_max.to_u64()), m.heartbeat.to_u64()),
+            .Open(m) => fold_str(h, m.virtual_host),
+            .OpenOk(_) => h,
+            .Close(m) => mix(mix(fold_str(mix(h, m.reply_code.to_u64()), m.reply_text), m.class_id.to_u64()), m.method_id.to_u64()),
+            .CloseOk => h,
+            .Blocked(m) => fold_str(h, m.reason),
+            .Unblocked => h,
+            .UpdateSecret(m) => fold_str(fold_bin(h, m.new_secret.view_of()), m.reason),
+            .UpdateSecretOk => h,
+        },
+        .Channel(ch) => match ch {
+            .Open(_) => h,
+            .OpenOk(_) => h,
+            .Flow(m) => fold_bool(h, m.active),
+            .FlowOk(m) => fold_bool(h, m.active),
+            .Close(m) => mix(mix(fold_str(mix(h, m.reply_code.to_u64()), m.reply_text), m.class_id.to_u64()), m.method_id.to_u64()),
+            .CloseOk => h,
+        },
+        .Access(ac) => match ac {
+            .Request(m) => {
+                h = fold_str(h, m.realm)
+                h = fold_bool(h, m.exclusive)
+                h = fold_bool(h, m.passive)
+                h = fold_bool(h, m.active)
+                h = fold_bool(h, m.write)
+                fold_bool(h, m.read)
+            },
+            .RequestOk(_) => h,
+        },
+        .Exchange(ex) => match ex {
+            .Declare(m) => {
+                h = fold_str(h, m.exchange)
+                h = fold_str(h, m.kind)
+                h = fold_bool(h, m.passive)
+                h = fold_bool(h, m.durable)
+                h = fold_bool(h, m.auto_delete)
+                h = fold_bool(h, m.internal)
+                h = fold_bool(h, m.nowait)
+                fold_table(h, m.arguments)
+            },
+            .DeclareOk => h,
+            .Delete(m) => fold_bool(fold_bool(fold_str(h, m.exchange), m.if_unused), m.nowait),
+            .DeleteOk => h,
+            .Bind(m) => {
+                h = fold_str(h, m.destination)
+                h = fold_str(h, m.source)
+                h = fold_str(h, m.routing_key)
+                h = fold_bool(h, m.nowait)
+                fold_table(h, m.arguments)
+            },
+            .BindOk => h,
+            .Unbind(m) => {
+                h = fold_str(h, m.destination)
+                h = fold_str(h, m.source)
+                h = fold_str(h, m.routing_key)
+                h = fold_bool(h, m.nowait)
+                fold_table(h, m.arguments)
+            },
+            .UnbindOk => h,
+        },
+        .Queue(q) => match q {
+            .Declare(m) => {
+                h = fold_str(h, m.queue)
+                h = fold_bool(h, m.passive)
+                h = fold_bool(h, m.durable)
+                h = fold_bool(h, m.exclusive)
+                h = fold_bool(h, m.auto_delete)
+                h = fold_bool(h, m.nowait)
+                fold_table(h, m.arguments)
+            },
+            .DeclareOk(m) => mix(mix(fold_str(h, m.queue), m.message_count.to_u64()), m.consumer_count.to_u64()),
+            .Bind(m) => {
+                h = fold_str(h, m.queue)
+                h = fold_str(h, m.exchange)
+                h = fold_str(h, m.routing_key)
+                h = fold_bool(h, m.nowait)
+                fold_table(h, m.arguments)
+            },
+            .BindOk => h,
+            .Purge(m) => fold_bool(fold_str(h, m.queue), m.nowait),
+            .PurgeOk(m) => mix(h, m.message_count.to_u64()),
+            .Delete(m) => fold_bool(fold_bool(fold_bool(fold_str(h, m.queue), m.if_unused), m.if_empty), m.nowait),
+            .DeleteOk(m) => mix(h, m.message_count.to_u64()),
+            .Unbind(m) => {
+                h = fold_str(h, m.queue)
+                h = fold_str(h, m.exchange)
+                h = fold_str(h, m.routing_key)
+                fold_table(h, m.arguments)
+            },
+            .UnbindOk => h,
+        },
+        .Basic(b) => match b {
+            .Qos(m) => fold_bool(mix(h, m.prefetch_count.to_u64()), m.global),
+            .QosOk => h,
+            .Consume(m) => {
+                h = fold_str(h, m.queue)
+                h = fold_str(h, m.consumer_tag)
+                h = fold_bool(h, m.no_local)
+                h = fold_bool(h, m.no_ack)
+                h = fold_bool(h, m.exclusive)
+                h = fold_bool(h, m.nowait)
+                fold_table(h, m.arguments)
+            },
+            .ConsumeOk(m) => fold_str(h, m.consumer_tag),
+            .Cancel(m) => fold_bool(fold_str(h, m.consumer_tag), m.nowait),
+            .CancelOk(m) => fold_str(h, m.consumer_tag),
+            .Publish(m) => fold_bool(fold_bool(fold_str(fold_str(h, m.exchange), m.routing_key), m.mandatory), m.immediate),
+            .Return(m) => fold_str(fold_str(fold_str(mix(h, m.reply_code.to_u64()), m.reply_text), m.exchange), m.routing_key),
+            .Deliver(m) => fold_str(fold_str(fold_bool(mix(fold_str(h, m.consumer_tag), m.delivery_tag), m.redelivered), m.exchange), m.routing_key),
+            .Get(m) => fold_bool(fold_str(h, m.queue), m.no_ack),
+            .GetOk(m) => mix(fold_str(fold_str(fold_bool(mix(h, m.delivery_tag), m.redelivered), m.exchange), m.routing_key), m.message_count.to_u64()),
+            .GetEmpty(_) => h,
+            .Ack(m) => fold_bool(mix(h, m.delivery_tag), m.multiple),
+            .Reject(m) => fold_bool(mix(h, m.delivery_tag), m.requeue),
+            .RecoverAsync(m) => fold_bool(h, m.requeue),
+            .Recover(m) => fold_bool(h, m.requeue),
+            .RecoverOk => h,
+            .Nack(m) => fold_bool(fold_bool(mix(h, m.delivery_tag), m.multiple), m.requeue),
+        },
+        .Confirm(cf) => match cf {
+            .Select(m) => fold_bool(h, m.nowait),
+            .SelectOk => h,
+        },
+        .Tx(_) => h,
+    }
+}
+
+@overflow(wrap)
+priv fn fold_frame(h0: u64, frame: amqp_wire.Frame, wire: [u8]) -> u64 {
+    let h: u64 = match frame {
+        .ProtocolHeader(v) => mix(mix(mix(mix(h0, 0u64), v.major.to_u64()), v.minor.to_u64()), v.revision.to_u64()),
+        .Method { channel, method } => fold_method(mix(mix(h0, 1u64), channel.to_u64()), method),
+        .Header { channel, header } => {
+            let h1: u64 = mix(mix(mix(mix(h0, 2u64), channel.to_u64()), header.class_id.to_u64()), header.body_size)
+            fold_properties(h1, header.properties)
+        },
+        .Body { channel, payload } => fold_bin(mix(mix(h0, 3u64), channel.to_u64()), payload.view_of()),
+        .Heartbeat { channel } => mix(mix(h0, 8u64), channel.to_u64()),
+    }
+    fold_bytes(mix(h, wire.len()), wire)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { amqp_wire.AmqpError } {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        fail amqp_wire.AmqpError.UnexpectedEof { offset: 0u64, needed: 8u64 }
+    }
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    let enc_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+
+    while pos < n {
+        match amqp_wire.parse_frame(data[pos..n])? {
+            .Incomplete { needed } => fail amqp_wire.AmqpError.UnexpectedEof { offset: pos, needed },
+            .Complete { frame, consumed } => {
+                enc_buf.clear()
+                amqp_wire.encode_frame_into(frame, mut enc_buf)?
+                h = fold_frame(h, frame, enc_buf.view_of())
+                pos += consumed
+                count += 1u64
+            },
+        }
+    }
+    if count == 0u64 {
+        fail amqp_wire.AmqpError.UnexpectedEof { offset: 0u64, needed: 8u64 }
+    }
+    mix(h, count)
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        amqp_wire.AmqpError.UnexpectedEof { .. }
+        | amqp_wire.AmqpError.InvalidProtocolHeader
+        | amqp_wire.AmqpError.InvalidFrameType { .. }
+        | amqp_wire.AmqpError.InvalidFrameEnd { .. }
+        | amqp_wire.AmqpError.FrameSizeExceeded { .. }
+        | amqp_wire.AmqpError.HeartbeatPayloadNotEmpty { .. }
+        | amqp_wire.AmqpError.TrailingBytes { .. }
+        | amqp_wire.AmqpError.InvalidValueTag { .. }
+        | amqp_wire.AmqpError.InvalidClassId { .. }
+        | amqp_wire.AmqpError.InvalidMethodId { .. }
+        | amqp_wire.AmqpError.ShortStringTooLong { .. }
+        | amqp_wire.AmqpError.ShortStringContainsNul
+        | amqp_wire.AmqpError.UnsupportedFieldValueTag
+        | amqp_wire.AmqpError.LengthOverflow { .. }
+        | amqp_wire.AmqpError.NestingTooDeep { .. }
+        | amqp_wire.AmqpError.InvalidUtf8
+        | amqp_wire.AmqpError.InvalidFrame { .. }
+        | amqp_wire.AmqpError.InvalidUri { .. }
+        | amqp_wire.AmqpError.NulInPlainCredentials => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    amqp_wire.encode_frame_into(.ProtocolHeader(amqp_wire.ProtocolVersion.amqp_0_9_1()), mut stream)?
+
+    let hdrs: amqp_wire.FieldTable = amqp_wire.FieldTable.new()
+    hdrs.push("a-bool", .Boolean(true))
+    hdrs.push("b-dec", .DecimalValue(amqp_wire.DecimalValue.from_signed(2u8, -42i32)))
+    hdrs.push("c-str", amqp_wire.AmqpValue.long_string_str("SãoPaulo"))
+    hdrs.push("d-ts", .Timestamp(1735600000u64))
+
+    amqp_wire.encode_frame_into(.Method {
+        channel: 1u16,
+        method: .Basic(.Publish(amqp_wire.BasicPublish {
+            exchange: "orders.topic",
+            routing_key: "order.created",
+            mandatory: true,
+        })),
+    }, mut stream)?
+    amqp_wire.encode_frame_into(.Header {
+        channel: 1u16,
+        header: amqp_wire.ContentHeader.basic(5u64, amqp_wire.BasicProperties {
+            content_type: .Some("application/json"),
+            headers: .Some(move hdrs),
+            delivery_mode: .Some(2u8),
+            ..amqp_wire.BasicProperties.empty()
+        }),
+    }, mut stream)?
+    amqp_wire.encode_frame_into(.Body { channel: 1u16, payload: std.bytes.of_str("hello") }, mut stream)?
+    amqp_wire.encode_frame_into(.Heartbeat { channel: 0u16 }, mut stream)?
+
+    let cs: u64 = one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

@@ -1,0 +1,308 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_ipv4(h0: u64, ip: socks_proxy_wire.Ipv4Addr) -> u64 {
+    let h: u64 = mix(h0, ip.a.to_u64())
+    h = mix(h, ip.b.to_u64())
+    h = mix(h, ip.c.to_u64())
+    mix(h, ip.d.to_u64())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_ipv6(h0: u64, ip: socks_proxy_wire.Ipv6Addr) -> u64 {
+    let octs: [u8; 16] = ip.octets()
+    fold_bytes(h0, octs)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { socks_proxy_wire.ProxyError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+
+    while pos < n {
+        if n - pos < 2u64 {
+            fail socks_proxy_wire.ProxyError.Incomplete { needed: 2u64 }
+        }
+        let pkt_len: u64 = std.bytes.load_u16_be(data, pos).to_u64()
+        pos += 2u64
+        if pkt_len == 0u64 || n - pos < pkt_len {
+            fail socks_proxy_wire.ProxyError.Incomplete { needed: pkt_len }
+        }
+        let pkt: [u8] = data[pos..pos + pkt_len]
+        pos += pkt_len
+
+        let parsed: socks_proxy_wire.ProxyHeader = socks_proxy_wire.parse_header(pkt)?
+        match parsed {
+            .V1(h1) => {
+                if h1.consumed != pkt_len {
+                    fail socks_proxy_wire.ProxyError.InvalidSuffix
+                }
+                h = mix(h, 1u64)
+                h = mix(h, pkt_len)
+                match h1.addresses {
+                    .Unknown => {
+                        h = mix(h, 0u64)
+                    },
+                    .Tcp4(p) => {
+                        h = mix(h, 1u64)
+                        h = fold_ipv4(h, p.src_ip)
+                        h = fold_ipv4(h, p.dst_ip)
+                        h = mix(h, p.src_port.to_u64())
+                        h = mix(h, p.dst_port.to_u64())
+                    },
+                    .Tcp6(p) => {
+                        h = mix(h, 2u64)
+                        h = fold_ipv6(h, p.src_ip)
+                        h = fold_ipv6(h, p.dst_ip)
+                        h = mix(h, p.src_port.to_u64())
+                        h = mix(h, p.dst_port.to_u64())
+                    },
+                }
+            },
+            .V2(h2) => {
+                if h2.consumed() != pkt_len {
+                    fail socks_proxy_wire.ProxyError.InvalidSuffix
+                }
+                h = mix(h, 2u64)
+                h = mix(h, pkt_len)
+                h = mix(h, h2.command.to_u8().to_u64())
+                h = mix(h, h2.family.to_u8().to_u64())
+                h = mix(h, h2.protocol.to_u8().to_u64())
+                match h2.addresses {
+                    .Unspec => {
+                        h = mix(h, 0u64)
+                    },
+                    .Inet(p) => {
+                        h = mix(h, 1u64)
+                        h = fold_ipv4(h, p.src_ip)
+                        h = fold_ipv4(h, p.dst_ip)
+                        h = mix(h, p.src_port.to_u64())
+                        h = mix(h, p.dst_port.to_u64())
+                    },
+                    .Inet6(p) => {
+                        h = mix(h, 2u64)
+                        h = fold_ipv6(h, p.src_ip)
+                        h = fold_ipv6(h, p.dst_ip)
+                        h = mix(h, p.src_port.to_u64())
+                        h = mix(h, p.dst_port.to_u64())
+                    },
+                    .Unix => {
+                        h = mix(h, 3u64)
+                        h = fold_bytes(h, h2.unix_src_bytes(pkt))
+                        h = fold_bytes(h, h2.unix_dst_bytes(pkt))
+                    },
+                }
+
+                let it: socks_proxy_wire.TlvIter = h2.tlvs(pkt)
+                let tlv_count: u64 = 0u64
+                loop {
+                    let .Some(raw) = it.next()? else { break }
+                    h = mix(h, raw.kind.to_u64())
+                    h = mix(h, raw.value.len())
+                    h = fold_bytes(h, raw.value)
+                    if raw.kind == socks_proxy_wire.PP2_TYPE_CRC32C {
+                        let verified: u32 = socks_proxy_wire.verify_raw_crc32c_tlv(pkt, raw)?
+                        h = mix(h, verified.to_u64())
+                    } else if raw.kind == socks_proxy_wire.PP2_TYPE_SSL {
+                        let typed: socks_proxy_wire.Tlv = raw.parse_typed()?
+                        let .Ssl(ssl) = typed else {
+                            fail socks_proxy_wire.ProxyError.InvalidTlvLength {
+                                kind: socks_proxy_wire.PP2_TYPE_SSL,
+                                len: raw.value.len().to_u16(),
+                            }
+                        }
+                        h = mix(h, ssl.client.to_u64())
+                        h = mix(h, ssl.verify.to_u64())
+                        let sit: socks_proxy_wire.TlvIter = ssl.sub_tlv_iter()
+                        let sub_count: u64 = 0u64
+                        loop {
+                            let .Some(sub) = sit.next()? else { break }
+                            h = mix(h, sub.kind.to_u64())
+                            h = mix(h, sub.value.len())
+                            h = fold_bytes(h, sub.value)
+                            sub_count += 1u64
+                        }
+                        h = mix(h, sub_count)
+                    }
+                    tlv_count += 1u64
+                }
+                h = mix(h, tlv_count)
+            },
+        }
+        count += 1u64
+    }
+
+    if count == 0u64 {
+        fail socks_proxy_wire.ProxyError.Incomplete { needed: 2u64 }
+    }
+    mix(h, count)
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        socks_proxy_wire.ProxyError.Incomplete { .. }
+        | socks_proxy_wire.ProxyError.InvalidPrefix
+        | socks_proxy_wire.ProxyError.HeaderTooLong { .. }
+        | socks_proxy_wire.ProxyError.InvalidUtf8
+        | socks_proxy_wire.ProxyError.InvalidProtocol { .. }
+        | socks_proxy_wire.ProxyError.InvalidVersion { .. }
+        | socks_proxy_wire.ProxyError.InvalidCommand { .. }
+        | socks_proxy_wire.ProxyError.InvalidAddressFamily { .. }
+        | socks_proxy_wire.ProxyError.InvalidSourceAddress
+        | socks_proxy_wire.ProxyError.InvalidDestinationAddress
+        | socks_proxy_wire.ProxyError.InvalidSourcePort
+        | socks_proxy_wire.ProxyError.InvalidDestinationPort
+        | socks_proxy_wire.ProxyError.InvalidSuffix
+        | socks_proxy_wire.ProxyError.InvalidAddressesLength { .. }
+        | socks_proxy_wire.ProxyError.TruncatedTlv { .. }
+        | socks_proxy_wire.ProxyError.TlvLeftovers { .. }
+        | socks_proxy_wire.ProxyError.InvalidTlvLength { .. }
+        | socks_proxy_wire.ProxyError.Crc32cMismatch { .. }
+        | socks_proxy_wire.ProxyError.BufferTooSmall { .. }
+        | socks_proxy_wire.ProxyError.PayloadTooLong { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+priv fn push_framed(mut stream: std.bytes.Bytes, pkt: [u8]) {
+    stream.push_u16_be(pkt.len().to_u16())
+    stream.push_bytes(pkt)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke" {
+    let stream: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+
+    // 1) v1 TCP4
+    let p1: Vec<u8> = socks_proxy_wire.encode_v1(.Tcp4(socks_proxy_wire.Ipv4Pair.new(
+        socks_proxy_wire.Ipv4Addr.new(198u8, 51u8, 100u8, 7u8),
+        socks_proxy_wire.Ipv4Addr.new(203u8, 0u8, 113u8, 9u8),
+        52341u16,
+        443u16,
+    )))
+    push_framed(mut stream, p1.view_of())
+
+    // 2) v1 TCP6
+    let p2: Vec<u8> = socks_proxy_wire.encode_v1(.Tcp6(socks_proxy_wire.Ipv6Pair.new(
+        socks_proxy_wire.Ipv6Addr.from_segments([0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16]),
+        socks_proxy_wire.Ipv6Addr.localhost(),
+        60000u16,
+        8443u16,
+    )))
+    push_framed(mut stream, p2.view_of())
+
+    // 3) v1 UNKNOWN
+    let p3: Vec<u8> = socks_proxy_wire.encode_v1(.Unknown)
+    push_framed(mut stream, p3.view_of())
+
+    // 4) v2 IPv4 + ALPN + Authority + SSL(sub-TLVs) + valid CRC32C
+    let sub: socks_proxy_wire.SslSubTlvBuilder = socks_proxy_wire.SslSubTlvBuilder.new()
+    sub.push_version("TLSv1.3")?
+    sub.push_cipher("TLS_AES_256_GCM_SHA384")?
+    let b4: socks_proxy_wire.V2Builder = socks_proxy_wire.V2Builder.for_ipv4(
+        .Proxy,
+        .Stream,
+        socks_proxy_wire.Ipv4Pair.new(
+            socks_proxy_wire.Ipv4Addr.new(10u8, 1u8, 2u8, 3u8),
+            socks_proxy_wire.Ipv4Addr.new(10u8, 4u8, 5u8, 6u8),
+            44100u16,
+            443u16,
+        ),
+    )
+    b4.push_alpn(std.bytes.of_str("h2").view_of())?
+    b4.push_authority(std.bytes.of_str("api.example.com").view_of())?
+    b4.push_ssl(socks_proxy_wire.PP2_CLIENT_SSL, 0u32, sub.as_bytes())?
+    b4.with_crc32c()?
+    let p4: Vec<u8> = b4.finish()?
+    push_framed(mut stream, p4.view_of())
+
+    // 5) v2 IPv6 + UniqueId + NoOp + AWS VPCE + CRC32C
+    let b5: socks_proxy_wire.V2Builder = socks_proxy_wire.V2Builder.for_ipv6(
+        .Proxy,
+        .Dgram,
+        socks_proxy_wire.Ipv6Pair.new(
+            socks_proxy_wire.Ipv6Addr.from_segments([0xFE80u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0x10u16]),
+            socks_proxy_wire.Ipv6Addr.from_segments([0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0x20u16]),
+            53000u16,
+            53u16,
+        ),
+    )
+    b5.push_unique_id([0x01u8, 0x02u8, 0x03u8, 0x04u8])?
+    b5.push_noop(2u64)?
+    b5.push_aws_vpce_id(std.bytes.of_str("vpce-0123456789abcdef0").view_of())?
+    b5.with_crc32c()?
+    let p5: Vec<u8> = b5.finish()?
+    push_framed(mut stream, p5.view_of())
+
+    // 6) v2 LOCAL / UNSPEC
+    let b6: socks_proxy_wire.V2Builder = socks_proxy_wire.V2Builder.for_unspec(.Local, .Unspec)
+    let p6: Vec<u8> = b6.finish()?
+    push_framed(mut stream, p6.view_of())
+
+    // 7) v2 UNIX + Authority + CRC32C
+    let b7: socks_proxy_wire.V2Builder = socks_proxy_wire.V2Builder.for_unix(
+        .Proxy,
+        .Stream,
+        std.bytes.of_str("/run/client.sock").view_of(),
+        std.bytes.of_str("/run/server.sock").view_of(),
+    )?
+    b7.push_authority(std.bytes.of_str("unix.local").view_of())?
+    b7.with_crc32c()?
+    let p7: Vec<u8> = b7.finish()?
+    push_framed(mut stream, p7.view_of())
+
+    let cs: u64 = zero_alloc_one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+
+    // Corrupting CRC32C inside v2 packet must reject
+    let bad: Vec<u8> = stream.view_of().to_vec()
+    bad[bad.len() - 1u64] = bad[bad.len() - 1u64] ^ 0x01u8
+    assert one_call(bad.view_of()) == REJECTED
+}

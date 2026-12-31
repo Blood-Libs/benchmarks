@@ -1,0 +1,381 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_len_bytes(h0: u64, b: [u8]) -> u64 {
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { mysql_wire.MysqlError } {
+    let sr: mysql_wire.Reader = mysql_wire.Reader.new(data)
+    let h: u64 = FNV_OFFSET
+
+    // 1. Initial HandshakePacket v10
+    let hs_pkt: mysql_wire.PacketSlice = mysql_wire.read_packet_slice(mut sr)?
+    h = mix(h, hs_pkt.header.sequence_id.to_u64())
+    let hs_buf: [u8] = hs_pkt.payload.slice(data)
+    let hs: mysql_wire.HandshakeView = mysql_wire.decode_handshake_view(hs_buf)?
+    let caps: mysql_wire.CapabilityFlags = hs.capabilities
+
+    h = mix(h, hs.protocol_version.to_u64())
+    h = fold_len_bytes(h, hs.server_version.slice(hs_buf))
+    h = mix(h, hs.connection_id.to_u64())
+    h = fold_bytes(h, hs.auth_plugin_data_part_1)
+    match hs.auth_plugin_data_part_2 {
+        .Some(sp) => h = fold_len_bytes(h, sp.slice(hs_buf)),
+        .None => h = mix(h, 0u64),
+    }
+    h = mix(h, caps.to_u32().to_u64())
+    h = mix(h, hs.charset.to_u64())
+    h = mix(h, hs.status_flags.bits.to_u64())
+    match hs.auth_plugin_name {
+        .Some(sp) => h = fold_len_bytes(h, sp.slice(hs_buf)),
+        .None => h = mix(h, 0u64),
+    }
+
+    // 2. OkPacket (0x00, with CLIENT_SESSION_TRACK info + session_state_changes)
+    let ok_pkt: mysql_wire.PacketSlice = mysql_wire.read_packet_slice(mut sr)?
+    h = mix(h, ok_pkt.header.sequence_id.to_u64())
+    let ok_buf: [u8] = ok_pkt.payload.slice(data)
+    let ok: mysql_wire.OkPacketView = mysql_wire.decode_ok_packet_view(ok_buf, caps)?
+    if ok.header != 0x00u8 {
+        fail mysql_wire.MysqlError.InvalidPacketHeader { raw: ok.header, expected: 0x00u8 }
+    }
+    h = mix(h, ok.affected_rows)
+    h = mix(h, ok.last_insert_id)
+    h = mix(h, ok.status_flags.bits.to_u64())
+    h = mix(h, ok.warnings.to_u64())
+    h = fold_len_bytes(h, ok.info.slice(ok_buf))
+    h = fold_len_bytes(h, ok.session_state_changes.slice(ok_buf))
+
+    // 3. ErrPacket (0xFF, Protocol 4.1)
+    let err_pkt: mysql_wire.PacketSlice = mysql_wire.read_packet_slice(mut sr)?
+    h = mix(h, err_pkt.header.sequence_id.to_u64())
+    let err_buf: [u8] = err_pkt.payload.slice(data)
+    let er: mysql_wire.ErrPacketView = mysql_wire.decode_err_packet_view(err_buf, caps)?
+    h = mix(h, er.error_code.to_u64())
+    match er.sql_state {
+        .Some(st) => h = fold_bytes(h, st.to_bytes()),
+        .None => fail mysql_wire.MysqlError.InvalidSqlStateMarker { got: 0u8 },
+    }
+    h = fold_len_bytes(h, er.error_message.slice(err_buf))
+
+    // 4. EofPacket (0xFE)
+    let eof_pkt: mysql_wire.PacketSlice = mysql_wire.read_packet_slice(mut sr)?
+    h = mix(h, eof_pkt.header.sequence_id.to_u64())
+    let eof1: mysql_wire.EofPacket = mysql_wire.decode_eof_packet(eof_pkt.payload.slice(data), caps)?
+    h = mix(h, eof1.warnings.to_u64())
+    h = mix(h, eof1.status_flags.bits.to_u64())
+
+    // 5. Column count packet + ColumnDefinition41 packets + EofPacket
+    let cc_pkt: mysql_wire.PacketSlice = mysql_wire.read_packet_slice(mut sr)?
+    h = mix(h, cc_pkt.header.sequence_id.to_u64())
+    let cc_r: mysql_wire.Reader = mysql_wire.Reader.new(cc_pkt.payload.slice(data))
+    let num_cols: u64 = cc_r.read_lenenc_int()?
+    cc_r.expect_eof()?
+    if num_cols == 0u64 {
+        fail mysql_wire.MysqlError.ColumnCountMismatch { expected: 1u64, got: 0u64 }
+    }
+    h = mix(h, num_cols)
+
+    let cols: Vec<mysql_wire.ColumnMetaLite> = Vec.with_capacity<mysql_wire.ColumnMetaLite>(num_cols)
+    let ci: u64 = 0u64
+    while ci < num_cols {
+        let col_pkt: mysql_wire.PacketSlice = mysql_wire.read_packet_slice(mut sr)?
+        h = mix(h, col_pkt.header.sequence_id.to_u64())
+        let col_buf: [u8] = col_pkt.payload.slice(data)
+        let col: mysql_wire.ColumnDefinition41View =
+            mysql_wire.decode_column_definition_41_view(col_buf)?
+        cols.push(col.to_meta_lite())
+        h = fold_len_bytes(h, col.schema_bytes(col_buf))
+        h = fold_len_bytes(h, col.table_bytes(col_buf))
+        h = fold_len_bytes(h, col.org_table_bytes(col_buf))
+        h = fold_len_bytes(h, col.name_bytes(col_buf))
+        h = fold_len_bytes(h, col.org_name_bytes(col_buf))
+        h = mix(h, col.charset.to_u64())
+        h = mix(h, col.column_length.to_u64())
+        h = mix(h, col.column_type.to_u8().to_u64())
+        h = mix(h, col.flags.bits.to_u64())
+        h = mix(h, col.decimals.to_u64())
+        ci += 1u64
+    }
+
+    let col_eof_pkt: mysql_wire.PacketSlice = mysql_wire.read_packet_slice(mut sr)?
+    h = mix(h, col_eof_pkt.header.sequence_id.to_u64())
+    let col_eof: mysql_wire.EofPacket =
+        mysql_wire.decode_eof_packet(col_eof_pkt.payload.slice(data), caps)?
+    h = mix(h, col_eof.warnings.to_u64())
+    h = mix(h, col_eof.status_flags.bits.to_u64())
+
+    // 6. Binary ResultSet rows until 5-byte EOF packet
+    let bin_rows: u64 = 0u64
+    loop {
+        let pkt: mysql_wire.PacketSlice = mysql_wire.read_packet_slice(mut sr)?
+        let pbuf: [u8] = pkt.payload.slice(data)
+        if pbuf.len() == 5u64 && pbuf[0u64] == 0xFEu8 {
+            h = mix(h, pkt.header.sequence_id.to_u64())
+            let end_eof: mysql_wire.EofPacket = mysql_wire.decode_eof_packet(pbuf, caps)?
+            h = mix(h, end_eof.warnings.to_u64())
+            h = mix(h, end_eof.status_flags.bits.to_u64())
+            break
+        }
+        h = mix(h, pkt.header.sequence_id.to_u64())
+        let cur: mysql_wire.BinaryRowCursor = mysql_wire.BinaryRowCursor.new(pbuf, num_cols)?
+        let c: u64 = 0u64
+        while c < num_cols {
+            let meta: mysql_wire.ColumnMetaLite = cols[c]
+            match cur.next_value(meta.column_type, meta.flags)? {
+                .Null => h = mix(h, 0u64),
+                .Int(v) => h = mix(mix(h, 1u64), v.to_u64()),
+                .UInt(v) => h = mix(mix(h, 1u64), v),
+                .Float(f) => h = mix(mix(h, 2u64), std.f32.to_bits(f).to_u64()),
+                .Double(d) => h = mix(mix(h, 3u64), std.f64.to_bits(d)),
+                .Bytes(sp) => h = fold_len_bytes(mix(h, 4u64), sp.slice(pbuf)),
+                .Date(dt) => {
+                    let packed: u64 = (dt.year.to_u64() << 48u64)
+                        | (dt.month.to_u64() << 40u64)
+                        | (dt.day.to_u64() << 32u64)
+                        | (dt.hour.to_u64() << 24u64)
+                        | (dt.minute.to_u64() << 16u64)
+                        | (dt.second.to_u64() << 8u64)
+                    h = mix(mix(mix(h, 5u64), packed), dt.microsecond.to_u64())
+                },
+                .Time(tm) => {
+                    let neg_bit: u64 = if tm.is_negative { 1u64 } else { 0u64 }
+                    let packed: u64 = (neg_bit << 56u64)
+                        | (tm.days.to_u64() << 24u64)
+                        | (tm.hour.to_u64() << 16u64)
+                        | (tm.minute.to_u64() << 8u64)
+                        | tm.second.to_u64()
+                    h = mix(mix(mix(h, 6u64), packed), tm.microsecond.to_u64())
+                },
+            }
+            c += 1u64
+        }
+        cur.finish()?
+        bin_rows += 1u64
+    }
+    h = mix(h, bin_rows)
+
+    // 7. Text ResultSet rows until 7-byte ResultSetTerminator OK packet (0xFE)
+    let txt_rows: u64 = 0u64
+    loop {
+        let pkt: mysql_wire.PacketSlice = mysql_wire.read_packet_slice(mut sr)?
+        let pbuf: [u8] = pkt.payload.slice(data)
+        if pbuf.len() >= 7u64 && pbuf[0u64] == 0xFEu8 {
+            h = mix(h, pkt.header.sequence_id.to_u64())
+            let term_ok: mysql_wire.OkPacketView = mysql_wire.decode_ok_packet_view(pbuf, caps)?
+            h = mix(h, term_ok.status_flags.bits.to_u64())
+            h = mix(h, term_ok.warnings.to_u64())
+            break
+        }
+        h = mix(h, pkt.header.sequence_id.to_u64())
+        let trow: mysql_wire.TextRowRef = mysql_wire.TextRowRef.new(pbuf, num_cols)
+        let c: u64 = 0u64
+        while c < num_cols {
+            match trow.next_cell()? {
+                .Null => h = mix(h, 0u64),
+                .Bytes(sp) => h = fold_len_bytes(mix(h, 7u64), sp.slice(pbuf)),
+            }
+            c += 1u64
+        }
+        trow.finish()?
+        txt_rows += 1u64
+    }
+
+    sr.expect_eof()?
+    if bin_rows == 0u64 || txt_rows == 0u64 {
+        fail mysql_wire.MysqlError.UnexpectedEof { offset: sr.pos(), needed: 1u64 }
+    }
+    mix(h, txt_rows)
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        mysql_wire.MysqlError.UnexpectedEof { .. }
+        | mysql_wire.MysqlError.InvalidLenencPrefix { .. }
+        | mysql_wire.MysqlError.UnexpectedNull { .. }
+        | mysql_wire.MysqlError.InvalidPacketHeader { .. }
+        | mysql_wire.MysqlError.InvalidProtocolVersion { .. }
+        | mysql_wire.MysqlError.InvalidSequenceId { .. }
+        | mysql_wire.MysqlError.PacketTooLarge { .. }
+        | mysql_wire.MysqlError.InvalidColumnType { .. }
+        | mysql_wire.MysqlError.InvalidCommand { .. }
+        | mysql_wire.MysqlError.InvalidSessionStateType { .. }
+        | mysql_wire.MysqlError.InvalidFixedFieldsLen { .. }
+        | mysql_wire.MysqlError.InvalidSqlStateMarker { .. }
+        | mysql_wire.MysqlError.InvalidTemporalLen { .. }
+        | mysql_wire.MysqlError.InvalidBool { .. }
+        | mysql_wire.MysqlError.InvalidUtf8 { .. }
+        | mysql_wire.MysqlError.MissingNullTerminator { .. }
+        | mysql_wire.MysqlError.ColumnCountMismatch { .. }
+        | mysql_wire.MysqlError.TrailingBytes { .. }
+        | mysql_wire.MysqlError.UnsupportedType { .. }
+        | mysql_wire.MysqlError.TypeMismatch
+        | mysql_wire.MysqlError.ValueOutOfRange => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let caps: mysql_wire.CapabilityFlags = mysql_wire.CapabilityFlags.from_bits(
+        mysql_wire.CLIENT_PROTOCOL_41
+            | mysql_wire.CLIENT_SECURE_CONNECTION
+            | mysql_wire.CLIENT_PLUGIN_AUTH
+            | mysql_wire.CLIENT_SESSION_TRACK
+            | mysql_wire.CLIENT_DEPRECATE_EOF,
+    )
+    let stream: mysql_wire.Writer = mysql_wire.Writer.new()
+    let p: mysql_wire.Writer = mysql_wire.Writer.new()
+    let seq: u8 = 0u8
+
+    // 1. Handshake
+    let hs: mysql_wire.HandshakePacket = mysql_wire.HandshakePacket {
+        protocol_version: 10u8,
+        server_version: std.bytes.of_str("8.4.3"),
+        connection_id: 1u32,
+        auth_plugin_data_part_1: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8],
+        capabilities: caps,
+        charset: 45u8,
+        status_flags: mysql_wire.StatusFlags.from_bits(mysql_wire.SERVER_STATUS_AUTOCOMMIT),
+        auth_plugin_data_len: 21u8,
+        auth_plugin_data_part_2: .Some([9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 0u8]),
+        auth_plugin_name: .Some(std.bytes.of_str("caching_sha2_password")),
+    }
+    hs.encode(mut p)
+    seq = mysql_wire.write_packet(mut stream, p.as_bytes(), seq)?
+
+    // 2. OK
+    p.clear()
+    let ok: mysql_wire.OkPacket = mysql_wire.OkPacket {
+        header: 0x00u8,
+        affected_rows: 1u64,
+        last_insert_id: 42u64,
+        status_flags: mysql_wire.StatusFlags.from_bits(mysql_wire.SERVER_STATUS_AUTOCOMMIT),
+        warnings: 0u16,
+        info: std.bytes.of_str("ok"),
+        session_state_changes: [],
+    }
+    ok.encode(caps, mut p)
+    seq = mysql_wire.write_packet(mut stream, p.as_bytes(), seq)?
+
+    // 3. ERR
+    p.clear()
+    let er: mysql_wire.ErrPacket = mysql_wire.ErrPacket {
+        error_code: 1146u16,
+        sql_state: .Some(mysql_wire.SqlState.from_bytes([0x34u8, 0x32u8, 0x53u8, 0x30u8, 0x32u8])),
+        error_message: std.bytes.of_str("missing"),
+    }
+    er.encode(caps, mut p)
+    seq = mysql_wire.write_packet(mut stream, p.as_bytes(), seq)?
+
+    // 4. EOF
+    p.clear()
+    let eof: mysql_wire.EofPacket = mysql_wire.EofPacket {
+        warnings: 0u16,
+        status_flags: mysql_wire.StatusFlags.from_bits(mysql_wire.SERVER_STATUS_AUTOCOMMIT),
+    }
+    mysql_wire.encode_eof_packet(eof, caps, mut p)
+    seq = mysql_wire.write_packet(mut stream, p.as_bytes(), seq)?
+
+    // 5. Column count = 2 + 2 ColumnDefinition41 + EOF
+    p.clear()
+    p.write_lenenc_int(2u64)
+    seq = mysql_wire.write_packet(mut stream, p.as_bytes(), seq)?
+
+    let c0: mysql_wire.ColumnDefinition41 = mysql_wire.ColumnDefinition41 {
+        catalog: std.bytes.of_str("def"), schema: std.bytes.of_str("db"),
+        table: std.bytes.of_str("t"), org_table: std.bytes.of_str("t"),
+        name: std.bytes.of_str("id"), org_name: std.bytes.of_str("id"),
+        charset: 63u16, column_length: 20u32, column_type: .LongLong,
+        flags: mysql_wire.ColumnFlags.from_bits(mysql_wire.NOT_NULL_FLAG), decimals: 0u8,
+        default_values: .None,
+    }
+    let c1: mysql_wire.ColumnDefinition41 = mysql_wire.ColumnDefinition41 {
+        catalog: std.bytes.of_str("def"), schema: std.bytes.of_str("db"),
+        table: std.bytes.of_str("t"), org_table: std.bytes.of_str("t"),
+        name: std.bytes.of_str("name"), org_name: std.bytes.of_str("name"),
+        charset: 45u16, column_length: 64u32, column_type: .Varchar,
+        flags: mysql_wire.ColumnFlags.empty(), decimals: 0u8,
+        default_values: .None,
+    }
+    p.clear()
+    c0.encode(mut p)
+    seq = mysql_wire.write_packet(mut stream, p.as_bytes(), seq)?
+    p.clear()
+    c1.encode(mut p)
+    seq = mysql_wire.write_packet(mut stream, p.as_bytes(), seq)?
+
+    p.clear()
+    mysql_wire.encode_eof_packet(eof, caps, mut p)
+    seq = mysql_wire.write_packet(mut stream, p.as_bytes(), seq)?
+
+    // 6. 1 Binary row + EOF
+    let metas: [mysql_wire.ColumnMetaLite; 2] = [c0.to_meta_lite(), c1.to_meta_lite()]
+    p.clear()
+    mysql_wire.encode_binary_row(mut p, metas, [.Int(7i64), .Bytes(std.bytes.of_str("alice"))])?
+    seq = mysql_wire.write_packet(mut stream, p.as_bytes(), seq)?
+    p.clear()
+    mysql_wire.encode_eof_packet(eof, caps, mut p)
+    seq = mysql_wire.write_packet(mut stream, p.as_bytes(), seq)?
+
+    // 7. 1 Text row + ResultSetTerminator OK (0xFE)
+    p.clear()
+    mysql_wire.encode_text_row(mut p, [.Some(std.bytes.of_str("7")), .None])
+    seq = mysql_wire.write_packet(mut stream, p.as_bytes(), seq)?
+    p.clear()
+    let term: mysql_wire.OkPacket = mysql_wire.OkPacket {
+        header: 0xFEu8,
+        affected_rows: 0u64,
+        last_insert_id: 0u64,
+        status_flags: mysql_wire.StatusFlags.from_bits(mysql_wire.SERVER_STATUS_AUTOCOMMIT),
+        warnings: 0u16,
+        info: [],
+        session_state_changes: [],
+    }
+    term.encode(caps, mut p)
+    let _ = mysql_wire.write_packet(mut stream, p.as_bytes(), seq)?
+
+    let cs: u64 = one_call(stream.as_bytes())
+    assert cs != REJECTED
+    assert run_kernel(stream.as_bytes(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

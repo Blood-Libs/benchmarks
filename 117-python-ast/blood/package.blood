@@ -1,0 +1,6 @@
+Package {
+    name: "bench_kernel"
+    src: "."
+    deps: [Dep { name: "python_ast", caps: [] }]
+    caps: []
+}

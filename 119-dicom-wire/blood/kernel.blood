@@ -1,0 +1,327 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@inline(always)
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+fn fold_bytes(h: u64, bs: [u8]) -> u64 {
+    let acc: u64 = h
+    let i: u64 = 0u64
+    let n: u64 = bs.len()
+    while i < n {
+        acc = (acc ^ bs[i].to_u64()) * FNV_PRIME
+        i = i + 1u64
+    }
+    acc
+}
+
+@inline(always)
+fn fold_str(h: u64, s: str) -> u64 {
+    let bs: [u8] = s
+    fold_bytes(mix(h, bs.len()), bs)
+}
+
+@inline(always)
+fn read_u32_le(data: [u8], pos: u64) -> u64 {
+    std.bytes.load_u32_le(data, pos).to_u64()
+}
+
+fn fold_primitive_element(
+    h_in: u64,
+    vr: dicom_wire.Vr,
+    bo: dicom_wire.ByteOrder,
+    raw: [u8],
+    mut str_buf: std.bytes.Bytes,
+) -> u64 {
+    let h: u64 = h_in
+    if vr.is_string() {
+        h = mix(h, 1u64)
+        str_buf.clear()
+        dicom_wire.write_trimmed_str_bytes(raw, vr, mut str_buf)
+        let trimmed: [u8] = str_buf.view_of()
+        return fold_bytes(mix(h, trimmed.len()), trimmed)
+    }
+    match vr {
+        .OB | .UN => {
+            h = mix(h, 2u64)
+            fold_bytes(mix(h, raw.len()), raw)
+        },
+        .US | .OW => {
+            h = mix(h, 3u64)
+            let cnt: u64 = raw.len() >> 1u64
+            h = mix(h, cnt)
+            let i: u64 = 0u64
+            let n: u64 = cnt << 1u64
+            while i < n {
+                h = mix(h, dicom_wire.load_u16_bo(raw, i, bo).to_u64())
+                i = i + 2u64
+            }
+            h
+        },
+        .SS => {
+            h = mix(h, 4u64)
+            let cnt: u64 = raw.len() >> 1u64
+            h = mix(h, cnt)
+            let i: u64 = 0u64
+            let n: u64 = cnt << 1u64
+            while i < n {
+                h = mix(h, dicom_wire.load_u16_bo(raw, i, bo).to_u64())
+                i = i + 2u64
+            }
+            h
+        },
+        .UL | .OL => {
+            h = mix(h, 5u64)
+            let cnt: u64 = raw.len() >> 2u64
+            h = mix(h, cnt)
+            let i: u64 = 0u64
+            let n: u64 = cnt << 2u64
+            while i < n {
+                h = mix(h, dicom_wire.load_u32_bo(raw, i, bo).to_u64())
+                i = i + 4u64
+            }
+            h
+        },
+        .SL => {
+            h = mix(h, 6u64)
+            let cnt: u64 = raw.len() >> 2u64
+            h = mix(h, cnt)
+            let i: u64 = 0u64
+            let n: u64 = cnt << 2u64
+            while i < n {
+                h = mix(h, dicom_wire.load_u32_bo(raw, i, bo).to_u64())
+                i = i + 4u64
+            }
+            h
+        },
+        .UV | .OV => {
+            h = mix(h, 7u64)
+            let cnt: u64 = raw.len() >> 3u64
+            h = mix(h, cnt)
+            let i: u64 = 0u64
+            let n: u64 = cnt << 3u64
+            while i < n {
+                h = mix(h, dicom_wire.load_u64_bo(raw, i, bo))
+                i = i + 8u64
+            }
+            h
+        },
+        .SV => {
+            h = mix(h, 8u64)
+            let cnt: u64 = raw.len() >> 3u64
+            h = mix(h, cnt)
+            let i: u64 = 0u64
+            let n: u64 = cnt << 3u64
+            while i < n {
+                h = mix(h, dicom_wire.load_u64_bo(raw, i, bo))
+                i = i + 8u64
+            }
+            h
+        },
+        .FL | .OF => {
+            h = mix(h, 9u64)
+            let cnt: u64 = raw.len() >> 2u64
+            h = mix(h, cnt)
+            let i: u64 = 0u64
+            let n: u64 = cnt << 2u64
+            while i < n {
+                h = mix(h, dicom_wire.load_u32_bo(raw, i, bo).to_u64())
+                i = i + 4u64
+            }
+            h
+        },
+        .FD | .OD => {
+            h = mix(h, 10u64)
+            let cnt: u64 = raw.len() >> 3u64
+            h = mix(h, cnt)
+            let i: u64 = 0u64
+            let n: u64 = cnt << 3u64
+            while i < n {
+                h = mix(h, dicom_wire.load_u64_bo(raw, i, bo))
+                i = i + 8u64
+            }
+            h
+        },
+        .AT => {
+            h = mix(h, 11u64)
+            let cnt: u64 = raw.len() >> 2u64
+            h = mix(h, cnt)
+            let i: u64 = 0u64
+            let n: u64 = cnt << 2u64
+            while i < n {
+                let g: u64 = dicom_wire.load_u16_bo(raw, i, bo).to_u64()
+                let e: u64 = dicom_wire.load_u16_bo(raw, i + 2u64, bo).to_u64()
+                h = mix(h, (g << 16u64) | e)
+                i = i + 4u64
+            }
+            h
+        },
+        _ => h,
+    }
+}
+
+fn fold_dataset(
+    h_in: u64,
+    ds: dicom_wire.DicomDataset,
+    depth: u64,
+    mut total_elements: u64,
+    mut str_buf: std.bytes.Bytes,
+) -> u64 {
+    let h: u64 = mix(mix(h_in, depth), ds.elements.len())
+    let i: u64 = 0u64
+    let n: u64 = ds.elements.len()
+    while i < n {
+        if ds.elements.get_view(i) is .Some(el) {
+            total_elements = total_elements + 1u64
+            h = mix(h, el.tag.group.to_u64())
+            h = mix(h, el.tag.element.to_u64())
+            let (v0, v1): (u8, u8) = el.vr.to_bytes()
+            h = mix(h, (v0.to_u64() << 8u64) | v1.to_u64())
+            match el.value {
+                .Bytes(bs) => {
+                    h = fold_primitive_element(h, el.vr, el.byte_order, bs.view_of(), mut str_buf)
+                },
+                .Sequence(items) => {
+                    h = mix(mix(h, 100u64), items.len())
+                    let j: u64 = 0u64
+                    let m: u64 = items.len()
+                    while j < m {
+                        if items.get_view(j) is .Some(item) {
+                            h = fold_dataset(h, item, depth + 1u64, mut total_elements, mut str_buf)
+                        }
+                        j = j + 1u64
+                    }
+                },
+                .Encapsulated(enc) => {
+                    h = mix(mix(h, 101u64), enc.offset_table.len())
+                    let oi: u64 = 0u64
+                    while oi < enc.offset_table.len() {
+                        h = mix(h, enc.offset_table[oi].to_u64())
+                        oi = oi + 1u64
+                    }
+                    h = mix(h, enc.fragments.len())
+                    let fi: u64 = 0u64
+                    while fi < enc.fragments.len() {
+                        if enc.fragments.get_view(fi) is .Some(frag) {
+                            h = fold_bytes(mix(h, frag.len()), frag.view_of())
+                        }
+                        fi = fi + 1u64
+                    }
+                },
+            }
+        }
+        i = i + 1u64
+    }
+    h
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 4u64 {
+        return REJECTED
+    }
+
+    let h: u64 = FNV_OFFSET
+    let file_count: u64 = 0u64
+    let total_elements: u64 = 0u64
+    let pos: u64 = 0u64
+    let str_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+
+    while pos < n {
+        if n - pos < 4u64 {
+            return REJECTED
+        }
+        let flen: u64 = read_u32_le(data, pos)
+        pos = pos + 4u64
+        if flen == 0u64 || flen > n - pos {
+            return REJECTED
+        }
+        let slice: [u8] = data[pos..(pos + flen)]
+        pos = pos + flen
+
+        let file: dicom_wire.DicomFile = try {
+            dicom_wire.parse_dicom_file(slice)?
+        } catch {
+            _ => return REJECTED,
+        }
+
+        h = mix(h, file.meta.group_length.to_u64())
+        h = mix(h, file.meta.version.0.to_u64())
+        h = mix(h, file.meta.version.1.to_u64())
+        h = fold_str(h, file.meta.media_storage_sop_class_uid)
+        h = fold_str(h, file.meta.media_storage_sop_instance_uid)
+        h = fold_str(h, file.meta.transfer_syntax_uid)
+        h = fold_str(h, file.meta.implementation_class_uid)
+        if file.meta.implementation_version_name is .Some(ver_name) {
+            h = fold_str(mix(h, 1u64), ver_name)
+        } else {
+            h = mix(h, 0u64)
+        }
+
+        h = fold_dataset(h, file.dataset, 0u64, mut total_elements, mut str_buf)
+        file_count = file_count + 1u64
+    }
+
+    if file_count == 0u64 {
+        return REJECTED
+    }
+    mix(mix(h, file_count), total_elements)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let meta: dicom_wire.FileMetaInfo = dicom_wire.FileMetaInfo.new(
+        "1.2.840.10008.5.1.4.1.1.2",
+        "1.2.826.0.1.3680043.10.119.1",
+        .ExplicitVrLittleEndian,
+    )
+    let ds: dicom_wire.DicomDataset = dicom_wire.DicomDataset.new()
+    ds.put_str(dicom_wire.TAG_MODALITY, .CS, "CT")
+    ds.put_str(dicom_wire.TAG_PATIENT_NAME, .PN, "Smoke^Test")
+    ds.put_u16(dicom_wire.TAG_ROWS, .US, 4u16)
+    ds.put_u16(dicom_wire.TAG_COLUMNS, .US, 4u16)
+    let pix: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    let p: u16 = 0u16
+    while p < 16u16 {
+        pix.push_u16_le(p * 10u16)
+        p = p + 1u16
+    }
+    ds.put_bytes(dicom_wire.TAG_PIXEL_DATA, .OW, pix.view_of())
+
+    let file: dicom_wire.DicomFile = dicom_wire.DicomFile.new(move meta, .ExplicitVrLittleEndian, move ds)
+    let encoded: Vec<u8> = dicom_wire.write_dicom_file(file)?
+
+    let framed: Vec<u8> = Vec.with_capacity<u8>(4u64 + encoded.len())
+    framed.push_u32_le(encoded.len().to_u32())
+    framed.push_bytes(encoded.view_of())
+
+    let cs: u64 = one_call(framed.view_of())
+    assert cs != REJECTED
+    assert run_kernel(framed.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call([1u8, 0u8, 0u8]) == REJECTED
+}

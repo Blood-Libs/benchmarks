@@ -1,0 +1,338 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+const FIXTURE_MAGIC: u32 = 0x5454_4642u32 // "TTFB"
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+priv fn f32_bits(v: f32) -> u64 {
+    if v == 0.0f32 {
+        0u64
+    } else {
+        v.to_bits().to_u64()
+    }
+}
+
+/// Zero-allocation `OutlineBuilder` that folds every path segment and IEEE-754 `f32` coordinate
+/// directly into the running FNV-1a 64-bit hash.
+@derive(Copy)
+priv struct HashOutline {
+    pub h: u64
+}
+
+impl ttf_opentype.OutlineBuilder for HashOutline {
+    @inline(always)
+    fn move_to(mut s: Self, x: f32, y: f32) {
+        let h: u64 = mix(s.h, 1u64)
+        h = mix(h, f32_bits(x))
+        s.h = mix(h, f32_bits(y))
+    }
+
+    @inline(always)
+    fn line_to(mut s: Self, x: f32, y: f32) {
+        let h: u64 = mix(s.h, 2u64)
+        h = mix(h, f32_bits(x))
+        s.h = mix(h, f32_bits(y))
+    }
+
+    @inline(always)
+    fn quad_to(mut s: Self, x1: f32, y1: f32, x: f32, y: f32) {
+        let h: u64 = mix(s.h, 3u64)
+        h = mix(h, f32_bits(x1))
+        h = mix(h, f32_bits(y1))
+        h = mix(h, f32_bits(x))
+        s.h = mix(h, f32_bits(y))
+    }
+
+    @inline(always)
+    fn curve_to(mut s: Self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        let h: u64 = mix(s.h, 4u64)
+        h = mix(h, f32_bits(x1))
+        h = mix(h, f32_bits(y1))
+        h = mix(h, f32_bits(x2))
+        h = mix(h, f32_bits(y2))
+        h = mix(h, f32_bits(x))
+        s.h = mix(h, f32_bits(y))
+    }
+
+    @inline(always)
+    fn close(mut s: Self) {
+        s.h = mix(s.h, 5u64)
+    }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let total_len: u64 = data.len()
+    if total_len < 20u64 {
+        return REJECTED
+    }
+    if std.bytes.load_u32_be(data, 0u64) != FIXTURE_MAGIC {
+        return REJECTED
+    }
+
+    let font_count: u64 = std.bytes.load_u32_be(data, 4u64).to_u64()
+    let cp_count: u64 = std.bytes.load_u32_be(data, 8u64).to_u64()
+    let kern_count: u64 = std.bytes.load_u32_be(data, 12u64).to_u64()
+    let outline_count: u64 = std.bytes.load_u32_be(data, 16u64).to_u64()
+    if font_count == 0u64 {
+        return REJECTED
+    }
+
+    let cp_offset: u64 = 20u64
+    let cp_bytes: u64 = cp_count * 4u64
+    if cp_bytes > total_len - cp_offset {
+        return REJECTED
+    }
+    let kern_offset: u64 = cp_offset + cp_bytes
+    let kern_bytes: u64 = kern_count * 4u64
+    if kern_bytes > total_len - kern_offset {
+        return REJECTED
+    }
+    let outline_offset: u64 = kern_offset + kern_bytes
+    let outline_bytes: u64 = outline_count * 2u64
+    if outline_bytes > total_len - outline_offset {
+        return REJECTED
+    }
+
+    let pos: u64 = outline_offset + outline_bytes
+    let h: u64 = FNV_OFFSET
+    h = mix(h, font_count)
+    h = mix(h, cp_count)
+    h = mix(h, kern_count)
+    h = mix(h, outline_count)
+
+    // Reusable buffer for name UTF-16BE decoding & post glyph names (avoids per-record heap alloc).
+    let name_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+
+    let fi: u64 = 0u64
+    while fi < font_count {
+        if pos + 4u64 > total_len {
+            return REJECTED
+        }
+        let flen: u64 = std.bytes.load_u32_be(data, pos).to_u64()
+        pos += 4u64
+        if flen > total_len - pos {
+            return REJECTED
+        }
+        let font_bytes: [u8] = data[pos..pos + flen]
+        pos += flen
+
+        let .Ok(face) = try ttf_opentype.Face.parse(font_bytes, 0u32) else {
+            return REJECTED
+        }
+
+        // 1. Global metrics
+        h = mix(h, face.units_per_em().to_u64())
+        h = mix(h, face.ascender().to_u16().to_u64())
+        h = mix(h, face.descender().to_u16().to_u64())
+        h = mix(h, face.line_gap().to_u16().to_u64())
+        h = mix(h, face.number_of_glyphs().to_u64())
+        let bb: ttf_opentype.Rect = face.global_bounding_box()
+        h = mix(h, bb.x_min.to_u16().to_u64())
+        h = mix(h, bb.y_min.to_u16().to_u64())
+        h = mix(h, bb.x_max.to_u16().to_u64())
+        h = mix(h, bb.y_max.to_u16().to_u64())
+        h = mix(h, face.weight().to_number().to_u64())
+        h = mix(h, face.width().to_number().to_u64())
+        let fbits: u64 = (if face.is_bold() { 1u64 } else { 0u64 })
+            | (if face.is_italic() { 2u64 } else { 0u64 })
+            | (if face.is_oblique() { 4u64 } else { 0u64 })
+            | (if face.is_monospaced() { 8u64 } else { 0u64 })
+        h = mix(h, fbits)
+        let xh: u64 = if face.x_height() is .Some(v) { v.to_u16().to_u64() } else { 0xffff_ffffu64 }
+        h = mix(h, xh)
+        let ch: u64 = if face.capital_height() is .Some(v) { v.to_u16().to_u64() } else { 0xffff_ffffu64 }
+        h = mix(h, ch)
+
+        // 2. cmap (Format 4 + Format 12) + hmtx horizontal metrics
+        let qi: u64 = 0u64
+        while qi < cp_count {
+            let cp: u32 = std.bytes.load_u32_be(data, cp_offset + qi * 4u64)
+            if face.glyph_index(cp) is .Some(gid) {
+                h = mix(h, gid.id.to_u64())
+                let adv: u64 = if face.glyph_hor_advance(gid) is .Some(a) { a.to_u64() } else { 0x1_0000u64 }
+                h = mix(h, adv)
+                let lsb: u64 = if face.glyph_hor_side_bearing(gid) is .Some(s) { s.to_u16().to_u64() } else { 0x1_0000u64 }
+                h = mix(h, lsb)
+            } else {
+                h = mix(h, 0xdead_0001u64)
+            }
+            qi += 1u64
+        }
+
+        // 3. kern Format 0 binary search pairs
+        let ki: u64 = 0u64
+        while ki < kern_count {
+            let kat: u64 = kern_offset + ki * 4u64
+            let left: ttf_opentype.GlyphId = ttf_opentype.GlyphId.new(std.bytes.load_u16_be(data, kat))
+            let right: ttf_opentype.GlyphId = ttf_opentype.GlyphId.new(std.bytes.load_u16_be(data, kat + 2u64))
+            if face.kerning(left, right) is .Some(kv) {
+                h = mix(h, kv.to_u16().to_u64())
+            } else {
+                h = mix(h, 0xdead_0002u64)
+            }
+            ki += 1u64
+        }
+
+        // 4. name table UTF-16BE -> UTF-8 records
+        if face.names() is .Some(nt) {
+            let ni: u16 = 0u16
+            let nlen: u16 = nt.len()
+            while ni < nlen {
+                if nt.get(ni) is .Some(rec) {
+                    h = mix(h, rec.name_id.to_u64())
+                    name_buf.clear()
+                    if rec.is_unicode() && ttf_opentype.decode_utf16_be_into(rec.raw, mut name_buf) {
+                        h = mix(h, name_buf.len())
+                        h = fold_bytes(h, name_buf.view_of())
+                    } else {
+                        h = mix(h, 0xdead_0003u64)
+                    }
+                }
+                ni += 1u16
+            }
+        }
+
+        // 5. post v2 glyph names (16 sampled glyphs: Macintosh standard + custom Pascal strings)
+        let gi: u16 = 0u16
+        while gi < 16u16 {
+            let gid: ttf_opentype.GlyphId = ttf_opentype.GlyphId.new(gi * 6u16)
+            name_buf.clear()
+            if face.glyph_name_into(gid, mut name_buf) {
+                h = mix(h, name_buf.len())
+                h = fold_bytes(h, name_buf.view_of())
+            } else {
+                h = mix(h, 0xdead_0004u64)
+            }
+            gi += 1u16
+        }
+
+        // 6. glyf simple & composite glyph outlines + tight bounding boxes
+        let oi: u64 = 0u64
+        while oi < outline_count {
+            let gid: ttf_opentype.GlyphId = ttf_opentype.GlyphId.new(
+                std.bytes.load_u16_be(data, outline_offset + oi * 2u64)
+            )
+            let ob: HashOutline = HashOutline { h }
+            let rect_opt: Option<ttf_opentype.Rect> = face.outline_glyph(gid, mut ob)
+            h = ob.h
+            if rect_opt is .Some(r) {
+                h = mix(h, r.x_min.to_u16().to_u64())
+                h = mix(h, r.y_min.to_u16().to_u64())
+                h = mix(h, r.x_max.to_u16().to_u64())
+                h = mix(h, r.y_max.to_u16().to_u64())
+            } else {
+                h = mix(h, 0xdead_0005u64)
+            }
+            oi += 1u64
+        }
+
+        fi += 1u64
+    }
+
+    if pos != total_len {
+        return REJECTED
+    }
+    h = mix(h, font_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed.to_u64() ^ i.to_u64())
+        i += 1u32
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let fb: ttf_opentype.FontBuilder = ttf_opentype.FontBuilder.new_truetype()
+    fb.add_table(
+        ttf_opentype.TAG_HEAD,
+        move ttf_opentype.build_head_table(
+            1000u16,
+            ttf_opentype.Rect { x_min: 0i16, y_min: -200i16, x_max: 800i16, y_max: 800i16 },
+            0u16,
+            .Short,
+        ),
+    )
+    fb.add_table(ttf_opentype.TAG_HHEA, move ttf_opentype.build_hhea_table(800i16, -200i16, 0i16, 600u16, 2u16))
+    fb.add_table(ttf_opentype.TAG_MAXP, move ttf_opentype.build_maxp_table(2u16, false))
+    fb.add_table(ttf_opentype.TAG_HMTX, move ttf_opentype.build_hmtx_table([500u16, 600u16], [10i16, 20i16], []))
+    let segs: [ttf_opentype.Cmap4Segment; 1] = [
+        ttf_opentype.Cmap4Segment { start_code: 0x0041u16, end_code: 0x0041u16, id_delta: -64i16 },
+    ]
+    let sub4: Vec<u8> = ttf_opentype.build_cmap_format4_subtable(segs)
+    let cmap_in: Vec<ttf_opentype.CmapSubtableInput> = [
+        ttf_opentype.CmapSubtableInput { platform_id: .Windows, encoding_id: 1u16, data: move sub4 },
+    ]
+    fb.add_table(ttf_opentype.TAG_CMAP, move ttf_opentype.build_cmap_table(cmap_in))
+    let g0: Vec<u8> = ttf_opentype.build_simple_glyph(
+        [2u16],
+        [
+            ttf_opentype.SimplePoint { x: 0i16, y: 0i16, on_curve: true },
+            ttf_opentype.SimplePoint { x: 200i16, y: 500i16, on_curve: true },
+            ttf_opentype.SimplePoint { x: 400i16, y: 0i16, on_curve: true },
+        ],
+    )
+    let g1: Vec<u8> = ttf_opentype.build_simple_glyph(
+        [2u16],
+        [
+            ttf_opentype.SimplePoint { x: 10i16, y: 0i16, on_curve: true },
+            ttf_opentype.SimplePoint { x: 250i16, y: 600i16, on_curve: false },
+            ttf_opentype.SimplePoint { x: 500i16, y: 0i16, on_curve: true },
+        ],
+    )
+    let glyphs: Vec<Vec<u8>> = [move g0, move g1]
+    let lg: (Vec<u8>, Vec<u8>) = ttf_opentype.build_loca_and_glyf(glyphs, false)
+    fb.add_table(ttf_opentype.TAG_LOCA, move lg.0)
+    fb.add_table(ttf_opentype.TAG_GLYF, move lg.1)
+    let font_bin: Vec<u8> = fb.build()
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_u32_be(FIXTURE_MAGIC)
+    stream.push_u32_be(1u32) // font_count
+    stream.push_u32_be(2u32) // cp_count
+    stream.push_u32_be(1u32) // kern_count
+    stream.push_u32_be(2u32) // outline_count
+    stream.push_u32_be(0x0041u32)
+    stream.push_u32_be(0x0042u32)
+    stream.push_u16_be(0u16)
+    stream.push_u16_be(1u16)
+    stream.push_u16_be(0u16)
+    stream.push_u16_be(1u16)
+    stream.push_u32_be(font_bin.len().to_u32())
+    stream.push_bytes(font_bin.view_of())
+
+    let cs: u64 = one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

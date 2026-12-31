@@ -115,3 +115,11 @@ repo	exit_code	elapsed_s	summary
 114-thrift-wire	0	2.04	ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0
 115-java-classfile	0	1.56	ok listed=0 picked=18 executed=18 passed=18 failed=0 skipped=0 refused=0
 116-bzip2	0	1.09	ok listed=0 picked=18 executed=18 passed=18 failed=0 skipped=0 refused=0
+117-python-ast	0	1.49	ok listed=0 picked=24 executed=24 passed=24 failed=0 skipped=0 refused=0 
+118-shapefile-dbf	0	0.86	ok listed=0 picked=21 executed=21 passed=21 failed=0 skipped=0 refused=0
+119-dicom-wire	0	0.96	ok listed=0 picked=18 executed=18 passed=18 failed=0 skipped=0 refused=0
+120-ttf-opentype	0	1.51	ok listed=0 picked=24 executed=24 passed=24 failed=0 skipped=0 refused=0
+121-amqp-wire	0	1.61	ok listed=0 picked=30 executed=30 passed=30 failed=0 skipped=0 refused=0
+122-mysql-wire	0	1.43	ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0
+123-bgp-mrt-wire	0	1.30	ok listed=0 picked=30 executed=30 passed=30 failed=0 skipped=0 refused=0
+124-socks-proxy-wire	0	0.91	ok listed=0 picked=28 executed=28 passed=28 failed=0 skipped=0 refused=0

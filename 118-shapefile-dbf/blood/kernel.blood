@@ -1,0 +1,338 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@inline(always)
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+fn mix_f64(h: u64, v: f64) -> u64 {
+    mix(h, std.f64.to_bits(v))
+}
+
+@inline(always)
+@overflow(wrap)
+fn fold_bbox_2d(h0: u64, b: shapefile_dbf.BBox2D) -> u64 {
+    let h: u64 = mix_f64(h0, b.xmin)
+    h = mix_f64(h, b.ymin)
+    h = mix_f64(h, b.xmax)
+    mix_f64(h, b.ymax)
+}
+
+@inline(always)
+@overflow(wrap)
+fn fold_bbox_4d(h0: u64, b: shapefile_dbf.BBox) -> u64 {
+    let h: u64 = mix_f64(h0, b.xmin)
+    h = mix_f64(h, b.ymin)
+    h = mix_f64(h, b.xmax)
+    h = mix_f64(h, b.ymax)
+    h = mix_f64(h, b.zmin)
+    h = mix_f64(h, b.zmax)
+    h = mix_f64(h, b.mmin)
+    mix_f64(h, b.mmax)
+}
+
+@inline(always)
+@overflow(wrap)
+fn fold_header(h0: u64, hdr: shapefile_dbf.ShpHeader) -> u64 {
+    let h: u64 = mix(h0, hdr.shape_type.to_code().to_u64())
+    h = mix(h, hdr.file_length_words.to_u64())
+    fold_bbox_4d(h, hdr.bbox)
+}
+
+@overflow(wrap)
+fn fold_shape(h0: u64, shape: shapefile_dbf.Shape) -> u64 {
+    match shape {
+        .NullShape => mix(h0, 0u64),
+        .Point(p) => mix_f64(mix_f64(mix(h0, 1u64), p.x), p.y),
+        .PointM(p) => mix_f64(mix_f64(mix_f64(mix(h0, 21u64), p.x), p.y), p.m),
+        .PointZ(p) => mix_f64(mix_f64(mix_f64(mix_f64(mix(h0, 11u64), p.x), p.y), p.z), p.m),
+        .PolyLine(pl) => {
+            let h: u64 = fold_bbox_2d(mix(h0, 3u64), pl.bbox)
+            let nparts: u64 = pl.parts.len()
+            let npts: u64 = pl.points.len()
+            h = mix(mix(h, nparts), npts)
+            let p: u64 = 0u64
+            while p < nparts {
+                let s: u64 = pl.parts[p].to_u64()
+                let e: u64 = if p + 1u64 < nparts { pl.parts[p + 1u64].to_u64() } else { npts }
+                h = mix(h, e - s)
+                let i: u64 = s
+                while i < e {
+                    let pt: shapefile_dbf.Point = pl.points[i]
+                    h = mix_f64(mix_f64(h, pt.x), pt.y)
+                    i += 1u64
+                }
+                p += 1u64
+            }
+            h
+        },
+        .Polygon(pg) => {
+            let h: u64 = fold_bbox_2d(mix(h0, 5u64), pg.bbox)
+            let nparts: u64 = pg.parts.len()
+            let npts: u64 = pg.points.len()
+            h = mix(mix(h, nparts), npts)
+            let p: u64 = 0u64
+            while p < nparts {
+                let s: u64 = pg.parts[p].to_u64()
+                let e: u64 = if p + 1u64 < nparts { pg.parts[p + 1u64].to_u64() } else { npts }
+                let ring: [shapefile_dbf.Point] = pg.points.view_of()[s..e]
+                let tag: u64 = if shapefile_dbf.is_outer_ring(ring) { 1u64 } else { 2u64 }
+                h = mix(mix(h, tag), e - s)
+                let i: u64 = s
+                while i < e {
+                    let pt: shapefile_dbf.Point = pg.points[i]
+                    h = mix_f64(mix_f64(h, pt.x), pt.y)
+                    i += 1u64
+                }
+                p += 1u64
+            }
+            h
+        },
+        .MultiPoint(mp) => {
+            let h: u64 = fold_bbox_2d(mix(h0, 8u64), mp.bbox)
+            let npts: u64 = mp.points.len()
+            h = mix(h, npts)
+            let i: u64 = 0u64
+            while i < npts {
+                let pt: shapefile_dbf.Point = mp.points[i]
+                h = mix_f64(mix_f64(h, pt.x), pt.y)
+                i += 1u64
+            }
+            h
+        },
+        .MultiPointM(mp) => {
+            let h: u64 = fold_bbox_2d(mix(h0, 28u64), mp.bbox)
+            h = mix_f64(mix_f64(h, mp.mmin), mp.mmax)
+            let npts: u64 = mp.points.len()
+            h = mix(h, npts)
+            let i: u64 = 0u64
+            while i < npts {
+                let pt: shapefile_dbf.PointM = mp.points[i]
+                h = mix_f64(mix_f64(mix_f64(h, pt.x), pt.y), pt.m)
+                i += 1u64
+            }
+            h
+        },
+        .MultiPointZ(mp) => {
+            let h: u64 = fold_bbox_4d(mix(h0, 18u64), mp.bbox)
+            let npts: u64 = mp.points.len()
+            h = mix(h, npts)
+            let i: u64 = 0u64
+            while i < npts {
+                let pt: shapefile_dbf.PointZ = mp.points[i]
+                h = mix_f64(mix_f64(mix_f64(mix_f64(h, pt.x), pt.y), pt.z), pt.m)
+                i += 1u64
+            }
+            h
+        },
+        .PolyLineM(pl) => {
+            let h: u64 = fold_bbox_2d(mix(h0, 23u64), pl.bbox)
+            h = mix_f64(mix_f64(h, pl.mmin), pl.mmax)
+            let nparts: u64 = pl.parts.len()
+            let npts: u64 = pl.points.len()
+            h = mix(mix(h, nparts), npts)
+            let p: u64 = 0u64
+            while p < nparts {
+                let s: u64 = pl.parts[p].to_u64()
+                let e: u64 = if p + 1u64 < nparts { pl.parts[p + 1u64].to_u64() } else { npts }
+                h = mix(h, e - s)
+                let i: u64 = s
+                while i < e {
+                    let pt: shapefile_dbf.PointM = pl.points[i]
+                    h = mix_f64(mix_f64(mix_f64(h, pt.x), pt.y), pt.m)
+                    i += 1u64
+                }
+                p += 1u64
+            }
+            h
+        },
+        .PolyLineZ(pl) => {
+            let h: u64 = fold_bbox_4d(mix(h0, 13u64), pl.bbox)
+            let nparts: u64 = pl.parts.len()
+            let npts: u64 = pl.points.len()
+            h = mix(mix(h, nparts), npts)
+            let p: u64 = 0u64
+            while p < nparts {
+                let s: u64 = pl.parts[p].to_u64()
+                let e: u64 = if p + 1u64 < nparts { pl.parts[p + 1u64].to_u64() } else { npts }
+                h = mix(h, e - s)
+                let i: u64 = s
+                while i < e {
+                    let pt: shapefile_dbf.PointZ = pl.points[i]
+                    h = mix_f64(mix_f64(mix_f64(mix_f64(h, pt.x), pt.y), pt.z), pt.m)
+                    i += 1u64
+                }
+                p += 1u64
+            }
+            h
+        },
+        .PolygonM(pg) => {
+            let h: u64 = fold_bbox_2d(mix(h0, 25u64), pg.bbox)
+            h = mix_f64(mix_f64(h, pg.mmin), pg.mmax)
+            let nparts: u64 = pg.parts.len()
+            let npts: u64 = pg.points.len()
+            h = mix(mix(h, nparts), npts)
+            let p: u64 = 0u64
+            while p < nparts {
+                let s: u64 = pg.parts[p].to_u64()
+                let e: u64 = if p + 1u64 < nparts { pg.parts[p + 1u64].to_u64() } else { npts }
+                let ring: [shapefile_dbf.PointM] = pg.points.view_of()[s..e]
+                let tag: u64 = if shapefile_dbf.is_outer_ring_m(ring) { 1u64 } else { 2u64 }
+                h = mix(mix(h, tag), e - s)
+                let i: u64 = s
+                while i < e {
+                    let pt: shapefile_dbf.PointM = pg.points[i]
+                    h = mix_f64(mix_f64(mix_f64(h, pt.x), pt.y), pt.m)
+                    i += 1u64
+                }
+                p += 1u64
+            }
+            h
+        },
+        .PolygonZ(pg) => {
+            let h: u64 = fold_bbox_4d(mix(h0, 15u64), pg.bbox)
+            let nparts: u64 = pg.parts.len()
+            let npts: u64 = pg.points.len()
+            h = mix(mix(h, nparts), npts)
+            let p: u64 = 0u64
+            while p < nparts {
+                let s: u64 = pg.parts[p].to_u64()
+                let e: u64 = if p + 1u64 < nparts { pg.parts[p + 1u64].to_u64() } else { npts }
+                let ring: [shapefile_dbf.PointZ] = pg.points.view_of()[s..e]
+                let tag: u64 = if shapefile_dbf.is_outer_ring_z(ring) { 1u64 } else { 2u64 }
+                h = mix(mix(h, tag), e - s)
+                let i: u64 = s
+                while i < e {
+                    let pt: shapefile_dbf.PointZ = pg.points[i]
+                    h = mix_f64(mix_f64(mix_f64(mix_f64(h, pt.x), pt.y), pt.z), pt.m)
+                    i += 1u64
+                }
+                p += 1u64
+            }
+            h
+        },
+        .MultiPatch(mp) => {
+            let h: u64 = fold_bbox_4d(mix(h0, 31u64), mp.bbox)
+            let nparts: u64 = mp.parts.len()
+            let npts: u64 = mp.points.len()
+            h = mix(mix(h, nparts), npts)
+            let p: u64 = 0u64
+            while p < nparts {
+                let s: u64 = mp.parts[p].to_u64()
+                let e: u64 = if p + 1u64 < nparts { mp.parts[p + 1u64].to_u64() } else { npts }
+                h = mix(mix(h, mp.part_types[p].to_code().to_u64()), e - s)
+                let i: u64 = s
+                while i < e {
+                    let pt: shapefile_dbf.PointZ = mp.points[i]
+                    h = mix_f64(mix_f64(mix_f64(mix_f64(h, pt.x), pt.y), pt.z), pt.m)
+                    i += 1u64
+                }
+                p += 1u64
+            }
+            h
+        },
+    }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 4u64 {
+        return REJECTED
+    }
+    let h: u64 = FNV_OFFSET
+    let pos: u64 = 0u64
+    let file_count: u64 = 0u64
+    while pos < n {
+        if pos + 4u64 > n {
+            return REJECTED
+        }
+        let seg_len: u64 = std.bytes.load_u32_le(data, pos).to_u64()
+        pos += 4u64
+        if seg_len == 0u64 || pos + seg_len > n {
+            return REJECTED
+        }
+        let slice: [u8] = data[pos..pos + seg_len]
+        pos += seg_len
+
+        let reader: shapefile_dbf.ShpReader = try { shapefile_dbf.ShpReader.new(slice)? } catch { _ => return REJECTED }
+        h = fold_header(h, reader.header())
+        let shape_count: u64 = 0u64
+        loop {
+            let item: Option<shapefile_dbf.Shape> = try { reader.next_shape()? } catch { _ => return REJECTED }
+            match item {
+                .Some(shape) => {
+                    h = fold_shape(h, shape)
+                    shape_count += 1u64
+                },
+                .None => break,
+            }
+        }
+        h = mix(h, shape_count)
+        file_count += 1u64
+    }
+    if file_count == 0u64 {
+        return REJECTED
+    }
+    mix(h, file_count)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i += 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let w1: shapefile_dbf.ShpWriter = shapefile_dbf.ShpWriter.new(.PointZ)
+    w1.write_shape(.PointZ(shapefile_dbf.PointZ.new(1.5, -2.25, 100.0, 5.0)))?
+    let o1: shapefile_dbf.ShpOutput = w1.finish()
+
+    let w2: shapefile_dbf.ShpWriter = shapefile_dbf.ShpWriter.new(.Polygon)
+    let pg: shapefile_dbf.Polygon = shapefile_dbf.Polygon.from_parts(
+        [0u32, 5u32],
+        [
+            shapefile_dbf.Point.new(0.0, 0.0),
+            shapefile_dbf.Point.new(0.0, 10.0),
+            shapefile_dbf.Point.new(10.0, 10.0),
+            shapefile_dbf.Point.new(10.0, 0.0),
+            shapefile_dbf.Point.new(0.0, 0.0),
+            shapefile_dbf.Point.new(2.0, 2.0),
+            shapefile_dbf.Point.new(6.0, 2.0),
+            shapefile_dbf.Point.new(6.0, 6.0),
+            shapefile_dbf.Point.new(2.0, 6.0),
+            shapefile_dbf.Point.new(2.0, 2.0),
+        ],
+    )
+    w2.write_shape(.Polygon(move pg))?
+    let o2: shapefile_dbf.ShpOutput = w2.finish()
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_u32_le(o1.shp.len().to_u32())
+    buf.push_bytes(o1.shp.view_of())
+    buf.push_u32_le(o2.shp.len().to_u32())
+    buf.push_bytes(o2.shp.view_of())
+
+    let p: u64 = one_call(buf.view_of())
+    assert p != REJECTED
+    assert run_kernel(buf.view_of(), 0u32, 1u32) == p
+    assert one_call([0u8]) == REJECTED
+    assert one_call([10u8, 0u8, 0u8, 0u8, 1u8, 2u8]) == REJECTED
+}
