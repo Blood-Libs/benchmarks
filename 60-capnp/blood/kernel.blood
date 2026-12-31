@@ -1,0 +1,232 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i = i + 1u64
+    }
+    h
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 8u64 {
+        return REJECTED
+    }
+    // Check container magic "CPNP"
+    if data[0u64] != 0x43u8
+        || data[1u64] != 0x50u8
+        || data[2u64] != 0x4Eu8
+        || data[3u64] != 0x50u8
+    {
+        return REJECTED
+    }
+
+    let msg_count: u64 = std.bytes.load_u32_le(data, 4u64).to_u64()
+    if msg_count == 0u64 {
+        return REJECTED
+    }
+
+    let opts: capnp.ReaderOptions = capnp.ReaderOptions.default()
+    let h: u64 = mix(FNV_OFFSET, msg_count)
+    let pos: u64 = 8u64
+    let idx: u64 = 0u64
+
+    while idx < msg_count {
+        if pos + 8u64 > n {
+            return REJECTED
+        }
+        let msg_len: u64 = std.bytes.load_u32_le(data, pos).to_u64()
+        let reserved: u32 = std.bytes.load_u32_le(data, pos + 4u64)
+        if reserved != 0u32 || msg_len < 16u64 || (msg_len & 7u64) != 0u64 {
+            return REJECTED
+        }
+        pos = pos + 8u64
+        if msg_len > n - pos {
+            return REJECTED
+        }
+        let msg_slice: [u8] = data[pos..(pos + msg_len)]
+        pos = pos + msg_len
+
+        // 1) Zero-copy flat-slice decode + zero-alloc canonical preorder validation
+        let (view, trail) = try {
+            capnp.take_message_from_flat_slice(msg_slice, opts)?
+        } catch {
+            _ => return REJECTED,
+        }
+        if trail.len() != 0u64 {
+            return REJECTED
+        }
+        let canon0: bool = try {
+            capnp.is_canonical_message(view)?
+        } catch {
+            _ => return REJECTED,
+        }
+        if !canon0 {
+            return REJECTED
+        }
+
+        // 2) Deep-copy into MessageBuilder and compress via official Cap'n Proto packed stream
+        let seg_words: u32 = view.size_in_words().to_u32()
+        let builder: capnp.MessageBuilder = capnp.MessageBuilder.with_strategy(seg_words, .GrowHeuristically)
+        let lim_cp: capnp.ReadLimiter = view.new_limiter()
+        let root_ptr: capnp.PointerReader = try {
+            view.root_pointer(mut lim_cp)?
+        } catch {
+            _ => return REJECTED,
+        }
+        try {
+            builder.set_root_from_pointer(root_ptr, mut lim_cp)?
+        } catch {
+            _ => return REJECTED,
+        }
+        let packed: Vec<u8> = try {
+            capnp.write_packed_message(builder)?
+        } catch {
+            _ => return REJECTED,
+        }
+
+        let packed_slice: [u8] = packed.view_of()
+        h = mix(h, packed_slice.len())
+        h = fold_bytes(h, packed_slice)
+
+        // 3) Unpack packed stream + validate canonical form on unpacked message
+        let (unpacked_msg, packed_trail) = try {
+            capnp.take_packed_message(packed_slice, opts)?
+        } catch {
+            _ => return REJECTED,
+        }
+        if packed_trail.len() != 0u64 {
+            return REJECTED
+        }
+        let uview: capnp.MessageView = unpacked_msg.view()
+        let canon1: bool = try {
+            capnp.is_canonical_message(uview)?
+        } catch {
+            _ => return REJECTED,
+        }
+        if !canon1 {
+            return REJECTED
+        }
+
+        // 4) Zero-copy struct traversal (u64, u32, bool, f64, Text, Data, List(FourBytes))
+        let lim: capnp.ReadLimiter = uview.new_limiter()
+        let sr: capnp.StructReader = try {
+            uview.root_struct(mut lim)?
+        } catch {
+            _ => return REJECTED,
+        }
+        let id: u64 = sr.get_u64(0u64, 0u64)
+        let flags: u32 = sr.get_u32(2u64, 0u32)
+        let active: bool = sr.get_bool(96u64, false)
+        let score: f64 = sr.get_f64(2u64, 0.0)
+        let name: [u8] = try {
+            sr.get_text(0u64, mut lim)?
+        } catch {
+            _ => return REJECTED,
+        }
+        let payload: [u8] = try {
+            sr.get_data(1u64, mut lim)?
+        } catch {
+            _ => return REJECTED,
+        }
+        let metrics: capnp.ListReader = try {
+            sr.get_list(2u64, .FourBytes, mut lim)?
+        } catch {
+            _ => return REJECTED,
+        }
+
+        h = mix(h, id)
+        h = mix(h, flags.to_u64())
+        h = mix(h, if active { 1u64 } else { 0u64 })
+        h = mix(h, std.f64.to_bits(score))
+        h = fold_bytes(mix(h, name.len()), name)
+        h = fold_bytes(mix(h, payload.len()), payload)
+
+        let mlen: u32 = metrics.len()
+        h = mix(h, mlen.to_u64())
+        let mi: u32 = 0u32
+        while mi < mlen {
+            let mv: u32 = try {
+                metrics.get_u32(mi)?
+            } catch {
+                _ => return REJECTED,
+            }
+            h = mix(h, mv.to_u64())
+            mi = mi + 1u32
+        }
+
+        idx = idx + 1u64
+    }
+
+    if pos != n {
+        return REJECTED
+    }
+
+    mix(h, msg_count)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    // Build a valid canonical Cap'n Proto message (data_words=3, ptr_count=3) and wrap in CPNP
+    let mb: capnp.MessageBuilder = capnp.MessageBuilder.with_strategy(64u32, .GrowHeuristically)
+    let root: capnp.StructBuilder = mb.init_root_struct(capnp.StructSize.new(3u16, 3u16))?
+    root.set_u64(mut mb, 0u64, 0x1122_3344_5566_7788u64, 0u64)?
+    root.set_u32(mut mb, 2u64, 0x0000_02a5u32, 0u32)?
+    root.set_bool(mut mb, 96u64, true)?
+    root.set_f64(mut mb, 2u64, 42.5, 0.0)?
+    root.set_text(mut mb, 0u64, "rpc.serviço/smoke-001")?
+    root.set_data(mut mb, 1u64, b"\x00\x00\x00\x00\x00\x00\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08\xaa\x00\xbb")?
+    let ml: capnp.ListBuilder = root.init_list(mut mb, 2u64, .FourBytes, 3u32)?
+    ml.set_u32(mut mb, 0u32, 10u32)?
+    ml.set_u32(mut mb, 1u32, 0u32)?
+    ml.set_u32(mut mb, 2u32, 0xdead_0001u32)?
+
+    let framed: Vec<u8> = capnp.write_message_to_bytes(mb)
+    let container: Vec<u8> = Vec.with_capacity<u8>(16u64 + framed.len())
+    // "CPNP" + count=1
+    container.push(0x43u8)
+    container.push(0x50u8)
+    container.push(0x4Eu8)
+    container.push(0x50u8)
+    container.push_u32_le(1u32)
+    // Record header: byte_len + reserved=0
+    container.push_u32_le(framed.len().to_u32())
+    container.push_u32_le(0u32)
+    container.push_bytes(framed.view_of())
+
+    let p: u64 = one_call(container.view_of())
+    assert p != REJECTED
+    assert run_kernel(container.view_of(), 0u32, 1u32) == p
+    assert one_call([0u8]) == REJECTED
+    assert one_call([0x43u8, 0x50u8, 0x4Eu8, 0x50u8, 0u8, 0u8, 0u8, 0u8]) == REJECTED
+}

@@ -1,0 +1,286 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i = i + 1u64
+    }
+    h
+}
+
+fn read_u32_le(data: [u8], pos: u64) -> u64 {
+    let b0: u64 = data[pos].to_u64()
+    let b1: u64 = data[pos + 1u64].to_u64()
+    let b2: u64 = data[pos + 2u64].to_u64()
+    let b3: u64 = data[pos + 3u64].to_u64()
+    b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)
+}
+
+fn read_u16_le(data: [u8], pos: u64) -> u64 {
+    let b0: u64 = data[pos].to_u64()
+    let b1: u64 = data[pos + 1u64].to_u64()
+    b0 | (b1 << 8u64)
+}
+
+fn make_node(id: u64) -> raft.RawNode<raft.MemStorage> fails { raft.RaftError } {
+    let store: raft.MemStorage = raft.MemStorage.new_with_voters([1u64, 2u64, 3u64])
+    let cfg: raft.Config = raft.Config.new(id)
+    cfg.election_tick = 10u64
+    cfg.heartbeat_tick = 2u64
+    cfg.max_size_per_msg = 1_048_576u64
+    cfg.max_inflight_msgs = 256u64
+    cfg.pre_vote = false
+    raft.RawNode.new(cfg, move store)?
+}
+
+fn process_ready(
+    mut rn: raft.RawNode<raft.MemStorage>,
+    mut outbox: Vec<raft.Message>,
+    mut applied: Vec<raft.Entry>,
+) -> bool fails { raft.RaftError } {
+    if !rn.has_ready() {
+        return false
+    }
+    let rd: raft.Ready = rn.ready()
+
+    let imm_msgs: Vec<raft.Message> = rd.take_messages()
+    for m in move imm_msgs {
+        outbox.push(move m)
+    }
+
+    let imm_ents: Vec<raft.Entry> = rd.take_committed_entries()
+    for e in move imm_ents {
+        applied.push(move e)
+    }
+
+    if !rd.entries.is_empty() {
+        rn.raft.raft_log.store.append(rd.entries.view_of())?
+    }
+
+    match rd.hs {
+        .Some(hs) => rn.raft.raft_log.store.set_hard_state(hs),
+        .None => {}
+    }
+
+    let p_msgs: Vec<raft.Message> = rd.take_persisted_messages()
+    for m in move p_msgs {
+        outbox.push(move m)
+    }
+
+    let lr: raft.LightReady = rn.advance(move rd)
+
+    match lr.commit_index {
+        .Some(commit) => {
+            let hs2: raft.HardState = rn.raft.raft_log.store.hard_state()
+            hs2.commit = commit
+            rn.raft.raft_log.store.set_hard_state(hs2)
+        }
+        .None => {}
+    }
+
+    let lr_msgs: Vec<raft.Message> = lr.take_messages()
+    for m in move lr_msgs {
+        outbox.push(move m)
+    }
+
+    let lr_ents: Vec<raft.Entry> = lr.take_committed_entries()
+    for e in move lr_ents {
+        applied.push(move e)
+    }
+
+    rn.advance_apply()
+    true
+}
+
+fn drain_cluster(
+    mut nodes: Vec<raft.RawNode<raft.MemStorage>>,
+    mut applied: Vec<Vec<raft.Entry>>,
+) -> bool fails { raft.RaftError } {
+    let outbox: Vec<raft.Message> = Vec.new<raft.Message>()
+    let round: u64 = 0u64
+    while round < 512u64 {
+        let progressed: bool = false
+        for i in 0u64..3u64 {
+            if process_ready(mut nodes[i], mut outbox, mut applied[i])? {
+                progressed = true
+            }
+        }
+        if outbox.is_empty() {
+            if !progressed {
+                return true
+            }
+            round = round + 1u64
+            continue
+        }
+        let batch: Vec<raft.Message> = std.mem.take(mut outbox)
+        for m in move batch {
+            let dest: u64 = m.to
+            if dest >= 1u64 && dest <= 3u64 {
+                nodes[dest - 1u64].step(move m)?
+            }
+        }
+        round = round + 1u64
+    }
+    false
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 4u64 {
+        return REJECTED
+    }
+    let count: u64 = read_u32_le(data, 0u64)
+    if count == 0u64 {
+        return REJECTED
+    }
+
+    // Parse binary proposal spans first (strict length validation)
+    let starts: Vec<u64> = Vec.with_capacity<u64>(count)
+    let ends: Vec<u64> = Vec.with_capacity<u64>(count)
+    let pos: u64 = 4u64
+    for _ in 0u64..count {
+        if pos + 2u64 > n {
+            return REJECTED
+        }
+        let plen: u64 = read_u16_le(data, pos)
+        pos = pos + 2u64
+        if pos + plen > n {
+            return REJECTED
+        }
+        starts.push(pos)
+        ends.push(pos + plen)
+        pos = pos + plen
+    }
+    if pos != n {
+        return REJECTED
+    }
+
+    // Initialize 3-node in-memory Raft cluster (ids = 1, 2, 3)
+    let nodes: Vec<raft.RawNode<raft.MemStorage>> = Vec.with_capacity<raft.RawNode<raft.MemStorage>>(3u64)
+    let applied: Vec<Vec<raft.Entry>> = Vec.with_capacity<Vec<raft.Entry>>(3u64)
+    for id in 1u64..4u64 {
+        let rn: raft.RawNode<raft.MemStorage> = try {
+            make_node(id)?
+        } catch {
+            _ => return REJECTED,
+        }
+        nodes.push(move rn)
+        applied.push(Vec.with_capacity<raft.Entry>(count + 1u64))
+    }
+
+    // Explicitly elect node 1 and drain until leader_id == 1 on all 3 nodes
+    let elect_ok: bool = try {
+        nodes[0u64].campaign()?
+        drain_cluster(mut nodes, mut applied)?
+    } catch {
+        _ => return REJECTED,
+    }
+    if !elect_ok {
+        return REJECTED
+    }
+    for i in 0u64..3u64 {
+        if nodes[i].raft.leader_id != 1u64 {
+            return REJECTED
+        }
+    }
+
+    // Propose all entries on leader (node 1) in batches of 5
+    let idx: u64 = 0u64
+    while idx < count {
+        let batch_end: u64 = idx + 5u64
+        if batch_end > count {
+            batch_end = count
+        }
+        let step_ok: bool = try {
+            let k: u64 = idx
+            while k < batch_end {
+                let s: u64 = starts[k]
+                let e: u64 = ends[k]
+                let payload: Vec<u8> = Vec.with_capacity<u8>(e - s)
+                let p: u64 = s
+                while p < e {
+                    payload.push(data[p])
+                    p = p + 1u64
+                }
+                nodes[0u64].propose(Vec.new<u8>(), move payload)?
+                k = k + 1u64
+            }
+            drain_cluster(mut nodes, mut applied)?
+        } catch {
+            _ => return REJECTED,
+        }
+        if !step_ok {
+            return REJECTED
+        }
+        idx = batch_end
+    }
+
+    // Verify all 3 nodes committed and applied 1 election no-op + count proposals
+    let expected_total: u64 = count + 1u64
+    let h: u64 = FNV_OFFSET
+    for i in 0u64..3u64 {
+        let term: u64 = nodes[i].raft.term
+        let committed: u64 = nodes[i].raft.raft_log.committed
+        let entry_count: u64 = applied[i].len()
+        if committed != expected_total || entry_count != expected_total {
+            return REJECTED
+        }
+        h = mix(h, i + 1u64)
+        h = mix(h, term)
+        h = mix(h, committed)
+        h = mix(h, entry_count)
+        for j in 0u64..entry_count {
+            let ent: view raft.Entry = applied[i][j]
+            h = mix(h, ent.index)
+            h = mix(h, ent.term)
+            let eb: [u8] = ent.data.view_of()
+            h = fold_bytes(mix(h, eb.len()), eb)
+        }
+    }
+
+    mix(h, count)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    // 2 tiny proposals encoded in the exact binary format
+    let sample: [u8] = [
+        2u8, 0u8, 0u8, 0u8,
+        5u8, 0u8, 104u8, 101u8, 108u8, 108u8, 111u8,
+        5u8, 0u8, 119u8, 111u8, 114u8, 108u8, 100u8,
+    ]
+    let p: u64 = one_call(sample)
+    assert p != REJECTED
+    assert run_kernel(sample, 0u32, 1u32) == p
+    assert one_call([0u8, 0u8, 0u8, 0u8]) == REJECTED
+    assert one_call([1u8, 0u8]) == REJECTED
+}

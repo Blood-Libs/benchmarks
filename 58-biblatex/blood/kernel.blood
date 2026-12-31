@@ -1,0 +1,259 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i = i + 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+fn fold_str(h0: u64, s: str) -> u64 {
+    let b: [u8] = s
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+fn str_gt(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let an: u64 = ab.len()
+    let bn: u64 = bb.len()
+    let m: u64 = if an < bn { an } else { bn }
+    let i: u64 = 0u64
+    while i < m {
+        if ab[i] != bb[i] {
+            return ab[i] > bb[i]
+        }
+        i = i + 1u64
+    }
+    an > bn
+}
+
+fn sort_str_asc(mut arr: Vec<str>) {
+    let n: u64 = arr.len()
+    let gap: u64 = n / 2u64
+    while gap > 0u64 {
+        let i: u64 = gap
+        while i < n {
+            let tmp: str = arr[i].clone()
+            let j: u64 = i
+            while j >= gap && str_gt(arr[j - gap], tmp) {
+                arr[j] = arr[j - gap].clone()
+                j = j - gap
+            }
+            arr[j] = move tmp
+            i = i + 1u64
+        }
+        gap = gap / 2u64
+    }
+}
+
+@overflow(wrap)
+fn fold_datetime(h0: u64, dt: biblatex.Datetime) -> u64 {
+    let h: u64 = mix(h0, dt.year.to_i64().to_u64())
+    let m: u64 = match dt.month {
+        .Some(v) => v.to_u64(),
+        .None => 0u64,
+    }
+    let d: u64 = match dt.day {
+        .Some(v) => v.to_u64(),
+        .None => 0u64,
+    }
+    mix(mix(h, m), d)
+}
+
+@overflow(wrap)
+fn fold_date(h0: u64, d: biblatex.Date) -> u64 {
+    let h: u64 = mix(h0, if d.uncertain { 1u64 } else { 0u64 })
+    h = mix(h, if d.approximate { 1u64 } else { 0u64 })
+    match d.value {
+        .At(dt) => fold_datetime(mix(h, 1u64), dt),
+        .After(dt) => fold_datetime(mix(h, 2u64), dt),
+        .Before(dt) => fold_datetime(mix(h, 3u64), dt),
+        .Between(d1, d2) => fold_datetime(fold_datetime(mix(h, 4u64), d1), d2),
+    }
+}
+
+@overflow(wrap)
+fn fold_entry(h0: u64, entry: view biblatex.Entry) -> u64 {
+    let h: u64 = fold_str(h0, entry.key)
+    h = fold_str(h, entry.entry_type.as_str())
+
+    // Title (plain verbatim text)
+    let title_opt: Option<str> = try {
+        let chunks: Vec<biblatex.SpannedChunk> = entry.title()?
+        .Some(biblatex.format_verbatim(chunks.view_of()))
+    } catch {
+        _ => .None,
+    }
+    match title_opt {
+        .Some(t) => {
+            h = fold_str(mix(h, 1u64), t)
+        },
+        .None => {
+            h = mix(h, 0u64)
+        },
+    }
+
+    // Authors (PersonList)
+    let authors_opt: Option<biblatex.PersonList> = try {
+        .Some(entry.author()?)
+    } catch {
+        _ => .None,
+    }
+    match authors_opt {
+        .Some(pl) => {
+            h = mix(h, 1u64)
+            h = mix(h, if pl.and_others { 1u64 } else { 0u64 })
+            let pn: u64 = pl.people.len()
+            h = mix(h, pn)
+            let pi: u64 = 0u64
+            while pi < pn {
+                let p: view biblatex.Person = pl.people[pi]
+                h = fold_str(h, p.name)
+                h = fold_str(h, p.given_name)
+                h = fold_str(h, p.prefix)
+                h = fold_str(h, p.suffix)
+                pi = pi + 1u64
+            }
+        },
+        .None => {
+            h = mix(h, 0u64)
+        },
+    }
+
+    // Year / Date
+    let date_opt: Option<biblatex.Permissive<biblatex.Date>> = try {
+        .Some(entry.date()?)
+    } catch {
+        _ => .None,
+    }
+    match date_opt {
+        .Some(.Typed(d)) => {
+            h = fold_date(mix(h, 1u64), d)
+        },
+        .Some(.Chunks(cs)) => {
+            h = fold_str(mix(h, 2u64), biblatex.format_verbatim(cs.view_of()))
+        },
+        .None => {
+            h = mix(h, 0u64)
+        },
+    }
+
+    // Optional venue (journaltitle / booktitle) to verify @string macro expansion
+    let venue_opt: Option<str> = try {
+        let jc: Vec<biblatex.SpannedChunk> = entry.journal_title()?
+        .Some(biblatex.format_verbatim(jc.view_of()))
+    } catch {
+        _ => try {
+            let bc: Vec<biblatex.SpannedChunk> = entry.book_title()?
+            .Some(biblatex.format_verbatim(bc.view_of()))
+        } catch {
+            _ => .None,
+        },
+    }
+    match venue_opt {
+        .Some(v) => {
+            h = fold_str(mix(h, 1u64), v)
+        },
+        .None => {
+            h = mix(h, 0u64)
+        },
+    }
+
+    // Optional DOI
+    let doi_opt: Option<str> = try {
+        .Some(entry.doi()?)
+    } catch {
+        _ => .None,
+    }
+    match doi_opt {
+        .Some(d) => fold_str(mix(h, 1u64), d),
+        .None => mix(h, 0u64),
+    }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    if data.len() == 0u64 {
+        return REJECTED
+    }
+
+    let src: str = try { std.text.from_utf8_slice(data)? } catch { _ => return REJECTED }
+    let bib: biblatex.Bibliography = try { biblatex.Bibliography.parse(src)? } catch { _ => return REJECTED }
+    let count: u64 = bib.len()
+    if count == 0u64 {
+        return REJECTED
+    }
+
+    let keys: Vec<str> = bib.keys()
+    sort_str_asc(mut keys)
+
+    let h: u64 = FNV_OFFSET
+    let i: u64 = 0u64
+    let n: u64 = keys.len()
+    while i < n {
+        let .Some(entry) = bib.get(keys[i]) else {
+            return REJECTED
+        }
+        h = fold_entry(h, entry)
+        i = i + 1u64
+    }
+    mix(h, count)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let sample: str = r#"
+@preamble{ "Demo" }
+@string{JRN = "Journal of {CS}"}
+@article{zeta2024,
+  author = {Jo\~{a}o da Silva and M\"{u}ller, Hans},
+  title = {Fast {WASM} --- M\'etodos e Composi\c{c}\~{a}o},
+  journaltitle = JRN,
+  date = {2024-05-14},
+  doi = {10.1145/1234.5678},
+}
+@book{alpha2021,
+  author = {Fran\c{c}ois, Ren\'e and others},
+  title = {Systems Design},
+  year = {2021},
+  month = mar,
+}
+"#
+    let b: [u8] = sample
+    let p: u64 = one_call(b)
+    assert p != REJECTED
+    assert run_kernel(b, 0u32, 1u32) == p
+    assert one_call(b"") == REJECTED
+    assert one_call(b"@article{broken") == REJECTED
+}

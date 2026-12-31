@@ -1,0 +1,178 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h: u64, bs: [u8]) -> u64 {
+    let acc: u64 = h
+    let i: u64 = 0u64
+    let n: u64 = bs.len()
+    while i < n {
+        acc = (acc ^ bs[i].to_u64()) * FNV_PRIME
+        i = i + 1u64
+    }
+    acc
+}
+
+fn fold_str(h: u64, s: str) -> u64 {
+    let bs: [u8] = s
+    fold_bytes(mix(h, bs.len()), bs)
+}
+
+fn fold_opt_str(h: u64, opt: Option<str>) -> u64 {
+    match opt {
+        .Some(s) => fold_str(mix(h, 1u64), s),
+        .None => mix(h, 0u64),
+    }
+}
+
+@overflow(wrap)
+fn fold_u8x4(h: u64, bs: [u8; 4]) -> u64 {
+    let acc: u64 = h
+    for i in 0u64..4u64 {
+        acc = (acc ^ bs[i].to_u64()) * FNV_PRIME
+    }
+    acc
+}
+
+@overflow(wrap)
+fn fold_u8x16(h: u64, bs: [u8; 16]) -> u64 {
+    let acc: u64 = h
+    for i in 0u64..16u64 {
+        acc = (acc ^ bs[i].to_u64()) * FNV_PRIME
+    }
+    acc
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return REJECTED
+    }
+
+    let h: u64 = FNV_OFFSET
+    let rec_count: u64 = 0u64
+    let total_mechs: u64 = 0u64
+    let start: u64 = 0u64
+    let pos: u64 = 0u64
+
+    while true {
+        if pos == n || data[pos] == 0u8 {
+            if pos == start {
+                return REJECTED
+            }
+            let src: str = try {
+                std.text.from_utf8_slice(data[start..pos])?
+            } catch {
+                _ => return REJECTED,
+            }
+
+            let rec: dmarc_spf_dkim.SpfRecord = try {
+                dmarc_spf_dkim.parse_spf(src)?
+            } catch {
+                _ => return REJECTED,
+            }
+
+            let n_terms: u64 = rec.terms.len()
+            h = mix(h, n_terms)
+            for ti in 0u64..n_terms {
+                let .Some(term) = rec.terms.get_view(ti) else {
+                    return REJECTED
+                }
+                let qtag: u64 = match term.qualifier {
+                    .Pass => 1u64,
+                    .Fail => 2u64,
+                    .SoftFail => 3u64,
+                    .Neutral => 4u64,
+                }
+                h = mix(h, qtag)
+                match term.mechanism {
+                    .All => {
+                        h = mix(h, 1u64)
+                    },
+                    .Ip4 { addr, prefix } => {
+                        h = mix(h, 2u64)
+                        h = fold_u8x4(h, addr.octets)
+                        h = mix(h, prefix.to_u64())
+                    },
+                    .Ip6 { addr, prefix } => {
+                        h = mix(h, 3u64)
+                        h = fold_u8x16(h, addr.octets)
+                        h = mix(h, prefix.to_u64())
+                    },
+                    .A { domain_spec, cidr } => {
+                        h = mix(h, 4u64)
+                        h = fold_opt_str(h, domain_spec)
+                        h = mix(h, (cidr.v4 ?? 32u8).to_u64())
+                        h = mix(h, (cidr.v6 ?? 128u8).to_u64())
+                    },
+                    .Mx { domain_spec, cidr } => {
+                        h = mix(h, 5u64)
+                        h = fold_opt_str(h, domain_spec)
+                        h = mix(h, (cidr.v4 ?? 32u8).to_u64())
+                        h = mix(h, (cidr.v6 ?? 128u8).to_u64())
+                    },
+                    .Include { domain_spec } => {
+                        h = mix(h, 6u64)
+                        h = fold_str(h, domain_spec)
+                    },
+                    .Exists { domain_spec } => {
+                        h = mix(h, 7u64)
+                        h = fold_str(h, domain_spec)
+                    },
+                    .Ptr { .. } => {
+                        return REJECTED
+                    },
+                }
+            }
+
+            h = fold_opt_str(h, rec.redirect)
+            total_mechs = total_mechs + n_terms
+            rec_count = rec_count + 1u64
+
+            if pos == n {
+                break
+            }
+            start = pos + 1u64
+            pos = start
+            continue
+        }
+        pos = pos + 1u64
+    }
+
+    mix(mix(h, rec_count), total_mechs)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let sample: str = "v=spf1 ip4:203.0.113.0/24 ip6:2001:db8::/32 a:mail.example.com/24//64 mx include:_spf.google.com exists:%{i}._spf.example.com -all\0v=spf1 a//48 ~mx:smtp.acme.io/24 redirect=_spf.parent.example"
+    let bs: [u8] = sample
+    let p: u64 = one_call(bs)
+    assert p != REJECTED
+    assert run_kernel(bs, 0u32, 1u32) == p
+    assert one_call([]) == REJECTED
+    assert one_call([0u8]) == REJECTED
+}

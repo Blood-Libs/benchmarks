@@ -1,0 +1,173 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i = i + 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+fn fold_str(h0: u64, s: str) -> u64 {
+    let b: [u8] = s
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+fn find_byte(data: [u8], start: u64, end: u64, target: u8) -> u64 {
+    let i: u64 = start
+    while i < end {
+        if data[i] == target {
+            return i
+        }
+        i = i + 1u64
+    }
+    end
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return REJECTED
+    }
+
+    // Part 0: Rego v1 policy
+    let end0: u64 = find_byte(data, 0u64, n, 0u8)
+    if end0 == 0u64 || end0 >= n {
+        return REJECTED
+    }
+    let policy_src: str = try {
+        std.text.from_utf8_slice(data[0u64..end0])?
+    } catch {
+        _ => return REJECTED,
+    }
+
+    // Part 1: base JSON data document
+    let start1: u64 = end0 + 1u64
+    let end1: u64 = find_byte(data, start1, n, 0u8)
+    if end1 <= start1 || end1 >= n {
+        return REJECTED
+    }
+    let data_json: str = try {
+        std.text.from_utf8_slice(data[start1..end1])?
+    } catch {
+        _ => return REJECTED,
+    }
+
+    let eng: rego.Engine = rego.Engine.new()
+    let loaded_ok: bool = try {
+        let _pkg: str = eng.add_policy("authz.rego", policy_src)?
+        eng.add_data_json(data_json)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !loaded_ok {
+        return REJECTED
+    }
+
+    let h: u64 = FNV_OFFSET
+    let input_count: u64 = 0u64
+    let pos: u64 = end1 + 1u64
+
+    while pos <= n {
+        let end: u64 = find_byte(data, pos, n, 0u8)
+        if end > pos {
+            let input_json: str = try {
+                std.text.from_utf8_slice(data[pos..end])?
+            } catch {
+                _ => return REJECTED,
+            }
+            let eval_res: Option<(rego.Value, rego.Value)> = try {
+                eng.set_input_json(input_json)?
+                let allow_v: rego.Value = eng.eval_rule("data.authz.allow")?
+                let roles_v: rego.Value = eng.eval_rule("data.authz.matched_roles")?
+                Option.Some((move allow_v, move roles_v))
+            } catch {
+                _ => Option.None,
+            }
+            let (allow_v, roles_v) = match eval_res {
+                .Some(pair) => pair,
+                .None => return REJECTED,
+            }
+
+            let allowed: bool = match allow_v {
+                .Bool(b) => b,
+                _ => return REJECTED,
+            }
+            h = mix(h, if allowed { 1u64 } else { 0u64 })
+
+            match roles_v {
+                .Set(items) => {
+                    let rlen: u64 = items.len()
+                    h = mix(h, rlen)
+                    // rego.Value.Set keeps items canonically sorted in UTF-8 order
+                    for ri in 0u64..rlen {
+                        match items[ri] {
+                            .String(role_name) => {
+                                h = fold_str(h, role_name)
+                            },
+                            _ => return REJECTED,
+                        }
+                    }
+                },
+                _ => return REJECTED,
+            }
+
+            input_count = input_count + 1u64
+        }
+        if end == n {
+            break
+        }
+        pos = end + 1u64
+    }
+
+    if input_count == 0u64 {
+        return REJECTED
+    }
+    mix(h, input_count)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let pol: str = "package authz\nimport rego.v1\ndefault allow := false\nmatched_roles contains r if {\n    some r in data.users[input.user]\n    startswith(input.path, \"/api/\")\n}\nallow if {\n    count(matched_roles) > 0\n}\n"
+    let dat: str = "{\"users\":{\"alice\":[\"admin\",\"editor\"],\"bob\":[]}}"
+    let i1: str = "{\"user\":\"alice\",\"path\":\"/api/v1\"}"
+    let i2: str = "{\"user\":\"bob\",\"path\":\"/api/v1\"}"
+    let sample: str = "${pol}\u{0000}${dat}\u{0000}${i1}\u{0000}${i2}"
+    let b: [u8] = sample
+    let p: u64 = one_call(b)
+    assert p != REJECTED
+    assert run_kernel(b, 0u32, 1u32) == p
+    assert one_call([0u8]) == REJECTED
+    assert one_call("bad\u{0000}{}") == REJECTED
+}

@@ -1,0 +1,253 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+const FUEL_BUDGET: u64 = 10_000_000u64
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h: u64, bs: [u8]) -> u64 {
+    let acc: u64 = h
+    let i: u64 = 0u64
+    let n: u64 = bs.len()
+    while i < n {
+        acc = (acc ^ bs[i].to_u64()) * FNV_PRIME
+        i = i + 1u64
+    }
+    acc
+}
+
+fn read_u16_le(data: [u8], pos: u64) -> u64 {
+    data[pos].to_u64() | (data[pos + 1u64].to_u64() << 8u64)
+}
+
+fn read_u32_le(data: [u8], pos: u64) -> u64 {
+    data[pos].to_u64()
+        | (data[pos + 1u64].to_u64() << 8u64)
+        | (data[pos + 2u64].to_u64() << 16u64)
+        | (data[pos + 3u64].to_u64() << 24u64)
+}
+
+fn read_u64_le(data: [u8], pos: u64) -> u64 {
+    read_u32_le(data, pos) | (read_u32_le(data, pos + 4u64) << 32u64)
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 8u64 {
+        return REJECTED
+    }
+    // Magic "WSM1"
+    if data[0u64] != 87u8 || data[1u64] != 83u8 || data[2u64] != 77u8 || data[3u64] != 49u8 {
+        return REJECTED
+    }
+
+    let n_modules: u64 = read_u32_le(data, 4u64)
+    if n_modules == 0u64 {
+        return REJECTED
+    }
+
+    let pos: u64 = 8u64
+    let h: u64 = mix(FNV_OFFSET, n_modules)
+    let total_calls: u64 = 0u64
+    let total_mem_bytes: u64 = 0u64
+    let cfg: wasmi.EngineConfig = wasmi.EngineConfig.with_fuel(FUEL_BUDGET)
+
+    for _ in 0u64..n_modules {
+        if pos + 4u64 > n {
+            return REJECTED
+        }
+        let wasm_len: u64 = read_u32_le(data, pos)
+        pos = pos + 4u64
+        if wasm_len < 8u64 || pos + wasm_len > n {
+            return REJECTED
+        }
+
+        let module: wasmi.Module = try {
+            wasmi.decode_module(data[pos..(pos + wasm_len)])?
+        } catch {
+            _ => return REJECTED,
+        }
+        pos = pos + wasm_len
+
+        let inst: wasmi.Instance = try {
+            wasmi.instantiate(module, cfg)?
+        } catch {
+            _ => return REJECTED,
+        }
+
+        h = mix(h, wasm_len)
+
+        if pos + 2u64 > n {
+            return REJECTED
+        }
+        let n_calls: u64 = read_u16_le(data, pos)
+        pos = pos + 2u64
+        if n_calls == 0u64 {
+            return REJECTED
+        }
+        h = mix(h, n_calls)
+
+        for _ in 0u64..n_calls {
+            if pos + 3u64 > n {
+                return REJECTED
+            }
+            let sig_kind: u8 = data[pos]
+            let name_len: u64 = read_u16_le(data, pos + 1u64)
+            pos = pos + 3u64
+            if name_len == 0u64 || pos + name_len > n {
+                return REJECTED
+            }
+            let name: str = try {
+                std.text.from_utf8_slice(data[pos..(pos + name_len)])?
+            } catch {
+                _ => return REJECTED,
+            }
+            pos = pos + name_len
+
+            if sig_kind == 1u8 {
+                if pos + 4u64 > n {
+                    return REJECTED
+                }
+                let arg: i32 = read_u32_le(data, pos).to_u32().to_i32()
+                pos = pos + 4u64
+                let res: i32 = try {
+                    inst.call_i32_i32(name, arg)?
+                } catch {
+                    _ => return REJECTED,
+                }
+                h = mix(h, res.to_u32().to_u64())
+            } else if sig_kind == 2u8 {
+                if pos + 4u64 > n {
+                    return REJECTED
+                }
+                let arg: i32 = read_u32_le(data, pos).to_u32().to_i32()
+                pos = pos + 4u64
+                let args: [wasmi.Val; 1] = [.I32(arg)]
+                let vals: Vec<wasmi.Val> = try {
+                    inst.call(name, args)?
+                } catch {
+                    _ => return REJECTED,
+                }
+                if vals.len() != 1u64 {
+                    return REJECTED
+                }
+                match vals[0u64] {
+                    .I64(v) => { h = mix(h, v.to_u64()) },
+                    _ => return REJECTED,
+                }
+            } else if sig_kind == 3u8 {
+                if pos + 8u64 > n {
+                    return REJECTED
+                }
+                let arg: i64 = read_u64_le(data, pos).to_i64()
+                pos = pos + 8u64
+                let res: i64 = try {
+                    inst.call_i64_i64(name, arg)?
+                } catch {
+                    _ => return REJECTED,
+                }
+                h = mix(h, res.to_u64())
+            } else {
+                return REJECTED
+            }
+            total_calls = total_calls + 1u64
+        }
+
+        if pos + 8u64 > n {
+            return REJECTED
+        }
+        let mem_off: u64 = read_u32_le(data, pos)
+        let mem_len: u64 = read_u32_le(data, pos + 4u64)
+        pos = pos + 8u64
+
+        if mem_len > 0u64 {
+            let .Some(mem) = inst.memory_bytes() else {
+                return REJECTED
+            }
+            if mem_off > mem.len() || mem_len > mem.len() - mem_off {
+                return REJECTED
+            }
+            h = mix(h, mem_len)
+            h = fold_bytes(h, mem[mem_off..(mem_off + mem_len)])
+            total_mem_bytes = total_mem_bytes + mem_len
+        }
+    }
+
+    if pos != n {
+        return REJECTED
+    }
+
+    mix(mix(h, total_calls), total_mem_bytes)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1u64
+    }
+    h
+}
+
+fn push_u16_le(mut buf: Vec<u8>, v: u64) {
+    buf.push((v & 0xffu64).to_u8())
+    buf.push(((v >> 8u64) & 0xffu64).to_u8())
+}
+
+fn push_u32_le(mut buf: Vec<u8>, v: u64) {
+    buf.push((v & 0xffu64).to_u8())
+    buf.push(((v >> 8u64) & 0xffu64).to_u8())
+    buf.push(((v >> 16u64) & 0xffu64).to_u8())
+    buf.push(((v >> 24u64) & 0xffu64).to_u8())
+}
+
+test "bench_kernel_smoke" {
+    // Minimal valid Wasm 1.0 module: (func (export "inc") (param i32) (result i32) (i32.add (local.get 0) (i32.const 1)))
+    let mod_bytes: Vec<u8> = [
+        0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x06u8, 0x01u8, 0x60u8, 0x01u8, 0x7fu8, 0x01u8, 0x7fu8,
+        0x03u8, 0x02u8, 0x01u8, 0x00u8,
+        0x07u8, 0x07u8, 0x01u8, 0x03u8, 0x69u8, 0x6eu8, 0x63u8, 0x00u8, 0x00u8,
+        0x0au8, 0x09u8, 0x01u8, 0x07u8, 0x00u8, 0x20u8, 0x00u8, 0x41u8, 0x01u8, 0x6au8, 0x0bu8,
+    ]
+    let buf: Vec<u8> = Vec.new<u8>()
+    buf.push(87u8)
+    buf.push(83u8)
+    buf.push(77u8)
+    buf.push(49u8)
+    push_u32_le(mut buf, 1u64)
+    push_u32_le(mut buf, mod_bytes.len())
+    for b in mod_bytes { buf.push(b) }
+    push_u16_le(mut buf, 1u64)
+    buf.push(1u8) // sig_kind = (i32) -> i32
+    push_u16_le(mut buf, 3u64)
+    buf.push(105u8); buf.push(110u8); buf.push(99u8) // "inc"
+    push_u32_le(mut buf, 41u64) // arg = 41 -> expects 42
+    push_u32_le(mut buf, 0u64) // mem_off
+    push_u32_le(mut buf, 0u64) // mem_len
+
+    let expected: u64 = mix(
+        mix(mix(mix(mix(mix(FNV_OFFSET, 1u64), 40u64), 1u64), 42u64), 1u64),
+        0u64,
+    )
+    let p: u64 = one_call(buf.view_of())
+    assert p != REJECTED
+    assert p == expected
+    assert run_kernel(buf.view_of(), 0u32, 1u32) == p
+    assert one_call([]) == REJECTED
+    assert one_call([87u8, 83u8, 77u8, 49u8]) == REJECTED
+}

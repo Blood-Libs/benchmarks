@@ -1,0 +1,152 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h: u64, bs: [u8]) -> u64 {
+    let acc: u64 = h
+    let i: u64 = 0u64
+    let n: u64 = bs.len()
+    while i < n {
+        acc = (acc ^ bs[i].to_u64()) * FNV_PRIME
+        i = i + 1u64
+    }
+    acc
+}
+
+@inline
+fn fold_slice(h: u64, bs: [u8]) -> u64 {
+    fold_bytes(mix(h, bs.len()), bs)
+}
+
+@inline
+fn is_key_tag(tag: u32) -> bool {
+    tag == 8u32
+        || tag == 35u32
+        || tag == 49u32
+        || tag == 56u32
+        || tag == 34u32
+        || tag == 55u32
+        || tag == 54u32
+        || tag == 38u32
+        || tag == 44u32
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return REJECTED
+    }
+
+    let h: u64 = FNV_OFFSET
+    let msg_count: u64 = 0u64
+    let total_fields: u64 = 0u64
+    let pos: u64 = 0u64
+
+    while pos < n {
+        let meta: fix_protocol.FrameMeta = try {
+            fix_protocol.validate_fix_frame_prefix(data[pos..n])?
+        } catch {
+            _ => return REJECTED,
+        }
+        let frame: [u8] = data[pos..(pos + meta.total_len)]
+        let view: fix_protocol.FixView = try {
+            fix_protocol.FixView.parse(frame)?
+        } catch {
+            _ => return REJECTED,
+        }
+
+        h = fold_slice(h, meta.begin_string_span.slice(frame))
+        h = fold_slice(h, meta.msg_type_span.slice(frame))
+
+        let field_count: u64 = 0u64
+        while true {
+            let next: Option<fix_protocol.FieldSpan> = try {
+                view.next_field()?
+            } catch {
+                _ => return REJECTED,
+            }
+            match next {
+                .Some(span) => {
+                    if span.tag == 10u32 {
+                        break
+                    }
+                    field_count = field_count + 1u64
+                    h = mix(h, span.tag.to_u64())
+                    if is_key_tag(span.tag) {
+                        h = fold_slice(h, view.value_bytes(span))
+                    }
+                },
+                .None => break,
+            }
+        }
+
+        h = mix(h, field_count)
+        total_fields = total_fields + field_count
+        msg_count = msg_count + 1u64
+        pos = pos + meta.total_len
+    }
+
+    if msg_count == 0u64 {
+        return REJECTED
+    }
+
+    mix(mix(h, msg_count), total_fields)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let w1: Vec<u8> = fix_protocol.FixBuilder.new("FIX.4.4", "D")
+        .set_str(fix_protocol.TAG_SENDER_COMP_ID, "ALGO1")
+        .set_str(fix_protocol.TAG_TARGET_COMP_ID, "NASDAQ")
+        .set_u64(fix_protocol.TAG_MSG_SEQ_NUM, 1u64)
+        .set_str(fix_protocol.TAG_SYMBOL, "AAPL")
+        .set_char(fix_protocol.TAG_SIDE, 49u8)
+        .set_u64(fix_protocol.TAG_ORDER_QTY, 100u64)
+        .set_str(fix_protocol.TAG_PRICE, "189.4500")
+        .build()?
+    let raw_payload: [u8; 4] = [0xdeu8, 0x01u8, 0x3du8, 0x42u8]
+    let w2: Vec<u8> = fix_protocol.FixBuilder.new("FIX.4.4", "8")
+        .set_str(fix_protocol.TAG_SENDER_COMP_ID, "NASDAQ")
+        .set_str(fix_protocol.TAG_TARGET_COMP_ID, "ALGO1")
+        .set_u64(fix_protocol.TAG_MSG_SEQ_NUM, 2u64)
+        .set_str(fix_protocol.TAG_SYMBOL, "MSFT")
+        .set_char(fix_protocol.TAG_SIDE, 50u8)
+        .set_u64(fix_protocol.TAG_ORDER_QTY, 50u64)
+        .set_str(fix_protocol.TAG_PRICE, "420.1250")
+        .set_raw_data(fix_protocol.TAG_RAW_DATA_LENGTH, fix_protocol.TAG_RAW_DATA, raw_payload)
+        .build()?
+
+    let stream: Vec<u8> = Vec.new<u8>()
+    for b in w1.view_of() { stream.push(b) }
+    for b in w2.view_of() { stream.push(b) }
+
+    let p: u64 = one_call(stream.view_of())
+    assert p != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == p
+    assert one_call([]) == REJECTED
+    assert one_call([56u8, 61u8, 70u8]) == REJECTED
+}

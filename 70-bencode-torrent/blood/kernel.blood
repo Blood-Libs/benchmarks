@@ -1,0 +1,122 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i = i + 1u64
+    }
+    h
+}
+
+fn read_u32_le(data: [u8], pos: u64) -> u64 {
+    data[pos].to_u64()
+        | (data[pos + 1u64].to_u64() << 8u64)
+        | (data[pos + 2u64].to_u64() << 16u64)
+        | (data[pos + 3u64].to_u64() << 24u64)
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 5u64 {
+        return REJECTED
+    }
+
+    let h: u64 = FNV_OFFSET
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    let total_encoded: u64 = 0u64
+
+    while pos < n {
+        if pos + 4u64 > n {
+            return REJECTED
+        }
+        let blob_len: u64 = read_u32_le(data, pos)
+        pos = pos + 4u64
+        if blob_len == 0u64 || pos + blob_len > n {
+            return REJECTED
+        }
+        let blob: [u8] = data[pos..(pos + blob_len)]
+        pos = pos + blob_len
+
+        let val: bencode_torrent.Value = try {
+            bencode_torrent.decode(blob)?
+        } catch {
+            _ => return REJECTED,
+        }
+        let encoded: Vec<u8> = bencode_torrent.encode(val)
+        if encoded.len() != blob_len {
+            return REJECTED
+        }
+
+        h = mix(h, encoded.len())
+        h = fold_bytes(h, encoded.view_of())
+        count = count + 1u64
+        total_encoded = total_encoded + encoded.len()
+    }
+
+    if count == 0u64 {
+        return REJECTED
+    }
+    h = mix(h, count)
+    mix(h, total_encoded)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1u64
+    }
+    h
+}
+
+fn push_u32_le(mut buf: Vec<u8>, v: u64) {
+    buf.push((v & 0xffu64).to_u8())
+    buf.push(((v >> 8u64) & 0xffu64).to_u8())
+    buf.push(((v >> 16u64) & 0xffu64).to_u8())
+    buf.push(((v >> 24u64) & 0xffu64).to_u8())
+}
+
+test "bench_kernel_smoke" {
+    let t1: [u8] = "d8:announce27:https://example.org/tracker4:infod6:lengthi4096e4:name8:demo.iso12:piece lengthi16384e6:pieces4:abcdee"
+    let t2: [u8] = "d3:cow3:moo4:listli-42ei0ei999ee4:spam4:eggse"
+
+    let raw: Vec<u8> = Vec.new<u8>()
+    push_u32_le(mut raw, t1.len())
+    for c in t1 { raw.push(c) }
+    push_u32_le(mut raw, t2.len())
+    for c in t2 { raw.push(c) }
+
+    let p: u64 = one_call(raw.view_of())
+    let want: u64 = FNV_OFFSET
+    want = fold_bytes(mix(want, t1.len()), t1)
+    want = fold_bytes(mix(want, t2.len()), t2)
+    want = mix(mix(want, 2u64), t1.len() + t2.len())
+
+    assert p != REJECTED
+    assert p == want
+    assert run_kernel(raw.view_of(), 0u32, 1u32) == p
+    assert one_call([]) == REJECTED
+    assert one_call([1u8, 0u8, 0u8, 0u8, 0x78u8]) == REJECTED
+}

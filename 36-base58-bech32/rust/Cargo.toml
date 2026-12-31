@@ -1,0 +1,23 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+bs58 = { path = "../../../36-base58-bech32/_upstream/bs58-rs", default-features = false, features = ["alloc", "check"] }
+bech32 = { path = "../../../36-base58-bech32/_upstream/rust-bech32", default-features = false, features = ["alloc"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

@@ -1,0 +1,163 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h: u64, bs: [u8]) -> u64 {
+    let acc: u64 = h
+    let i: u64 = 0u64
+    let n: u64 = bs.len()
+    while i < n {
+        acc = (acc ^ bs[i].to_u64()) * FNV_PRIME
+        i = i + 1u64
+    }
+    acc
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return REJECTED
+    }
+
+    let h: u64 = FNV_OFFSET
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+
+    while pos < n {
+        if pos + 3u64 > n {
+            return REJECTED
+        }
+        let kind: u8 = data[pos]
+        let len: u64 = data[pos + 1u64].to_u64() | (data[pos + 2u64].to_u64() << 8u64)
+        pos = pos + 3u64
+        if pos + len > n {
+            return REJECTED
+        }
+        let raw: [u8] = data[pos..(pos + len)]
+        pos = pos + len
+
+        h = mix(h, kind.to_u64())
+        if kind == 0u8 {
+            let dict: http_sfv.Dictionary = try {
+                http_sfv.parse_dictionary(raw)?
+            } catch {
+                _ => return REJECTED,
+            }
+            let ser: Option<str> = try {
+                http_sfv.serialize_dictionary(dict)?
+            } catch {
+                _ => return REJECTED,
+            }
+            match ser {
+                .Some(s) => {
+                    let sb: [u8] = s
+                    h = mix(h, 1u64)
+                    h = mix(h, sb.len())
+                    h = fold_bytes(h, sb)
+                },
+                .None => {
+                    h = mix(h, 0u64)
+                },
+            }
+        } else if kind == 1u8 {
+            let list: http_sfv.List = try {
+                http_sfv.parse_list(raw)?
+            } catch {
+                _ => return REJECTED,
+            }
+            let ser: Option<str> = try {
+                http_sfv.serialize_list(list)?
+            } catch {
+                _ => return REJECTED,
+            }
+            match ser {
+                .Some(s) => {
+                    let sb: [u8] = s
+                    h = mix(h, 1u64)
+                    h = mix(h, sb.len())
+                    h = fold_bytes(h, sb)
+                },
+                .None => {
+                    h = mix(h, 0u64)
+                },
+            }
+        } else if kind == 2u8 {
+            let item: http_sfv.Item = try {
+                http_sfv.parse_item(raw)?
+            } catch {
+                _ => return REJECTED,
+            }
+            let s: str = try {
+                http_sfv.serialize_item(item)?
+            } catch {
+                _ => return REJECTED,
+            }
+            let sb: [u8] = s
+            h = mix(h, 1u64)
+            h = mix(h, sb.len())
+            h = fold_bytes(h, sb)
+        } else {
+            return REJECTED
+        }
+
+        count = count + 1u64
+    }
+
+    mix(h, count)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1u64
+    }
+    h
+}
+
+fn push_rec(mut buf: Vec<u8>, kind: u8, s: str) {
+    let bs: [u8] = s
+    let len: u64 = bs.len()
+    buf.push(kind)
+    buf.push((len & 0xffu64).to_u8())
+    buf.push(((len >> 8u64) & 0xffu64).to_u8())
+    for b in bs { buf.push(b) }
+}
+
+test "bench_kernel_smoke" {
+    let buf: Vec<u8> = Vec.new<u8>()
+    push_rec(mut buf, 0u8, "a=1.500 , b=?1 , a=3 , lbl=%\"caf%c3%a9\"")
+    push_rec(mut buf, 1u8, "( 1  2 );x=?1 , :aGVsbG8=:")
+    push_rec(mut buf, 2u8, " @1735689600;flag=?1;n=-0.000 ")
+
+    let p: u64 = one_call(buf.view_of())
+    assert p != REJECTED
+    let want: u64 = FNV_OFFSET
+    let c0: [u8] = "a=3, b, lbl=%\"caf%c3%a9\""
+    want = fold_bytes(mix(mix(mix(want, 0u64), 1u64), c0.len()), c0)
+    let c1: [u8] = "(1 2);x, :aGVsbG8=:"
+    want = fold_bytes(mix(mix(mix(want, 1u64), 1u64), c1.len()), c1)
+    let c2: [u8] = "@1735689600;flag;n=0.0"
+    want = fold_bytes(mix(mix(mix(want, 2u64), 1u64), c2.len()), c2)
+    want = mix(want, 3u64)
+
+    assert p == want
+    assert run_kernel(buf.view_of(), 0u32, 1u32) == p
+    assert one_call([]) == REJECTED
+}

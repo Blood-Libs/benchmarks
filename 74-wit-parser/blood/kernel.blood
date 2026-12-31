@@ -1,0 +1,249 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h: u64, bs: [u8]) -> u64 {
+    let acc: u64 = h
+    let i: u64 = 0u64
+    let n: u64 = bs.len()
+    while i < n {
+        acc = (acc ^ bs[i].to_u64()) * FNV_PRIME
+        i = i + 1u64
+    }
+    acc
+}
+
+fn fold_str(h: u64, s: str) -> u64 {
+    let bs: [u8] = s
+    fold_bytes(mix(h, bs.len()), bs)
+}
+
+fn str_lt(a: str, b: str) -> bool {
+    let ba: [u8] = a
+    let bb: [u8] = b
+    let la: u64 = ba.len()
+    let lb: u64 = bb.len()
+    let lim: u64 = if la < lb { la } else { lb }
+    let i: u64 = 0u64
+    while i < lim {
+        if ba[i] != bb[i] {
+            return ba[i] < bb[i]
+        }
+        i = i + 1u64
+    }
+    la < lb
+}
+
+fn sort_index_by_name(mut order: Vec<u64>, names: [str]) {
+    let n: u64 = order.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key_idx: u64 = order[i]
+        let key_name: view str = names[key_idx]
+        let j: u64 = i
+        while j > 0u64 && str_lt(key_name, names[order[j - 1u64]]) {
+            order[j] = order[j - 1u64]
+            j = j - 1u64
+        }
+        order[j] = key_idx
+        i = i + 1u64
+    }
+}
+
+fn is_resource_type(r: wit_parser.Resolve, tid: wit_parser.TypeId) -> bool {
+    let cur: u64 = tid.index
+    let steps: u64 = 0u64
+    while steps < 64u64 && cur < r.types.len() {
+        match r.types[cur].kind {
+            .Resource => return true,
+            .Type(.Id(next_id)) => {
+                cur = next_id.index
+                steps = steps + 1u64
+            },
+            _ => return false,
+        }
+    }
+    false
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return REJECTED
+    }
+
+    let h: u64 = FNV_OFFSET
+    let pkg_count: u64 = 0u64
+    let start: u64 = 0u64
+    let pos: u64 = 0u64
+
+    while true {
+        if pos == n || data[pos] == 0u8 {
+            if pos == start {
+                return REJECTED
+            }
+            let src: str = try {
+                std.text.from_utf8_slice(data[start..pos])?
+            } catch {
+                _ => return REJECTED,
+            }
+
+            let r: wit_parser.Resolve = wit_parser.Resolve.new()
+            let _pkg_id: wit_parser.PackageId = try {
+                r.push_str("pkg.wit", src)?
+            } catch {
+                _ => return REJECTED,
+            }
+
+            if r.worlds.is_empty() {
+                return REJECTED
+            }
+
+            // Pick lexicographically first world by name for deterministic SizeAlign scope
+            let world_names: Vec<str> = Vec.with_capacity<str>(r.worlds.len())
+            let world_order: Vec<u64> = Vec.with_capacity<u64>(r.worlds.len())
+            for wi in 0u64..r.worlds.len() {
+                world_names.push(r.worlds[wi].name.clone())
+                world_order.push(wi)
+            }
+            sort_index_by_name(mut world_order, world_names.view_of())
+            let primary_wid: wit_parser.WorldId = wit_parser.WorldId { index: world_order[0u64] }
+
+            let sa: wit_parser.SizeAlign = wit_parser.SizeAlign.new()
+            try {
+                sa.fill_for_world(r, primary_wid)?
+            } catch {
+                _ => return REJECTED,
+            }
+
+            // Collect named interfaces and aggregate named type/function counts
+            let iface_names: Vec<str> = Vec.with_capacity<str>(r.interfaces.len())
+            let iface_ids: Vec<u64> = Vec.with_capacity<u64>(r.interfaces.len())
+            let iface_order: Vec<u64> = Vec.with_capacity<u64>(r.interfaces.len())
+            let total_named_types: u64 = 0u64
+            let total_funcs: u64 = 0u64
+
+            for ii in 0u64..r.interfaces.len() {
+                let iface: view wit_parser.Interface = r.interfaces[ii]
+                if iface.name is .Some(iname) {
+                    let slot: u64 = iface_names.len()
+                    iface_names.push(iname.clone())
+                    iface_ids.push(ii)
+                    iface_order.push(slot)
+                    total_named_types = total_named_types + iface.types.len()
+                    total_funcs = total_funcs + iface.functions.len()
+                }
+            }
+            sort_index_by_name(mut iface_order, iface_names.view_of())
+
+            h = mix(h, iface_names.len())
+            h = mix(h, r.worlds.len())
+            h = mix(h, total_named_types)
+            h = mix(h, total_funcs)
+
+            for oi in 0u64..iface_order.len() {
+                let slot: u64 = iface_order[oi]
+                let ii: u64 = iface_ids[slot]
+                let iface: view wit_parser.Interface = r.interfaces[ii]
+
+                h = fold_str(h, iface_names[slot])
+                h = mix(h, iface.types.len())
+                h = mix(h, iface.functions.len())
+
+                // Sort interface types by name
+                let tkeys: [str] = iface.types.keys_view()
+                let tvals: [wit_parser.TypeId] = iface.types.values_view()
+                let torder: Vec<u64> = Vec.with_capacity<u64>(tkeys.len())
+                for ti in 0u64..tkeys.len() {
+                    torder.push(ti)
+                }
+                sort_index_by_name(mut torder, tkeys)
+                for oti in 0u64..torder.len() {
+                    let ti: u64 = torder[oti]
+                    let tid: wit_parser.TypeId = tvals[ti]
+                    h = fold_str(h, tkeys[ti])
+                    if is_resource_type(r, tid) {
+                        h = mix(h, 1u64)
+                    } else {
+                        h = mix(h, 0u64)
+                        h = mix(h, sa.size_wasm32(.Id(tid)))
+                        h = mix(h, sa.align_wasm32(.Id(tid)))
+                        h = mix(h, sa.size_wasm64(.Id(tid)))
+                        h = mix(h, sa.align_wasm64(.Id(tid)))
+                    }
+                }
+
+                // Sort interface functions by name
+                let fkeys: [str] = iface.functions.keys_view()
+                let fvals: [wit_parser.Function] = iface.functions.values_view()
+                let forder: Vec<u64> = Vec.with_capacity<u64>(fkeys.len())
+                for fi in 0u64..fkeys.len() {
+                    forder.push(fi)
+                }
+                sort_index_by_name(mut forder, fkeys)
+                for ofi in 0u64..forder.len() {
+                    let fi: u64 = forder[ofi]
+                    let func: view wit_parser.Function = fvals[fi]
+                    h = fold_str(h, fkeys[fi])
+                    h = mix(h, func.params.len())
+                    let has_res: u64 = if func.results.single().is_some() { 1u64 } else { 0u64 }
+                    h = mix(h, has_res)
+                }
+            }
+
+            for owi in 0u64..world_order.len() {
+                let wi: u64 = world_order[owi]
+                let w: view wit_parser.World = r.worlds[wi]
+                h = fold_str(h, w.name)
+                h = mix(h, w.imports.len())
+                h = mix(h, w.exports.len())
+            }
+
+            pkg_count = pkg_count + 1u64
+            if pos == n {
+                break
+            }
+            start = pos + 1u64
+            pos = start
+            continue
+        }
+        pos = pos + 1u64
+    }
+
+    mix(h, pkg_count)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let sample: str = "package demo:calc@0.1.0;\ninterface ops {\n    record pt { x: f64, y: f64, lbl: string }\n    dist: func(a: pt, b: pt) -> f64;\n}\nworld app {\n    export ops;\n}\n"
+    let bs: [u8] = sample
+    let p: u64 = one_call(bs)
+    assert p != REJECTED
+    assert run_kernel(bs, 0u32, 1u32) == p
+    assert one_call([]) == REJECTED
+    assert one_call([0u8]) == REJECTED
+}

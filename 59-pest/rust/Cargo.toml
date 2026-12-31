@@ -1,0 +1,24 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+pest = { path = "../../../59-pest/_upstream/pest/pest", default-features = false, features = ["std"] }
+pest_meta = { path = "../../../59-pest/_upstream/pest/meta" }
+pest_vm = { path = "../../../59-pest/_upstream/pest/vm" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

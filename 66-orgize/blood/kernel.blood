@@ -1,0 +1,310 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i = i + 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+fn fold_str(h0: u64, s: str) -> u64 {
+    let b: [u8] = s
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+@overflow(wrap)
+fn fold_str_trim_nl(h0: u64, s: str) -> u64 {
+    let b: [u8] = s
+    let hi: u64 = b.len()
+    while hi > 0u64 && (b[hi - 1u64] == 10u8 || b[hi - 1u64] == 13u8) {
+        hi = hi - 1u64
+    }
+    let slice: [u8] = b[0u64..hi]
+    fold_bytes(mix(h0, slice.len()), slice)
+}
+
+@overflow(wrap)
+fn fold_opt_str(h0: u64, opt: Option<str>) -> u64 {
+    match opt {
+        .Some(s) => fold_str(mix(h0, 1u64), s),
+        .None => mix(h0, 0u64),
+    }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return REJECTED
+    }
+
+    let h: u64 = FNV_OFFSET
+    let doc_count: u64 = 0u64
+    let total_headlines: u64 = 0u64
+    let total_todos: u64 = 0u64
+    let total_dones: u64 = 0u64
+    let total_src: u64 = 0u64
+    let total_links: u64 = 0u64
+
+    let start: u64 = 0u64
+    let pos: u64 = 0u64
+    while true {
+        if pos == n || data[pos] == 0u8 {
+            if pos == start {
+                return REJECTED
+            }
+            let doc: orgize.Document = try {
+                orgize.parse_bytes(data[start..pos])?
+            } catch {
+                _ => return REJECTED,
+            }
+
+            doc_count = doc_count + 1u64
+            h = fold_opt_str(h, doc.title())
+
+            // File-level :PROPERTIES: drawer
+            let n_fp: u64 = doc.file_properties.len()
+            h = mix(h, n_fp)
+            let fpi: u64 = 0u64
+            while fpi < n_fp {
+                h = fold_str(h, doc.file_properties[fpi].key)
+                h = fold_str(h, doc.file_properties[fpi].value)
+                fpi = fpi + 1u64
+            }
+
+            // Headlines in document pre-order
+            let n_hdls: u64 = doc.headlines.len()
+            h = mix(h, n_hdls)
+            total_headlines = total_headlines + n_hdls
+            let hi: u64 = 0u64
+            while hi < n_hdls {
+                let hd: view orgize.Headline = doc.headlines[hi]
+                let todo_code: u64 = match hd.todo_type {
+                    .None => 0u64,
+                    .Some(.Todo) => {
+                        total_todos = total_todos + 1u64
+                        1u64
+                    },
+                    .Some(.Done) => {
+                        total_dones = total_dones + 1u64
+                        2u64
+                    },
+                }
+                h = mix(h, hd.level)
+                h = mix(h, todo_code)
+                h = fold_opt_str(h, hd.todo_keyword)
+                h = fold_opt_str(h, hd.priority)
+                h = fold_str(h, hd.title_raw)
+                let n_tags: u64 = hd.tags.len()
+                h = mix(h, n_tags)
+                let ti: u64 = 0u64
+                while ti < n_tags {
+                    h = fold_str(h, hd.tags[ti])
+                    ti = ti + 1u64
+                }
+                let plan_mask: u64 = 0u64
+                if hd.planning is .Some(pl) {
+                    if pl.scheduled.is_some() { plan_mask = plan_mask | 1u64 }
+                    if pl.deadline.is_some() { plan_mask = plan_mask | 2u64 }
+                    if pl.closed.is_some() { plan_mask = plan_mask | 4u64 }
+                }
+                h = mix(h, plan_mask)
+                let n_props: u64 = hd.properties.len()
+                h = mix(h, n_props)
+                let pi: u64 = 0u64
+                while pi < n_props {
+                    h = fold_str(h, hd.properties[pi].key)
+                    h = fold_str(h, hd.properties[pi].value)
+                    pi = pi + 1u64
+                }
+                hi = hi + 1u64
+            }
+
+            // Babel source blocks in document order
+            let src_blocks: Vec<orgize.CodeBlockInfo> = doc.code_blocks()
+            let n_src: u64 = src_blocks.len()
+            h = mix(h, n_src)
+            total_src = total_src + n_src
+            let si: u64 = 0u64
+            while si < n_src {
+                let cb: view orgize.CodeBlockInfo = src_blocks[si]
+                h = fold_opt_str(h, cb.language)
+                h = fold_opt_str(h, cb.parameters)
+                h = fold_str_trim_nl(h, cb.content)
+                si = si + 1u64
+            }
+
+            // Links in document order
+            let links: Vec<orgize.LinkInfo> = doc.links()
+            let n_links: u64 = links.len()
+            h = mix(h, n_links)
+            total_links = total_links + n_links
+            let li: u64 = 0u64
+            while li < n_links {
+                let lk: view orgize.LinkInfo = links[li]
+                h = fold_str(h, lk.target)
+                h = mix(h, if lk.has_description { 1u64 } else { 0u64 })
+                li = li + 1u64
+            }
+
+            // Order-independent block, table, list, drawer, and inline metrics
+            let n_tables: u64 = 0u64
+            let n_tables_hdr: u64 = 0u64
+            let n_lists: u64 = 0u64
+            let n_ordered_lists: u64 = 0u64
+            let n_desc_lists: u64 = 0u64
+            let n_drawers: u64 = 0u64
+            let n_quotes: u64 = 0u64
+            let n_examples: u64 = 0u64
+
+            let bi: u64 = 0u64
+            let n_blks: u64 = doc.blocks.len()
+            while bi < n_blks {
+                match doc.blocks[bi] {
+                    .Table { rows, .. } => {
+                        n_tables = n_tables + 1u64
+                        if doc.table_has_header(rows.view_of()) {
+                            n_tables_hdr = n_tables_hdr + 1u64
+                        }
+                    },
+                    .List { kind, .. } => {
+                        n_lists = n_lists + 1u64
+                        match kind {
+                            .Ordered => { n_ordered_lists = n_ordered_lists + 1u64 },
+                            .Descriptive => { n_desc_lists = n_desc_lists + 1u64 },
+                            .Unordered => {},
+                        }
+                    },
+                    .Drawer { .. } => { n_drawers = n_drawers + 1u64 },
+                    .QuoteBlock { .. } => { n_quotes = n_quotes + 1u64 },
+                    .ExampleBlock { .. } => { n_examples = n_examples + 1u64 },
+                    _ => {},
+                }
+                bi = bi + 1u64
+            }
+
+            let n_std_rows: u64 = 0u64
+            let n_rule_rows: u64 = 0u64
+            let ri: u64 = 0u64
+            let n_rows: u64 = doc.table_rows.len()
+            while ri < n_rows {
+                match doc.table_rows[ri] {
+                    .Standard { .. } => { n_std_rows = n_std_rows + 1u64 },
+                    .Rule => { n_rule_rows = n_rule_rows + 1u64 },
+                }
+                ri = ri + 1u64
+            }
+
+            let n_list_items: u64 = doc.list_items.len()
+            let n_cb_un: u64 = 0u64
+            let n_cb_ch: u64 = 0u64
+            let n_cb_pa: u64 = 0u64
+            let lii: u64 = 0u64
+            while lii < n_list_items {
+                match doc.list_items[lii].checkbox {
+                    .Some(.Unchecked) => { n_cb_un = n_cb_un + 1u64 },
+                    .Some(.Checked) => { n_cb_ch = n_cb_ch + 1u64 },
+                    .Some(.Partial) => { n_cb_pa = n_cb_pa + 1u64 },
+                    .None => {},
+                }
+                lii = lii + 1u64
+            }
+
+            let n_bold: u64 = 0u64
+            let n_italic: u64 = 0u64
+            let n_code: u64 = 0u64
+            let n_verbatim: u64 = 0u64
+            let n_ts: u64 = 0u64
+            let ini: u64 = 0u64
+            let n_inlines: u64 = doc.inlines.len()
+            while ini < n_inlines {
+                match doc.inlines[ini] {
+                    .Bold { .. } => { n_bold = n_bold + 1u64 },
+                    .Italic { .. } => { n_italic = n_italic + 1u64 },
+                    .Code(_) => { n_code = n_code + 1u64 },
+                    .Verbatim(_) => { n_verbatim = n_verbatim + 1u64 },
+                    .Timestamp(_) => { n_ts = n_ts + 1u64 },
+                    _ => {},
+                }
+                ini = ini + 1u64
+            }
+
+            h = mix(h, n_tables)
+            h = mix(h, n_tables_hdr)
+            h = mix(h, n_std_rows)
+            h = mix(h, n_rule_rows)
+            h = mix(h, n_lists)
+            h = mix(h, n_ordered_lists)
+            h = mix(h, n_desc_lists)
+            h = mix(h, n_list_items)
+            h = mix(h, n_cb_un)
+            h = mix(h, n_cb_ch)
+            h = mix(h, n_cb_pa)
+            h = mix(h, n_drawers)
+            h = mix(h, n_quotes)
+            h = mix(h, n_examples)
+            h = mix(h, n_bold)
+            h = mix(h, n_italic)
+            h = mix(h, n_code)
+            h = mix(h, n_verbatim)
+            h = mix(h, n_ts)
+
+            if pos == n {
+                break
+            }
+            start = pos + 1u64
+            pos = start
+            continue
+        }
+        pos = pos + 1u64
+    }
+
+    h = mix(h, doc_count)
+    h = mix(h, total_headlines)
+    h = mix(h, total_todos)
+    h = mix(h, total_dones)
+    h = mix(h, total_src)
+    h = mix(h, total_links)
+    h
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let sample: str = ":PROPERTIES:\n:ID: demo-1\n:END:\n#+TITLE: Demo Doc\n\n* TODO [#A] Ship parser :core:wasm:\nSCHEDULED: <2026-12-30 Wed 09:00>\n:PROPERTIES:\n:OWNER: Ada\n:END:\n\nSee *bold* /italic/ ~code~ =verb= [[https://orgmode.org][Org]] at <2026-12-30 Wed>.\n\n| A | B |\n|---+---|\n| 1 | 2 |\n\n- [X] One\n- [ ] Two\n\n#+BEGIN_SRC rust :tangle yes\nlet x = 1;\n#+END_SRC\n"
+    let bytes: [u8] = sample
+    let p: u64 = one_call(bytes)
+    assert p != REJECTED
+    assert run_kernel(bytes, 0u32, 1u32) == p
+    assert one_call([]) == REJECTED
+    assert one_call([0u8]) == REJECTED
+}

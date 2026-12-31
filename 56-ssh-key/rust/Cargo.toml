@@ -1,0 +1,27 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+ssh-key = { path = "../../../56-ssh-key/_upstream/ssh/ssh-key", default-features = false, features = ["alloc", "ecdsa", "sha2"] }
+
+[patch.crates-io]
+ssh-encoding = { path = "../../../56-ssh-key/_upstream/ssh/ssh-encoding" }
+ssh-cipher = { path = "../../../56-ssh-key/_upstream/ssh/ssh-cipher" }
+ssh-derive = { path = "../../../56-ssh-key/_upstream/ssh/ssh-derive" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

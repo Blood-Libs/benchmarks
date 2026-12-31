@@ -1,0 +1,317 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h: u64, bs: [u8]) -> u64 {
+    let acc: u64 = h
+    let i: u64 = 0u64
+    let n: u64 = bs.len()
+    while i < n {
+        acc = (acc ^ bs[i].to_u64()) * FNV_PRIME
+        i = i + 1u64
+    }
+    acc
+}
+
+fn fold_str(h: u64, s: str) -> u64 {
+    let bs: [u8] = s
+    fold_bytes(mix(h, bs.len()), bs)
+}
+
+fn fold_opt_str(h: u64, opt: Option<str>) -> u64 {
+    match opt {
+        .Some(s) => fold_str(mix(h, 1u64), s),
+        .None => mix(h, 0u64),
+    }
+}
+
+fn hex_val(b: u8) -> u64 {
+    if b >= 48u8 && b <= 57u8 {
+        (b - 48u8).to_u64()
+    } else if b >= 65u8 && b <= 70u8 {
+        (b - 55u8).to_u64()
+    } else if b >= 97u8 && b <= 102u8 {
+        (b - 87u8).to_u64()
+    } else {
+        255u64
+    }
+}
+
+fn fold_colon_hex_fp(h_in: u64, fp: str) -> (u64, bool) {
+    let bs: [u8] = fp
+    let n: u64 = bs.len()
+    if n < 2u64 || (n + 1u64) % 3u64 != 0u64 {
+        return (REJECTED, false)
+    }
+    let byte_count: u64 = (n + 1u64) / 3u64
+    let h: u64 = mix(h_in, byte_count)
+    let pos: u64 = 0u64
+    while pos < n {
+        let hi: u64 = hex_val(bs[pos])
+        let lo: u64 = hex_val(bs[pos + 1u64])
+        if hi >= 16u64 || lo >= 16u64 {
+            return (REJECTED, false)
+        }
+        h = mix(h, (hi << 4u64) | lo)
+        pos = pos + 2u64
+        if pos < n {
+            if bs[pos] != 58u8 {
+                return (REJECTED, false)
+            }
+            pos = pos + 1u64
+        }
+    }
+    (h, true)
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return REJECTED
+    }
+
+    let h: u64 = FNV_OFFSET
+    let doc_count: u64 = 0u64
+    let total_media: u64 = 0u64
+    let start: u64 = 0u64
+    let pos: u64 = 0u64
+
+    while true {
+        if pos == n || data[pos] == 0u8 {
+            if pos == start {
+                return REJECTED
+            }
+            let sdp: sip_sdp.SessionDescription = try {
+                sip_sdp.parse_sdp_bytes(data[start..pos])?
+            } catch {
+                _ => return REJECTED,
+            }
+
+            // Origin
+            h = fold_str(h, sdp.origin.username)
+            h = fold_str(h, sdp.origin.sess_id)
+            let sess_ver: u64 = std.num.parse_u64(sdp.origin.sess_version) ?? return REJECTED
+            h = mix(h, sess_ver)
+            h = fold_str(h, sdp.origin.unicast_address)
+
+            // Session name
+            h = fold_str(h, sdp.session_name)
+
+            // Session connection
+            match sdp.connection {
+                .Some(c) => {
+                    h = mix(h, 1u64)
+                    h = fold_str(h, c.address)
+                },
+                .None => {
+                    h = mix(h, 0u64)
+                },
+            }
+
+            // Bandwidths
+            h = mix(h, sdp.bandwidths.len())
+            for bi in 0u64..sdp.bandwidths.len() {
+                if sdp.bandwidths.get_view(bi) is .Some(bw) {
+                    h = fold_str(h, bw.bwtype)
+                    h = mix(h, bw.bandwidth)
+                } else {
+                    return REJECTED
+                }
+            }
+
+            // Timings
+            h = mix(h, sdp.timings.len())
+            for ti in 0u64..sdp.timings.len() {
+                if sdp.timings.get_view(ti) is .Some(t) {
+                    h = mix(mix(h, t.start), t.stop)
+                } else {
+                    return REJECTED
+                }
+            }
+
+            // Session typed attributes: groups, fingerprint, ice-ufrag, ice-pwd
+            let groups: Vec<sip_sdp.BundleGroup> = try {
+                sdp.groups()?
+            } catch {
+                _ => return REJECTED,
+            }
+            h = mix(h, groups.len())
+            for gi in 0u64..groups.len() {
+                if groups.get_view(gi) is .Some(g) {
+                    h = fold_str(h, g.semantics)
+                    h = mix(h, g.mids.len())
+                    for mi in 0u64..g.mids.len() {
+                        h = fold_str(h, g.mids[mi])
+                    }
+                } else {
+                    return REJECTED
+                }
+            }
+
+            let fp_opt: Option<sip_sdp.DtlsFingerprint> = try {
+                sdp.fingerprint()?
+            } catch {
+                _ => return REJECTED,
+            }
+            match fp_opt {
+                .Some(fp) => {
+                    h = mix(h, 1u64)
+                    h = fold_str(h, fp.hash_alg)
+                    let (nh, ok) = fold_colon_hex_fp(h, fp.fingerprint)
+                    if !ok {
+                        return REJECTED
+                    }
+                    h = nh
+                },
+                .None => {
+                    h = mix(h, 0u64)
+                },
+            }
+
+            h = fold_opt_str(h, sdp.ice_ufrag())
+            h = fold_opt_str(h, sdp.ice_pwd())
+
+            // Media descriptions
+            let n_media: u64 = sdp.media.len()
+            h = mix(h, n_media)
+            for mi in 0u64..n_media {
+                let m: sip_sdp.MediaDescription = sdp.media[mi].clone()
+                h = fold_str(h, m.media_type)
+                h = mix(h, m.port.to_u64())
+                h = fold_str(h, m.proto)
+                h = mix(h, m.fmts.len())
+                for fi in 0u64..m.fmts.len() {
+                    h = fold_str(h, m.fmts[fi])
+                }
+                h = mix(h, m.attributes.len())
+                h = fold_opt_str(h, m.mid())
+                h = mix(h, if m.has_rtcp_mux() { 1u64 } else { 0u64 })
+
+                let setup_opt: Option<sip_sdp.SetupRole> = try {
+                    m.setup_role()?
+                } catch {
+                    _ => return REJECTED,
+                }
+                let setup_tag: u64 = match setup_opt {
+                    .None => 0u64,
+                    .Some(.Active) => 1u64,
+                    .Some(.Passive) => 2u64,
+                    .Some(.Actpass) => 3u64,
+                    .Some(.Holdconn) => 4u64,
+                }
+                h = mix(h, setup_tag)
+
+                let rtpmaps: Vec<sip_sdp.RtpMap> = try {
+                    m.rtpmaps()?
+                } catch {
+                    _ => return REJECTED,
+                }
+                h = mix(h, rtpmaps.len())
+                for ri in 0u64..rtpmaps.len() {
+                    if rtpmaps.get_view(ri) is .Some(rm) {
+                        h = mix(h, rm.payload_type.to_u64())
+                        h = fold_str(h, rm.encoding_name)
+                        h = mix(h, rm.clock_rate.to_u64())
+                        let ch: u64 = match rm.channels {
+                            .Some(c) => c.to_u64(),
+                            .None => 0u64,
+                        }
+                        h = mix(h, ch)
+                    } else {
+                        return REJECTED
+                    }
+                }
+
+                let cands: Vec<sip_sdp.IceCandidate> = try {
+                    m.ice_candidates()?
+                } catch {
+                    _ => return REJECTED,
+                }
+                h = mix(h, cands.len())
+                for ci in 0u64..cands.len() {
+                    if cands.get_view(ci) is .Some(c) {
+                        h = fold_str(h, c.foundation)
+                        h = mix(h, c.component_id.to_u64())
+                        h = fold_str(h, c.transport)
+                        h = mix(h, c.priority.to_u64())
+                        h = fold_str(h, c.address)
+                        h = mix(h, c.port.to_u64())
+                        let ttag: u64 = match c.typ {
+                            .Host => 1u64,
+                            .Srflx => 2u64,
+                            .Prflx => 3u64,
+                            .Relay => 4u64,
+                        }
+                        h = mix(h, ttag)
+                    } else {
+                        return REJECTED
+                    }
+                }
+
+                let ssrcs: Vec<sip_sdp.SsrcAttribute> = try {
+                    m.ssrcs()?
+                } catch {
+                    _ => return REJECTED,
+                }
+                h = mix(h, ssrcs.len())
+                for si in 0u64..ssrcs.len() {
+                    if ssrcs.get_view(si) is .Some(ss) {
+                        h = mix(h, ss.ssrc_id.to_u64())
+                        h = fold_str(h, ss.attribute)
+                        h = fold_opt_str(h, ss.value)
+                    } else {
+                        return REJECTED
+                    }
+                }
+            }
+
+            total_media = total_media + n_media
+            doc_count = doc_count + 1u64
+
+            if pos == n {
+                break
+            }
+            start = pos + 1u64
+            pos = start
+            continue
+        }
+        pos = pos + 1u64
+    }
+
+    mix(mix(h, doc_count), total_media)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let sample: str = "v=0\r\no=- 3890000101 2 IN IP4 10.42.1.2\r\ns=WebRTC Test\r\nc=IN IP4 198.51.100.1\r\nb=AS:1024\r\nt=0 0\r\na=group:BUNDLE 0\r\na=ice-ufrag:ufrag001\r\na=ice-pwd:abcdefghijklmnopqrstuvwx\r\na=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:01:23:45:67:89:AB:CD:EF:10:20:30:40:50:60:70:80\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111 0\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=sendrecv\r\na=rtcp-mux\r\na=setup:actpass\r\na=rtpmap:111 opus/48000/2\r\na=rtpmap:0 PCMU/8000\r\na=candidate:1001 1 udp 2122260223 192.0.2.1 50000 typ host generation 0\r\na=ssrc:123456 cname:alice@example.org\r\n"
+    let bs: [u8] = sample
+    let p: u64 = one_call(bs)
+    assert p != REJECTED
+    assert run_kernel(bs, 0u32, 1u32) == p
+    assert one_call([]) == REJECTED
+    assert one_call([0u8]) == REJECTED
+}

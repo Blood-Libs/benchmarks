@@ -1,0 +1,438 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+const BLOCK_SEP_TAG: u64 = 0x5358_4544u64
+const BYTE_QUOTE: u64 = 34u64
+const BYTE_SLASH: u64 = 47u64
+const BYTE_ZERO: u64 = 48u64
+const BYTE_COLON: u64 = 58u64
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i = i + 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+fn fold_str(h0: u64, s: str) -> u64 {
+    let b: [u8] = s
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+@overflow(wrap)
+fn canonical_f64_bits(f: f64) -> u64 {
+    if f == 0.0 {
+        0u64
+    } else {
+        f.to_bits()
+    }
+}
+
+fn find_byte(data: [u8], start: u64, end: u64, target: u8) -> u64 {
+    let i: u64 = start
+    while i < end {
+        if data[i] == target {
+            return i
+        }
+        i = i + 1u64
+    }
+    end
+}
+
+fn find_double_zero(data: [u8], n: u64) -> u64 {
+    if n < 2u64 {
+        return n
+    }
+    let i: u64 = 0u64
+    let limit: u64 = n - 1u64
+    while i < limit {
+        if data[i] == 0u8 && data[i + 1u64] == 0u8 {
+            return i
+        }
+        i = i + 1u64
+    }
+    n
+}
+
+// --- Block 1: Canonical S-Expression AST fold (tags 1..=14) ---
+
+@overflow(wrap)
+fn fold_sexpr(h0: u64, v: sexpr_edn.SExpr) -> u64 {
+    match v {
+        .Nil => mix(h0, 1u64),
+        .Null => mix(h0, 2u64),
+        .Bool(b) => mix(mix(h0, 3u64), if b { 1u64 } else { 0u64 }),
+        .Int(iv) => {
+            if iv >= 0i64 {
+                mix(mix(h0, 4u64), iv.to_u64())
+            } else {
+                mix(mix(h0, 5u64), iv.to_u64())
+            }
+        },
+        .UInt(uv) => mix(mix(h0, 4u64), uv),
+        .Float(fv) => mix(mix(h0, 6u64), canonical_f64_bits(fv)),
+        .Char(cp) => mix(mix(h0, 7u64), cp.to_u64()),
+        .String(s) => fold_str(mix(h0, 8u64), s),
+        .Symbol(s) => fold_str(mix(h0, 9u64), s),
+        .Keyword(s) => fold_str(mix(h0, 10u64), s),
+        .Bytes(bs) => fold_bytes(mix(mix(h0, 11u64), bs.len()), bs.view_of()),
+        .List(items) => {
+            let n: u64 = items.len()
+            if n == 0u64 {
+                return mix(h0, 2u64)
+            }
+            let h: u64 = mix(mix(h0, 12u64), n)
+            let i: u64 = 0u64
+            while i < n {
+                h = fold_sexpr(h, items[i])
+                i = i + 1u64
+            }
+            h
+        },
+        .DottedList(head, tail) => {
+            let n: u64 = head.len()
+            let h: u64 = mix(mix(h0, 13u64), n)
+            let i: u64 = 0u64
+            while i < n {
+                h = fold_sexpr(h, head[i])
+                i = i + 1u64
+            }
+            fold_sexpr(h, tail)
+        },
+        .Vector(items) => {
+            let n: u64 = items.len()
+            let h: u64 = mix(mix(h0, 14u64), n)
+            let i: u64 = 0u64
+            while i < n {
+                h = fold_sexpr(h, items[i])
+                i = i + 1u64
+            }
+            h
+        },
+    }
+}
+
+// --- Block 2: Canonical EDN AST fold (tags 21..=34) ---
+
+@overflow(wrap)
+fn fold_opt_ns_name(h0: u64, with_colon: bool, ns: Option<str>, name: str) -> u64 {
+    let name_b: [u8] = name
+    let colon_len: u64 = if with_colon { 1u64 } else { 0u64 }
+    match ns {
+        .None => {
+            let h: u64 = mix(h0, colon_len + name_b.len())
+            if with_colon {
+                h = mix(h, BYTE_COLON)
+            }
+            fold_bytes(h, name_b)
+        },
+        .Some(prefix) => {
+            let prefix_b: [u8] = prefix
+            let h: u64 = mix(h0, colon_len + prefix_b.len() + 1u64 + name_b.len())
+            if with_colon {
+                h = mix(h, BYTE_COLON)
+            }
+            h = fold_bytes(h, prefix_b)
+            h = mix(h, BYTE_SLASH)
+            fold_bytes(h, name_b)
+        },
+    }
+}
+
+@overflow(wrap)
+fn fold_i64_decimal_str(h0: u64, v: i64) -> u64 {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    let neg: bool = v < 0i64
+    let mag: u64 = if neg {
+        0u64 - v.to_u64()
+    } else {
+        v.to_u64()
+    }
+    let digits: [u8; 20] = [0u8; 20]
+    let len: u64 = 0u64
+    if mag == 0u64 {
+        digits[0u64] = '0'
+        len = 1u64
+    } else {
+        while mag > 0u64 {
+            digits[len] = (BYTE_ZERO + (mag % 10u64)).to_u8()
+            mag = mag / 10u64
+            len = len + 1u64
+        }
+    }
+    if neg {
+        buf.push_byte('-')
+    }
+    let i: u64 = len
+    while i > 0u64 {
+        i = i - 1u64
+        buf.push_byte(digits[i])
+    }
+    let b: [u8] = buf.view_of()
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+@overflow(wrap)
+fn fold_quoted_str_key(h0: u64, s: str) -> u64 {
+    let b: [u8] = s
+    let h: u64 = mix(h0, b.len() + 2u64)
+    h = mix(h, BYTE_QUOTE)
+    h = fold_bytes(h, b)
+    mix(h, BYTE_QUOTE)
+}
+
+// Formats an EDN map key identically to `edn_rs::Edn::Display` (`key.to_string()`),
+// which `edn-rs` uses as the `BTreeMap<String, Edn>` key.
+@overflow(wrap)
+fn fold_edn_map_key(h0: u64, k: sexpr_edn.Edn) -> u64 {
+    match k {
+        .Keyword(ns, name) => fold_opt_ns_name(h0, true, ns, name),
+        .Symbol(ns, name) => fold_opt_ns_name(h0, false, ns, name),
+        .String(s) => fold_quoted_str_key(h0, s),
+        .Int(iv) => fold_i64_decimal_str(h0, iv),
+        .Bool(b) => fold_str(h0, if b { "true" } else { "false" }),
+        .Nil => fold_str(h0, "nil"),
+        other => fold_edn(h0, other),
+    }
+}
+
+fn sort_u64_asc(mut arr: Vec<u64>) {
+    let n: u64 = arr.len()
+    let gap: u64 = n / 2u64
+    while gap > 0u64 {
+        let i: u64 = gap
+        while i < n {
+            let tmp: u64 = arr[i]
+            let j: u64 = i
+            while j >= gap && arr[j - gap] > tmp {
+                arr[j] = arr[j - gap]
+                j = j - gap
+            }
+            arr[j] = tmp
+            i = i + 1u64
+        }
+        gap = gap / 2u64
+    }
+}
+
+fn sort_pair_u64_asc(mut ks: Vec<u64>, mut vs: Vec<u64>) {
+    let n: u64 = ks.len()
+    let gap: u64 = n / 2u64
+    while gap > 0u64 {
+        let i: u64 = gap
+        while i < n {
+            let tk: u64 = ks[i]
+            let tv: u64 = vs[i]
+            let j: u64 = i
+            while j >= gap && (ks[j - gap] > tk || (ks[j - gap] == tk && vs[j - gap] > tv)) {
+                ks[j] = ks[j - gap]
+                vs[j] = vs[j - gap]
+                j = j - gap
+            }
+            ks[j] = tk
+            vs[j] = tv
+            i = i + 1u64
+        }
+        gap = gap / 2u64
+    }
+}
+
+@overflow(wrap)
+fn fold_edn(h0: u64, v: sexpr_edn.Edn) -> u64 {
+    match v {
+        .Nil => mix(h0, 21u64),
+        .Bool(b) => mix(mix(h0, 22u64), if b { 1u64 } else { 0u64 }),
+        .Int(iv) => {
+            if iv >= 0i64 {
+                mix(mix(h0, 23u64), iv.to_u64())
+            } else {
+                mix(mix(h0, 24u64), iv.to_u64())
+            }
+        },
+        .Float(fv) => mix(mix(h0, 25u64), canonical_f64_bits(fv)),
+        .Char(cp) => mix(mix(h0, 26u64), cp.to_u64()),
+        .String(s) => fold_str(mix(h0, 27u64), s),
+        .Symbol(ns, name) => fold_opt_ns_name(mix(h0, 28u64), false, ns, name),
+        .Keyword(ns, name) => fold_opt_ns_name(mix(h0, 29u64), true, ns, name),
+        .List(items) => {
+            let n: u64 = items.len()
+            let h: u64 = mix(mix(h0, 30u64), n)
+            let i: u64 = 0u64
+            while i < n {
+                h = fold_edn(h, items[i])
+                i = i + 1u64
+            }
+            h
+        },
+        .Vector(items) => {
+            let n: u64 = items.len()
+            let h: u64 = mix(mix(h0, 31u64), n)
+            let i: u64 = 0u64
+            while i < n {
+                h = fold_edn(h, items[i])
+                i = i + 1u64
+            }
+            h
+        },
+        .Set(items) => {
+            let n: u64 = items.len()
+            let hashes: Vec<u64> = Vec.with_capacity<u64>(n)
+            let i: u64 = 0u64
+            while i < n {
+                hashes.push(fold_edn(FNV_OFFSET, items[i]))
+                i = i + 1u64
+            }
+            sort_u64_asc(mut hashes)
+            let h: u64 = mix(mix(h0, 32u64), n)
+            let j: u64 = 0u64
+            while j < n {
+                h = mix(h, hashes[j])
+                j = j + 1u64
+            }
+            h
+        },
+        .Map(entries) => {
+            let n: u64 = entries.len()
+            let ks: Vec<u64> = Vec.with_capacity<u64>(n)
+            let vs: Vec<u64> = Vec.with_capacity<u64>(n)
+            let i: u64 = 0u64
+            while i < n {
+                let entry: view (sexpr_edn.Edn, sexpr_edn.Edn) = entries[i]
+                ks.push(fold_edn_map_key(FNV_OFFSET, entry.0))
+                vs.push(fold_edn(FNV_OFFSET, entry.1))
+                i = i + 1u64
+            }
+            sort_pair_u64_asc(mut ks, mut vs)
+            let h: u64 = mix(mix(h0, 33u64), n)
+            let j: u64 = 0u64
+            while j < n {
+                h = mix(mix(h, ks[j]), vs[j])
+                j = j + 1u64
+            }
+            h
+        },
+        .Tagged(tag, inner) => {
+            let h: u64 = fold_str(mix(h0, 34u64), tag)
+            fold_edn(h, inner)
+        },
+        .BigInt(s) => fold_str(mix(h0, 35u64), s),
+        .BigDecimal(s) => fold_str(mix(h0, 36u64), s),
+    }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 4u64 {
+        return REJECTED
+    }
+
+    let sep: u64 = find_double_zero(data, n)
+    if sep == 0u64 || sep + 2u64 >= n {
+        return REJECTED
+    }
+
+    let h: u64 = FNV_OFFSET
+
+    // Block 1: S-Expressions R7RS (separated by single \x00)
+    let sexpr_count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos <= sep {
+        let end: u64 = find_byte(data, pos, sep, 0u8)
+        if end == pos {
+            return REJECTED
+        }
+        let src: str = try { std.text.from_utf8_slice(data[pos..end])? } catch { _ => return REJECTED }
+        let val: sexpr_edn.SExpr = try { sexpr_edn.parse_sexpr(src)? } catch { _ => return REJECTED }
+        let h_doc: u64 = fold_sexpr(FNV_OFFSET, val)
+        h = mix(h, h_doc)
+        sexpr_count = sexpr_count + 1u64
+        if end == sep {
+            break
+        }
+        pos = end + 1u64
+    }
+
+    h = mix(mix(h, BLOCK_SEP_TAG), sexpr_count)
+
+    // Block 2: Clojure EDN (separated by single \x00)
+    let edn_count: u64 = 0u64
+    let pos2: u64 = sep + 2u64
+    while pos2 <= n {
+        let end2: u64 = find_byte(data, pos2, n, 0u8)
+        if end2 == pos2 {
+            return REJECTED
+        }
+        let src2: str = try { std.text.from_utf8_slice(data[pos2..end2])? } catch { _ => return REJECTED }
+        let val2: sexpr_edn.Edn = try { sexpr_edn.parse_edn(src2)? } catch { _ => return REJECTED }
+        let h_doc2: u64 = fold_edn(FNV_OFFSET, val2)
+        h = mix(h, h_doc2)
+        edn_count = edn_count + 1u64
+        if end2 == n {
+            break
+        }
+        pos2 = end2 + 1u64
+    }
+
+    if sexpr_count == 0u64 || edn_count == 0u64 {
+        return REJECTED
+    }
+    mix(h, edn_count)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let s1: str = "; sexpr\n(define (f x) (list #:ok #t #f #nil #(1 -2 1.5 \"a\\nb\") #u8(1 255) (x . 3) #\\newline))"
+    let s2: str = "'(alpha . (beta gamma))"
+    let e1: str = "; edn\n#ops/Cfg {:z 1, :a/b [\"hi\\t\" -4 0.25 true false nil \\space], #_ :skip :s #{:b :a 7}, :l (fn/go 1)}\n"
+    let e2: str = "{:s #{7 :a :b} :l (fn/go 1) :a/b [\"hi\\t\" -4 0.25 true false nil \\space] :z 1}\n"
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_bytes(s1)
+    buf.push_byte(0u8)
+    buf.push_bytes(s2)
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    buf.push_bytes(e1)
+    buf.push_byte(0u8)
+    buf.push_bytes(e2)
+
+    let b: [u8] = buf.view_of()
+    let p: u64 = one_call(b)
+    assert p != REJECTED
+    assert run_kernel(b, 0u32, 1u32) == p
+    assert one_call([0u8]) == REJECTED
+
+    // Verify order-independence of EDN maps & sets explicitly
+    let m1: sexpr_edn.Edn = try { sexpr_edn.parse_edn("{:z 1 :a/b 2 :m #{:x :y 10 -3}}")? } catch { _ => return () }
+    let m2: sexpr_edn.Edn = try { sexpr_edn.parse_edn("{:m #{-3 :y 10 :x} :a/b 2 :z 1}")? } catch { _ => return () }
+    assert fold_edn(FNV_OFFSET, m1) == fold_edn(FNV_OFFSET, m2)
+}

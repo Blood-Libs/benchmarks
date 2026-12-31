@@ -1,0 +1,157 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i = i + 1u64
+    }
+    h
+}
+
+/// Walk a canonical WebAssembly binary (`\0asm\x01\0\0\0` + sections) and fold the
+/// 8-byte header plus every core section (`section_id != 0`) byte-for-byte into FNV-1a.
+/// Non-semantic custom sections (`section_id == 0`, e.g. debug `"name"` emitted by `wast`)
+/// are skipped so Blood `wat` and Rust `wat` match bit-for-bit even on modules with `$id` names.
+@overflow(wrap)
+fn fold_canonical_wasm(h0: u64, wasm: [u8]) -> Option<u64> {
+    let n: u64 = wasm.len()
+    if n < 8u64 {
+        return .None
+    }
+    if wasm[0u64] != 0x00u8
+        || wasm[1u64] != 0x61u8
+        || wasm[2u64] != 0x73u8
+        || wasm[3u64] != 0x6Du8
+        || wasm[4u64] != 0x01u8
+        || wasm[5u64] != 0x00u8
+        || wasm[6u64] != 0x00u8
+        || wasm[7u64] != 0x00u8
+    {
+        return .None
+    }
+
+    let h: u64 = fold_bytes(h0, wasm[0u64..8u64])
+    let pos: u64 = 8u64
+    let core_secs: u64 = 0u64
+    let core_bytes: u64 = 0u64
+
+    while pos < n {
+        let sec_id: u8 = wasm[pos]
+        pos = pos + 1u64
+
+        let sec_len: u64 = 0u64
+        let shift: u64 = 0u64
+        while true {
+            if pos >= n || shift >= 35u64 {
+                return .None
+            }
+            let b: u8 = wasm[pos]
+            pos = pos + 1u64
+            sec_len = sec_len | ((b & 0x7Fu8).to_u64() << shift)
+            if (b & 0x80u8) == 0u8 {
+                break
+            }
+            shift = shift + 7u64
+        }
+
+        if pos + sec_len > n {
+            return .None
+        }
+
+        if sec_id != 0u8 {
+            core_secs = core_secs + 1u64
+            core_bytes = core_bytes + sec_len
+            h = mix(h, sec_id.to_u64())
+            h = mix(h, sec_len)
+            h = fold_bytes(h, wasm[pos..(pos + sec_len)])
+        }
+        pos = pos + sec_len
+    }
+
+    h = mix(h, core_secs)
+    h = mix(h, core_bytes)
+    .Some(h)
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return REJECTED
+    }
+
+    let h: u64 = FNV_OFFSET
+    let count: u64 = 0u64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+
+    while i <= n {
+        if i == n || data[i] == 0u8 {
+            if i == start {
+                return REJECTED
+            }
+            let src: str = try {
+                std.text.from_utf8_slice(data[start..i])?
+            } catch {
+                _ => return REJECTED,
+            }
+            let wasm: Vec<u8> = try {
+                wat.parse_str(src)?
+            } catch {
+                _ => return REJECTED,
+            }
+            match fold_canonical_wasm(h, wasm.view_of()) {
+                .Some(next_h) => h = next_h,
+                .None => return REJECTED,
+            }
+            count = count + 1u64
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+
+    if count == 0u64 {
+        return REJECTED
+    }
+    mix(h, count)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let sample: str = "(module (func $$add (export \"add\") (param $$a i32) (param $$b i32) (result i32) (i32.add (local.get $$a) (local.get $$b))))\0(module (memory 1) (data (i32.const 0) \"ok\") (func (export \"load\") (result i32) (i32.load8_u (i32.const 0))))"
+    let b: [u8] = sample
+    let cs: u64 = one_call(b)
+    assert cs != REJECTED
+    assert run_kernel(b, 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    let bad: [u8] = "not valid wat"
+    assert one_call(bad) == REJECTED
+}

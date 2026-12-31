@@ -1,0 +1,174 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h: u64, bs: [u8]) -> u64 {
+    let acc: u64 = h
+    let i: u64 = 0u64
+    let n: u64 = bs.len()
+    while i < n {
+        acc = (acc ^ bs[i].to_u64()) * FNV_PRIME
+        i = i + 1u64
+    }
+    acc
+}
+
+fn read_u32_le(data: [u8], pos: u64) -> u64 {
+    data[pos].to_u64()
+        | (data[pos + 1u64].to_u64() << 8u64)
+        | (data[pos + 2u64].to_u64() << 16u64)
+        | (data[pos + 3u64].to_u64() << 24u64)
+}
+
+fn read_u64_le(data: [u8], pos: u64) -> u64 {
+    read_u32_le(data, pos) | (read_u32_le(data, pos + 4u64) << 32u64)
+}
+
+fn read_f64_le(data: [u8], pos: u64) -> f64 {
+    std.f64.from_bits(read_u64_le(data, pos))
+}
+
+fn round_i64_bits(v: f64) -> u64 {
+    v.round().to_i64().cast_unsigned()
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 8u64 {
+        return REJECTED
+    }
+    if data[0u64] != 77u8 || data[1u64] != 71u8 || data[2u64] != 82u8 || data[3u64] != 83u8 {
+        return REJECTED
+    }
+
+    let n_pts: u64 = read_u32_le(data, 4u64)
+    if n_pts == 0u64 || 8u64 + n_pts * 16u64 != n {
+        return REJECTED
+    }
+
+    let h: u64 = mix(FNV_OFFSET, n_pts)
+    let mgrs_buf: [u8; 24] = [0u8; 24]
+    let pos: u64 = 8u64
+
+    for _ in 0u64..n_pts {
+        let lat: f64 = read_f64_le(data, pos)
+        let lon: f64 = read_f64_le(data, pos + 8u64)
+        pos = pos + 16u64
+
+        let ll: mgrs_utm.LatLon = try {
+            mgrs_utm.LatLon.validated(lat, lon)?
+        } catch {
+            _ => return REJECTED,
+        }
+
+        // 1. Forward WGS84 -> UTM
+        let utm: mgrs_utm.UtmCoord = try {
+            mgrs_utm.latlon_to_utm(ll)?
+        } catch {
+            _ => return REJECTED,
+        }
+        let north_bit: u64 = if utm.hemisphere.is_north() { 1u64 } else { 0u64 }
+        h = mix(h, utm.zone.to_u64())
+        h = mix(h, north_bit)
+        h = mix(h, round_i64_bits(utm.easting))
+        h = mix(h, round_i64_bits(utm.northing))
+
+        // 2. Forward UTM -> MGRS (1 m precision = 5 digits/axis) + compact ASCII formatting
+        let mgrs: mgrs_utm.MgrsCoord = try {
+            mgrs_utm.utm_to_mgrs(utm, 5u8)?
+        } catch {
+            _ => return REJECTED,
+        }
+        let mlen: u64 = try {
+            mgrs_utm.format_mgrs_into(mgrs, mut mgrs_buf)?
+        } catch {
+            _ => return REJECTED,
+        }
+        h = fold_bytes(mix(h, mlen), mgrs_buf[0u64..mlen])
+
+        // 3. Parse MGRS ASCII back -> cell-center LatLon
+        let parsed: mgrs_utm.MgrsCoord = try {
+            mgrs_utm.parse_mgrs_bytes(mgrs_buf[0u64..mlen])?
+        } catch {
+            _ => return REJECTED,
+        }
+        let rt: mgrs_utm.LatLon = try {
+            mgrs_utm.mgrs_to_latlon(parsed)?
+        } catch {
+            _ => return REJECTED,
+        }
+        h = mix(h, round_i64_bits(rt.lat * 100_000.0))
+        h = mix(h, round_i64_bits(rt.lon * 100_000.0))
+
+        // 4. Inverse UTM -> LatLon
+        let inv: mgrs_utm.LatLon = try {
+            mgrs_utm.utm_to_latlon(utm)?
+        } catch {
+            _ => return REJECTED,
+        }
+        h = mix(h, round_i64_bits(inv.lat * 100_000.0))
+        h = mix(h, round_i64_bits(inv.lon * 100_000.0))
+    }
+
+    mix(h, n_pts)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1u64
+    }
+    h
+}
+
+fn push_u32_le(mut buf: Vec<u8>, v: u64) {
+    buf.push((v & 0xffu64).to_u8())
+    buf.push(((v >> 8u64) & 0xffu64).to_u8())
+    buf.push(((v >> 16u64) & 0xffu64).to_u8())
+    buf.push(((v >> 24u64) & 0xffu64).to_u8())
+}
+
+fn push_f64_le(mut buf: Vec<u8>, v: f64) {
+    let bits: u64 = v.to_bits()
+    push_u32_le(mut buf, bits & 0xffff_ffffu64)
+    push_u32_le(mut buf, bits >> 32u64)
+}
+
+test "bench_kernel_smoke" {
+    let buf: Vec<u8> = Vec.new<u8>()
+    buf.push(77u8)
+    buf.push(71u8)
+    buf.push(82u8)
+    buf.push(83u8)
+    push_u32_le(mut buf, 3u64)
+    // Washington DC (18S), Sao Paulo (23K), Bergen Norway (32V exception)
+    push_f64_le(mut buf, 38.889712)
+    push_f64_le(mut buf, -77.008913)
+    push_f64_le(mut buf, -23.550521)
+    push_f64_le(mut buf, -46.633317)
+    push_f64_le(mut buf, 60.391314)
+    push_f64_le(mut buf, 5.322119)
+
+    let p: u64 = one_call(buf.view_of())
+    assert p != REJECTED
+    assert run_kernel(buf.view_of(), 0u32, 1u32) == p
+    assert one_call([]) == REJECTED
+    assert one_call([77u8, 71u8, 82u8, 83u8]) == REJECTED
+}

@@ -1,0 +1,377 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+const TAG_BLOCK1: u64 = 0x6201_0001u64
+const TAG_BLOCK2: u64 = 0x6202_0002u64
+const TAG_BLOCK3: u64 = 0x6203_0003u64
+const TAG_BLOCK4: u64 = 0x6204_0004u64
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn i64_bits(v: i64) -> u64 {
+    if v < 0i64 {
+        0u64 - ((-v).to_u64())
+    } else {
+        v.to_u64()
+    }
+}
+
+@overflow(wrap)
+fn mix_i64(h: u64, v: i64) -> u64 {
+    (h ^ i64_bits(v)) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i = i + 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+fn fold_str(h0: u64, s: str) -> u64 {
+    let b: [u8] = s
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+fn find_byte(data: [u8], start: u64, end: u64, target: u8) -> u64 {
+    let i: u64 = start
+    while i < end {
+        if data[i] == target {
+            return i
+        }
+        i = i + 1u64
+    }
+    end
+}
+
+fn find_double_zero(data: [u8], start: u64, end: u64) -> u64 {
+    if end <= start + 1u64 {
+        return end
+    }
+    let i: u64 = start
+    let limit: u64 = end - 1u64
+    while i < limit {
+        if data[i] == 0u8 && data[i + 1u64] == 0u8 {
+            return i
+        }
+        i = i + 1u64
+    }
+    end
+}
+
+fn is_iso_duration(line: [u8]) -> bool {
+    let n: u64 = line.len()
+    if n == 0u64 {
+        return false
+    }
+    let b0: u8 = line[0u64]
+    if b0 == 80u8 || b0 == 112u8 {
+        return true
+    }
+    if (b0 == 43u8 || b0 == 45u8) && n >= 2u64 {
+        let b1: u8 = line[1u64]
+        return b1 == 80u8 || b1 == 112u8
+    }
+    false
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 10u64 {
+        return REJECTED
+    }
+
+    // Locate the 3 `\x00\x00` separators partitioning the 4 blocks.
+    let sep1: u64 = find_double_zero(data, 0u64, n)
+    if sep1 == 0u64 || sep1 + 2u64 >= n {
+        return REJECTED
+    }
+    let b2_start: u64 = sep1 + 2u64
+    let sep2: u64 = find_double_zero(data, b2_start, n)
+    if sep2 == b2_start || sep2 + 2u64 >= n {
+        return REJECTED
+    }
+    let b3_start: u64 = sep2 + 2u64
+    let sep3: u64 = find_double_zero(data, b3_start, n)
+    if sep3 == b3_start || sep3 + 2u64 >= n {
+        return REJECTED
+    }
+    let b4_start: u64 = sep3 + 2u64
+    if b4_start >= n {
+        return REJECTED
+    }
+    // Reject any extra `\x00\x00` inside block 4.
+    if find_double_zero(data, b4_start, n) != n {
+        return REJECTED
+    }
+
+    // --- Stage 1: RFC 3339 / ISO 8601 Timestamps -> parse + HalfExpand minute round + ISO 8601 format ---
+    let h: u64 = mix(FNV_OFFSET, TAG_BLOCK1)
+    let round_opts: jiff.RoundOptions = jiff.RoundOptions.new()
+        .smallest(.Minute)
+        .mode(.HalfExpand)
+        .increment(1i64)
+    let count1: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < sep1 {
+        let nl: u64 = find_byte(data, pos, sep1, 10u8)
+        if nl == pos {
+            return REJECTED
+        }
+        let line: [u8] = data[pos..nl]
+        let ts: jiff.Timestamp = try {
+            jiff.Timestamp.parse_bytes(line)?
+        } catch {
+            _ => return REJECTED,
+        }
+        let rounded: jiff.Timestamp = try {
+            ts.round(round_opts)?
+        } catch {
+            _ => return REJECTED,
+        }
+        let iso: str = rounded.to_iso_string()
+        h = mix_i64(h, ts.as_second())
+        h = mix_i64(h, ts.subsec_nanosecond().to_i64())
+        h = mix_i64(h, rounded.as_second())
+        h = fold_str(h, iso)
+        count1 = count1 + 1u64
+        if nl == sep1 {
+            pos = sep1
+        } else {
+            pos = nl + 1u64
+            if pos == sep1 {
+                return REJECTED
+            }
+        }
+    }
+    if count1 == 0u64 {
+        return REJECTED
+    }
+    h = mix(h, count1)
+
+    // --- Stage 2: Civil Date pairs (`YYYY-MM-DD|YYYY-MM-DD`) -> until(Year) + ISOWeekDate + add(3mo 17d) ---
+    h = mix(h, TAG_BLOCK2)
+    let add_span: jiff.Span = jiff.Span.new().months(3i32).days(17i32)
+    let count2: u64 = 0u64
+    pos = b2_start
+    while pos < sep2 {
+        let nl: u64 = find_byte(data, pos, sep2, 10u8)
+        if nl == pos {
+            return REJECTED
+        }
+        let pipe: u64 = find_byte(data, pos, nl, 124u8)
+        if pipe == pos || pipe >= nl - 1u64 {
+            return REJECTED
+        }
+        let d1: jiff.Date = try {
+            jiff.Date.parse_bytes(data[pos..pipe])?
+        } catch {
+            _ => return REJECTED,
+        }
+        let d2: jiff.Date = try {
+            jiff.Date.parse_bytes(data[(pipe + 1u64)..nl])?
+        } catch {
+            _ => return REJECTED,
+        }
+        let diff: jiff.Span = try {
+            d1.until(d2, .Year)?
+        } catch {
+            _ => return REJECTED,
+        }
+        let w1: jiff.ISOWeekDate = d1.iso_week_date()
+        let w2: jiff.ISOWeekDate = d2.iso_week_date()
+        let a1: jiff.Date = try {
+            d1.checked_add_span(add_span)?
+        } catch {
+            _ => return REJECTED,
+        }
+        let a2: jiff.Date = try {
+            d2.checked_add_span(add_span)?
+        } catch {
+            _ => return REJECTED,
+        }
+
+        h = mix_i64(h, diff.years.to_i64())
+        h = mix_i64(h, diff.months.to_i64())
+        h = mix_i64(h, diff.days.to_i64())
+        h = mix_i64(h, w1.year.to_i64())
+        h = mix_i64(h, w1.week.to_i64())
+        h = mix_i64(h, w1.weekday.to_monday_one_offset().to_i64())
+        h = mix_i64(h, w2.year.to_i64())
+        h = mix_i64(h, w2.week.to_i64())
+        h = mix_i64(h, w2.weekday.to_monday_one_offset().to_i64())
+        h = mix_i64(h, a1.year.to_i64())
+        h = mix_i64(h, a1.month.to_i64())
+        h = mix_i64(h, a1.day.to_i64())
+        h = mix_i64(h, a2.year.to_i64())
+        h = mix_i64(h, a2.month.to_i64())
+        h = mix_i64(h, a2.day.to_i64())
+
+        count2 = count2 + 1u64
+        if nl == sep2 {
+            pos = sep2
+        } else {
+            pos = nl + 1u64
+            if pos == sep2 {
+                return REJECTED
+            }
+        }
+    }
+    if count2 == 0u64 {
+        return REJECTED
+    }
+    h = mix(h, count2)
+
+    // --- Stage 3: ISO 8601 & Friendly Durations -> parse Span + format canonical ISO 8601 ---
+    h = mix(h, TAG_BLOCK3)
+    let count3: u64 = 0u64
+    pos = b3_start
+    while pos < sep3 {
+        let nl: u64 = find_byte(data, pos, sep3, 10u8)
+        if nl == pos {
+            return REJECTED
+        }
+        let line: [u8] = data[pos..nl]
+        let sp: jiff.Span = if is_iso_duration(line) {
+            try {
+                jiff.Span.parse_iso_bytes(line)?
+            } catch {
+                _ => return REJECTED,
+            }
+        } else {
+            try {
+                jiff.Span.parse_friendly_bytes(line)?
+            } catch {
+                _ => return REJECTED,
+            }
+        }
+        let iso: str = sp.to_iso_string()
+
+        h = mix_i64(h, sp.years.to_i64())
+        h = mix_i64(h, sp.months.to_i64())
+        h = mix_i64(h, sp.weeks.to_i64())
+        h = mix_i64(h, sp.days.to_i64())
+        h = mix_i64(h, sp.hours.to_i64())
+        h = mix_i64(h, sp.minutes)
+        h = mix_i64(h, sp.seconds)
+        h = mix_i64(h, sp.milliseconds)
+        h = mix_i64(h, sp.microseconds)
+        h = mix_i64(h, sp.nanoseconds)
+        h = fold_str(h, iso)
+
+        count3 = count3 + 1u64
+        if nl == sep3 {
+            pos = sep3
+        } else {
+            pos = nl + 1u64
+            if pos == sep3 {
+                return REJECTED
+            }
+        }
+    }
+    if count3 == 0u64 {
+        return REJECTED
+    }
+    h = mix(h, count3)
+
+    // --- Stage 4: RFC 2822 Timestamps -> parse Timestamp (secs, nanos) ---
+    h = mix(h, TAG_BLOCK4)
+    let count4: u64 = 0u64
+    pos = b4_start
+    while pos < n {
+        let nl: u64 = find_byte(data, pos, n, 10u8)
+        if nl == pos {
+            return REJECTED
+        }
+        let line: [u8] = data[pos..nl]
+        let parsed: jiff.ParsedRfc2822 = try {
+            jiff.parse_rfc2822_bytes(line)?
+        } catch {
+            _ => return REJECTED,
+        }
+        let ts: jiff.Timestamp = parsed.timestamp
+        h = mix_i64(h, ts.as_second())
+        h = mix_i64(h, ts.subsec_nanosecond().to_i64())
+
+        count4 = count4 + 1u64
+        if nl == n {
+            pos = n
+        } else {
+            pos = nl + 1u64
+            if pos == n {
+                return REJECTED
+            }
+        }
+    }
+    if count4 == 0u64 {
+        return REJECTED
+    }
+    h = mix(h, count4)
+
+    mix(h, count1 + count2 + count3 + count4)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1u64
+    }
+    h
+}
+
+fn push_str(mut buf: Vec<u8>, s: str) {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        buf.push(b[i])
+        i = i + 1u64
+    }
+}
+
+fn push_sep(mut buf: Vec<u8>) {
+    buf.push(0u8)
+    buf.push(0u8)
+}
+
+test "bench_kernel_smoke" {
+    let raw: Vec<u8> = Vec.new<u8>()
+    // Block 1: RFC 3339 / ISO 8601 timestamps (tie at :30, rollover, negative offset)
+    push_str(mut raw, "2026-12-30T19:57:30Z\n2024-02-29T20:59:35.125-03:00")
+    push_sep(mut raw)
+    // Block 2: Civil date pairs (end-of-month clamping + ISO week 53 + negative until)
+    push_str(mut raw, "2023-11-30|2024-02-29\n2026-12-31|2025-01-31")
+    push_sep(mut raw)
+    // Block 3: ISO 8601 & Friendly durations
+    push_str(mut raw, "P1Y2M3DT4H5M6.125S\n2h 30m 15s 500ms\n1y 4mo 2w 3d\n2 hours, 30 minutes, 15 seconds ago")
+    push_sep(mut raw)
+    // Block 4: RFC 2822 timestamps
+    push_str(mut raw, "Wed, 30 Dec 2026 19:57:28 +0000\nThu, 29 Feb 2024 05:34 -0500 (EST)")
+
+    let p: u64 = one_call(raw.view_of())
+    assert p != REJECTED
+    assert run_kernel(raw.view_of(), 0u32, 1u32) == p
+    assert one_call([0u8]) == REJECTED
+    assert one_call(b"2026-12-30T19:57:28Z\x00\x002026-12-30|2026-12-31") == REJECTED
+}

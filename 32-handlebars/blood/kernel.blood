@@ -1,0 +1,111 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i = i + 1
+    }
+    h
+}
+
+fn find_byte(data: [u8], start: u64, end: u64, target: u8) -> u64 {
+    let i: u64 = start
+    while i < end {
+        if data[i] == target {
+            return i
+        }
+        i = i + 1
+    }
+    end
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n == 0 {
+        return REJECTED
+    }
+
+    let s0_end: u64 = find_byte(data, 0u64, n, 0u8)
+    if s0_end >= n {
+        return REJECTED
+    }
+    let s1_start: u64 = s0_end + 1u64
+    let s1_end: u64 = find_byte(data, s1_start, n, 0u8)
+    if s1_end >= n {
+        return REJECTED
+    }
+    let s2_start: u64 = s1_end + 1u64
+    let s2_end: u64 = find_byte(data, s2_start, n, 0u8)
+    if s2_end >= n {
+        return REJECTED
+    }
+    let s3_start: u64 = s2_end + 1u64
+    if s3_start >= n {
+        return REJECTED
+    }
+
+    let main_tpl: str = try { std.text.from_utf8_slice(data[0u64..s0_end])? } catch { _ => return REJECTED }
+    let header_tpl: str = try { std.text.from_utf8_slice(data[s1_start..s1_end])? } catch { _ => return REJECTED }
+    let cells_tpl: str = try { std.text.from_utf8_slice(data[s2_start..s2_end])? } catch { _ => return REJECTED }
+    let json_ctx: str = try { std.text.from_utf8_slice(data[s3_start..n])? } catch { _ => return REJECTED }
+
+    let reg: handlebars.Registry = handlebars.Registry.new()
+    let reg_ok: bool = try {
+        reg.register_partial("header", header_tpl)?
+        reg.register_partial("item_cells", cells_tpl)?
+        reg.register_template_string("main", main_tpl)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !reg_ok {
+        return REJECTED
+    }
+
+    let ctx: handlebars.Value = try { handlebars.Value.parse_json(json_ctx)? } catch { _ => return REJECTED }
+    let rendered: str = try { reg.render("main", ctx)? } catch { _ => return REJECTED }
+    let rb: [u8] = rendered
+    if rb.len() == 0 {
+        return REJECTED
+    }
+
+    fold_bytes(mix(FNV_OFFSET, rb.len()), rb)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0
+    let i: u64 = 0
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let sample: str = "{{> header}}<ul>{{#each items}}<li>{{@index}}:{{> item_cells}}</li>{{/each}}</ul>\0<h1>{{title}}</h1>\0{{name}}({{{raw}}})\0{\"items\":[{\"name\":\"A & B\",\"raw\":\"<b>1</b>\"}],\"title\":\"Hi\"}"
+    let b: [u8] = sample
+    let p: u64 = one_call(b)
+    assert p != REJECTED
+    assert run_kernel(b, 0u32, 1u32) == p
+}

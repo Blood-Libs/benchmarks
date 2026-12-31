@@ -1,0 +1,165 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i = i + 1
+    }
+    h
+}
+
+@overflow(wrap)
+fn fold_str(h0: u64, s: str) -> u64 {
+    let b: [u8] = s
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+fn find_byte(data: [u8], start: u64, end: u64, target: u8) -> u64 {
+    let i: u64 = start
+    while i < end {
+        if data[i] == target {
+            return i
+        }
+        i = i + 1
+    }
+    end
+}
+
+@overflow(wrap)
+fn fold_number(h0: u64, num: json5.Number) -> u64 {
+    match num {
+        .Int(v) => mix(mix(h0, 3u64), v.to_u64()),
+        .UInt(v) => mix(mix(h0, 3u64), v),
+        .Float(fv) => {
+            let q: i64 = (fv * 1024.0 + if fv >= 0.0 { 0.5 } else { -0.5 }).to_i64()
+            mix(mix(h0, 4u64), q.to_u64())
+        },
+    }
+}
+
+fn fold_value(h0: u64, v: json5.Value) -> u64 {
+    match v {
+        .Null => mix(h0, 1u64),
+        .Bool(b) => mix(mix(h0, 2u64), if b { 1u64 } else { 0u64 }),
+        .Number(n) => fold_number(h0, n),
+        .String(s) => fold_str(mix(h0, 5u64), s),
+        .Array(items) => {
+            let h: u64 = mix(mix(h0, 6u64), items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                h = fold_value(h, items[i])
+                i = i + 1u64
+            }
+            h
+        },
+        .Object(entries) => {
+            let m: u64 = entries.len()
+            let order: Vec<u64> = Vec.with_capacity<u64>(m)
+            let i: u64 = 0u64
+            while i < m {
+                order.push(i)
+                i = i + 1u64
+            }
+            // Insertion sort of indices by strict UTF-8 key order (matches Rust BTreeMap).
+            let j: u64 = 1u64
+            while j < m {
+                let key_idx: u64 = order[j]
+                let key_s: view str = entries[key_idx].0
+                let k: u64 = j
+                while k > 0u64 {
+                    let prev_idx: u64 = order[k - 1u64]
+                    if entries[prev_idx].0 > key_s {
+                        order[k] = prev_idx
+                        k = k - 1u64
+                    } else {
+                        break
+                    }
+                }
+                order[k] = key_idx
+                j = j + 1u64
+            }
+
+            let h: u64 = mix(mix(h0, 7u64), m)
+            let p: u64 = 0u64
+            while p < m {
+                let entry: view (str, json5.Value) = entries[order[p]]
+                h = fold_str(h, entry.0)
+                h = fold_value(h, entry.1)
+                p = p + 1u64
+            }
+            h
+        },
+    }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return REJECTED
+    }
+
+    let h: u64 = FNV_OFFSET
+    let doc_count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos <= n {
+        let end: u64 = find_byte(data, pos, n, 0u8)
+        if end > pos {
+            let src: str = try { std.text.from_utf8_slice(data[pos..end])? } catch { _ => return REJECTED }
+            let val: json5.Value = try { json5.parse(src)? } catch { _ => return REJECTED }
+            let dh: u64 = fold_value(FNV_OFFSET, val)
+            h = mix(h, dh)
+            doc_count = doc_count + 1u64
+        }
+        if end == n {
+            break
+        }
+        pos = end + 1u64
+    }
+
+    if doc_count == 0u64 {
+        return REJECTED
+    }
+    mix(h, doc_count)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0
+    let i: u64 = 0
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let a: str = "{ // unsorted keys\n z: .5, a: 0x2A, m: 'hi', arr: [1, 5., true, null,], }"
+    let b: str = "{ a: 42, arr: [1, 5.0, true, null], m: \"hi\", z: 0.5 }"
+    let ba: [u8] = a
+    let bb: [u8] = b
+    let pa: u64 = one_call(ba)
+    let pb: u64 = one_call(bb)
+    assert pa != REJECTED
+    assert pa == pb
+    assert run_kernel(ba, 0u32, 1u32) == pa
+}

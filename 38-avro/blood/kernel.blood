@@ -1,0 +1,157 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i = i + 1
+    }
+    h
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    if data.len() < 21u64 {
+        return REJECTED
+    }
+
+    let reader: avro.OcfReader = try {
+        avro.OcfReader.from_bytes(data)?
+    } catch {
+        _ => return REJECTED,
+    }
+
+    let schema: avro.SchemaSet = reader.writer_schema().to_owned()
+    let fp: u64 = avro.rabin_fingerprint(schema)
+    if fp == 0u64 {
+        return REJECTED
+    }
+
+    let h: u64 = mix(FNV_OFFSET, fp)
+    let record_count: u64 = 0u64
+    let buf: Vec<u8> = Vec.with_capacity<u8>(256u64)
+
+    while true {
+        let next_opt: Option<avro.Value> = try {
+            reader.next()?
+        } catch {
+            _ => return REJECTED,
+        }
+        match next_opt {
+            .Some(val) => {
+                buf.clear()
+                try {
+                    avro.encode_into(schema, val, mut buf)?
+                } catch {
+                    _ => return REJECTED,
+                }
+                let rb: [u8] = buf.view_of()
+                h = fold_bytes(mix(h, rb.len()), rb)
+                record_count = record_count + 1u64
+            },
+            .None => break,
+        }
+    }
+
+    if record_count == 0u64 {
+        return REJECTED
+    }
+    mix(h, record_count)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0
+    let i: u64 = 0
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let schema: avro.SchemaSet = avro.SchemaSet.parse("""
+    {
+      "type": "record",
+      "name": "EventEnvelope",
+      "namespace": "bench.avro",
+      "doc": "Smoke test schema",
+      "fields": [
+        {"name": "id", "type": "long"},
+        {"name": "ts_ms", "type": "long"},
+        {"name": "level", "type": {"type": "enum", "name": "LogLevel", "symbols": ["DEBUG", "INFO", "WARN", "ERROR"]}},
+        {"name": "service", "type": "string"},
+        {"name": "ok", "type": "boolean"},
+        {"name": "latency_us", "type": "int"},
+        {"name": "tags", "type": {"type": "array", "items": "string"}},
+        {"name": "attrs", "type": {"type": "map", "values": "string"}},
+        {"name": "payload", "type": "bytes"},
+        {"name": "trace_id", "type": {"type": "fixed", "name": "TraceId", "size": 16}},
+        {"name": "note", "type": ["null", "string"], "default": null}
+      ]
+    }
+    """)?
+
+    let marker: [u8; 16] = [
+        0x10u8, 0x21u8, 0x32u8, 0x43u8, 0x54u8, 0x65u8, 0x76u8, 0x87u8,
+        0x98u8, 0xA9u8, 0xBAu8, 0xCBu8, 0xDCu8, 0xEDu8, 0xFEu8, 0x0Fu8,
+    ]
+    let writer: avro.OcfWriter = avro.OcfWriter.with_block_size(schema.clone(), marker, 64u64)
+
+    let trace0: Vec<u8> = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8]
+    let rec0: avro.Value = .Record([
+        ("id", .Long(10000000i64)),
+        ("ts_ms", .Long(1798632000000i64)),
+        ("level", .Enum(1u32, "INFO")),
+        ("service", .String("gateway-edge")),
+        ("ok", .Boolean(true)),
+        ("latency_us", .Int(420i32)),
+        ("tags", .Array([.String("avro"), .String("ocf")])),
+        ("attrs", .Map([("region", .String("sa-east-1"))])),
+        ("payload", .Bytes([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])),
+        ("trace_id", .Fixed(move trace0)),
+        ("note", .Union(0u32, .Null)),
+    ])
+    let trace1: Vec<u8> = [15u8, 14u8, 13u8, 12u8, 11u8, 10u8, 9u8, 8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8, 0u8]
+    let rec1: avro.Value = .Record([
+        ("id", .Long(10000997i64)),
+        ("ts_ms", .Long(1798632001357i64)),
+        ("level", .Enum(3u32, "ERROR")),
+        ("service", .String("checkout-api")),
+        ("ok", .Boolean(false)),
+        ("latency_us", .Int(1850i32)),
+        ("tags", .Array([])),
+        ("attrs", .Map([])),
+        ("payload", .Bytes([1u8, 2u8, 3u8])),
+        ("trace_id", .Fixed(move trace1)),
+        ("note", .Union(1u32, .String("retry ok"))),
+    ])
+
+    writer.append(rec0)?
+    writer.append(rec1)?
+    let ocf_bytes: Vec<u8> = writer.finish()
+    let b: [u8] = ocf_bytes.view_of()
+
+    let p: u64 = one_call(b)
+    assert p != REJECTED
+    assert run_kernel(b, 0u32, 1u32) == p
+    assert one_call([0u8]) == REJECTED
+}

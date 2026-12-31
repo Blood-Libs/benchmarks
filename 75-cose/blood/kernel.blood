@@ -1,0 +1,225 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h: u64, bs: [u8]) -> u64 {
+    let acc: u64 = h
+    let i: u64 = 0u64
+    let n: u64 = bs.len()
+    while i < n {
+        acc = (acc ^ bs[i].to_u64()) * FNV_PRIME
+        i = i + 1u64
+    }
+    acc
+}
+
+fn fold_len_bytes(h: u64, bs: [u8]) -> u64 {
+    fold_bytes(mix(h, bs.len()), bs)
+}
+
+fn effective_alg_i64(prot: cose.ProtectedHeader, unprot: cose.Header) -> i64 {
+    match cose.effective_algorithm(prot, unprot) {
+        .Some(a) => a.to_i64(),
+        .None => 0i64,
+    }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return REJECTED
+    }
+
+    let aad: [u8] = "cose-bench-v1-aad"
+    let h: u64 = FNV_OFFSET
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+
+    while pos < n {
+        if pos + 5u64 > n {
+            return REJECTED
+        }
+        let len: u64 = data[pos].to_u64()
+            | (data[pos + 1u64].to_u64() << 8u64)
+            | (data[pos + 2u64].to_u64() << 16u64)
+            | (data[pos + 3u64].to_u64() << 24u64)
+        let kind: u8 = data[pos + 4u64]
+        pos = pos + 5u64
+        if len == 0u64 || pos + len > n {
+            return REJECTED
+        }
+        let raw: [u8] = data[pos..(pos + len)]
+        pos = pos + len
+
+        h = mix(h, kind.to_u64())
+
+        if kind == 1u8 {
+            let msg: cose.CoseSign1 = try {
+                cose.CoseSign1.decode_tagged(raw)?
+            } catch {
+                _ => return REJECTED,
+            }
+            let tbs: Vec<u8> = try {
+                msg.tbs_data(aad)?
+            } catch {
+                _ => return REJECTED,
+            }
+            let alg_id: i64 = effective_alg_i64(msg.protected, msg.unprotected)
+            let kid: Vec<u8> = match cose.effective_key_id(msg.protected, msg.unprotected) {
+                .Some(k) => k,
+                .None => [],
+            }
+            let payload_len: u64 = match msg.payload {
+                .Some(p) => p.len(),
+                .None => 0u64,
+            }
+            let reencoded: Vec<u8> = try {
+                msg.encode_tagged()?
+            } catch {
+                _ => return REJECTED,
+            }
+            h = mix(h, alg_id.to_u64())
+            h = fold_len_bytes(h, kid.view_of())
+            h = mix(h, payload_len)
+            h = fold_len_bytes(h, tbs.view_of())
+            h = fold_len_bytes(h, reencoded.view_of())
+        } else if kind == 2u8 {
+            let mac: cose.CoseMac0 = try {
+                cose.CoseMac0.decode_tagged(raw)?
+            } catch {
+                _ => return REJECTED,
+            }
+            let tbm: Vec<u8> = try {
+                mac.tbm_data(aad)?
+            } catch {
+                _ => return REJECTED,
+            }
+            let alg_id: i64 = effective_alg_i64(mac.protected, mac.unprotected)
+            let kid: Vec<u8> = match cose.effective_key_id(mac.protected, mac.unprotected) {
+                .Some(k) => k,
+                .None => [],
+            }
+            let payload_len: u64 = match mac.payload {
+                .Some(p) => p.len(),
+                .None => 0u64,
+            }
+            let reencoded: Vec<u8> = try {
+                mac.encode_tagged()?
+            } catch {
+                _ => return REJECTED,
+            }
+            h = mix(h, alg_id.to_u64())
+            h = fold_len_bytes(h, kid.view_of())
+            h = mix(h, payload_len)
+            h = fold_len_bytes(h, tbm.view_of())
+            h = fold_len_bytes(h, reencoded.view_of())
+        } else if kind == 3u8 {
+            let key: cose.CoseKey = try {
+                cose.CoseKey.decode_cbor(raw)?
+            } catch {
+                _ => return REJECTED,
+            }
+            key.canonicalize(.Lexicographic)
+            let kty_id: i64 = key.kty.to_i64()
+            let alg_id: i64 = match key.alg {
+                .Some(a) => a.to_i64(),
+                .None => 0i64,
+            }
+            let params_len: u64 = key.params.len()
+            let kid: Vec<u8> = key.key_id.clone()
+            let reencoded: Vec<u8> = try {
+                key.encode_cbor()?
+            } catch {
+                _ => return REJECTED,
+            }
+            h = mix(h, kty_id.to_u64())
+            h = mix(h, alg_id.to_u64())
+            h = fold_len_bytes(h, kid.view_of())
+            h = mix(h, params_len)
+            h = fold_len_bytes(h, reencoded.view_of())
+        } else {
+            return REJECTED
+        }
+
+        count = count + 1u64
+    }
+
+    mix(h, count)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1u64
+    }
+    h
+}
+
+fn push_frame(mut buf: Vec<u8>, kind: u8, payload: [u8]) {
+    let len: u64 = payload.len()
+    buf.push((len & 0xffu64).to_u8())
+    buf.push(((len >> 8u64) & 0xffu64).to_u8())
+    buf.push(((len >> 16u64) & 0xffu64).to_u8())
+    buf.push(((len >> 24u64) & 0xffu64).to_u8())
+    buf.push(kind)
+    for b in payload { buf.push(b) }
+}
+
+test "bench_kernel_smoke" {
+    let buf: Vec<u8> = Vec.new<u8>()
+
+    // 1. COSE_Sign1
+    let prot1: cose.ProtectedHeader = cose.ProtectedHeader.from_header(cose.Header.new().with_alg(.EdDSA))
+    let unprot1: cose.Header = cose.Header.new().with_key_id(std.bytes.of_str("k1"))
+    let s1: cose.CoseSign1 = cose.CoseSign1 {
+        protected: move prot1,
+        unprotected: move unprot1,
+        payload: .Some(std.bytes.of_str("hello cose")),
+        signature: [1u8, 2u8, 3u8, 4u8],
+    }
+    let s1_wire: Vec<u8> = try { s1.encode_tagged()? } catch { _ => [] }
+    assert !s1_wire.is_empty()
+    push_frame(mut buf, 1u8, s1_wire.view_of())
+
+    // 2. COSE_Mac0
+    let prot2: cose.ProtectedHeader = cose.ProtectedHeader.from_header(cose.Header.new().with_alg(.HMAC_256_256))
+    let m0: cose.CoseMac0 = cose.CoseMac0 {
+        protected: move prot2,
+        unprotected: cose.Header.new().with_key_id(std.bytes.of_str("k2")),
+        payload: .Some(std.bytes.of_str("mac body")),
+        tag: [9u8, 8u8, 7u8, 6u8],
+    }
+    let m0_wire: Vec<u8> = try { m0.encode_tagged()? } catch { _ => [] }
+    assert !m0_wire.is_empty()
+    push_frame(mut buf, 2u8, m0_wire.view_of())
+
+    // 3. COSE_Key (Symmetric)
+    let k: cose.CoseKey = cose.CoseKey.new_symmetric([0x11u8, 0x22u8, 0x33u8, 0x44u8])
+        .with_key_id(std.bytes.of_str("k3"))
+        .with_alg(.HMAC_256_256)
+    let k_wire: Vec<u8> = try { k.encode_cbor()? } catch { _ => [] }
+    assert !k_wire.is_empty()
+    push_frame(mut buf, 3u8, k_wire.view_of())
+
+    let p: u64 = one_call(buf.view_of())
+    assert p != REJECTED
+    assert run_kernel(buf.view_of(), 0u32, 1u32) == p
+    assert one_call([]) == REJECTED
+}

@@ -1,0 +1,308 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i = i + 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+fn fold_str(h0: u64, s: str) -> u64 {
+    let b: [u8] = s
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+@overflow(wrap)
+fn fold_opt_str(h0: u64, opt: Option<str>) -> u64 {
+    match opt {
+        .Some(s) => fold_str(mix(h0, 1u64), s),
+        .None => mix(h0, 0u64),
+    }
+}
+
+fn read_u16_le(data: [u8], pos: u64) -> u64 {
+    data[pos].to_u64() | (data[pos + 1u64].to_u64() << 8u64)
+}
+
+fn read_u32_le(data: [u8], pos: u64) -> u64 {
+    data[pos].to_u64()
+        | (data[pos + 1u64].to_u64() << 8u64)
+        | (data[pos + 2u64].to_u64() << 16u64)
+        | (data[pos + 3u64].to_u64() << 24u64)
+}
+
+fn cpe_rel_code(r: purl_cpe.CpeRelation) -> u64 {
+    match r {
+        .Equal => 0u64,
+        .Superset => 1u64,
+        .Subset => 2u64,
+        .Disjoint => 3u64,
+    }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 16u64 {
+        return REJECTED
+    }
+    // Check magic "PCPE"
+    if data[0u64] != 0x50u8
+        || data[1u64] != 0x43u8
+        || data[2u64] != 0x50u8
+        || data[3u64] != 0x45u8
+    {
+        return REJECTED
+    }
+
+    let num_purls: u64 = read_u32_le(data, 4u64)
+    let num_cpes: u64 = read_u32_le(data, 8u64)
+    let num_pairs: u64 = read_u32_le(data, 12u64)
+    if num_purls == 0u64 || num_cpes == 0u64 || num_pairs == 0u64 {
+        return REJECTED
+    }
+
+    let h: u64 = mix(mix(mix(FNV_OFFSET, num_purls), num_cpes), num_pairs)
+    let pos: u64 = 16u64
+
+    // Phase 1: Parse + canonicalize all Package URLs (ECMA-427 / PURL 1.0)
+    let pi: u64 = 0u64
+    while pi < num_purls {
+        if pos + 2u64 > n {
+            return REJECTED
+        }
+        let slen: u64 = read_u16_le(data, pos)
+        pos = pos + 2u64
+        if pos + slen > n {
+            return REJECTED
+        }
+        let raw: str = try {
+            std.text.from_utf8_slice(data[pos..(pos + slen)])?
+        } catch {
+            _ => return REJECTED,
+        }
+        pos = pos + slen
+
+        let p: purl_cpe.Purl = try {
+            purl_cpe.Purl.parse(raw)?
+        } catch {
+            _ => return REJECTED,
+        }
+
+        h = fold_str(h, p.pkg_type)
+        h = fold_opt_str(h, p.r#namespace)
+        h = fold_str(h, p.name)
+        h = fold_opt_str(h, p.version)
+        let qlen: u64 = p.qualifiers.len()
+        h = mix(h, qlen)
+        let qi: u64 = 0u64
+        while qi < qlen {
+            let pair: view (str, str) = p.qualifiers.get_view(qi) ?? ("", "")
+            h = fold_str(h, pair.0)
+            h = fold_str(h, pair.1)
+            qi = qi + 1u64
+        }
+        h = fold_opt_str(h, p.subpath)
+        let canon: str = p.to_canonical()
+        h = fold_str(h, canon)
+
+        pi = pi + 1u64
+    }
+
+    // Phase 2: Parse CPE 2.3 Formatted Strings -> emit FS, URI 2.2, and WFN bindings (NIST IR 7695)
+    let cpes: Vec<purl_cpe.Cpe> = Vec.with_capacity<purl_cpe.Cpe>(num_cpes)
+    let ci: u64 = 0u64
+    while ci < num_cpes {
+        if pos + 2u64 > n {
+            return REJECTED
+        }
+        let clen: u64 = read_u16_le(data, pos)
+        pos = pos + 2u64
+        if pos + clen > n {
+            return REJECTED
+        }
+        let raw: str = try {
+            std.text.from_utf8_slice(data[pos..(pos + clen)])?
+        } catch {
+            _ => return REJECTED,
+        }
+        pos = pos + clen
+
+        let c: purl_cpe.Cpe = try {
+            purl_cpe.Cpe.parse_fs(raw)?
+        } catch {
+            _ => return REJECTED,
+        }
+
+        let fs_out: str = c.to_fs()
+        let uri_out: str = c.to_uri()
+        let wfn_out: str = c.to_wfn()
+        h = fold_str(h, fs_out)
+        h = fold_str(h, uri_out)
+        h = fold_str(h, wfn_out)
+
+        cpes.push(move c)
+        ci = ci + 1u64
+    }
+
+    // Phase 3: NIST IR 7696 set-theoretic CPE 2.3 Name Matching over (src_idx, tgt_idx) pairs
+    if pos + num_pairs * 4u64 != n {
+        return REJECTED
+    }
+    let rel_counts: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let mi: u64 = 0u64
+    while mi < num_pairs {
+        let src_idx: u64 = read_u16_le(data, pos)
+        let tgt_idx: u64 = read_u16_le(data, pos + 2u64)
+        pos = pos + 4u64
+        if src_idx >= num_cpes || tgt_idx >= num_cpes {
+            return REJECTED
+        }
+        let rel: purl_cpe.CpeRelation = purl_cpe.cpe_compare(cpes[src_idx], cpes[tgt_idx])
+        let code: u64 = cpe_rel_code(rel)
+        rel_counts[code] = rel_counts[code] + 1u64
+        h = mix(h, code)
+        mi = mi + 1u64
+    }
+
+    h = mix(h, rel_counts[0u64])
+    h = mix(h, rel_counts[1u64])
+    h = mix(h, rel_counts[2u64])
+    h = mix(h, rel_counts[3u64])
+    h
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1u64
+    }
+    h
+}
+
+fn push_u16_le(mut buf: Vec<u8>, v: u64) {
+    buf.push((v & 0xffu64).to_u8())
+    buf.push(((v >> 8u64) & 0xffu64).to_u8())
+}
+
+fn push_u32_le(mut buf: Vec<u8>, v: u64) {
+    buf.push((v & 0xffu64).to_u8())
+    buf.push(((v >> 8u64) & 0xffu64).to_u8())
+    buf.push(((v >> 16u64) & 0xffu64).to_u8())
+    buf.push(((v >> 24u64) & 0xffu64).to_u8())
+}
+
+fn push_str_rec(mut buf: Vec<u8>, s: str) {
+    let b: [u8] = s
+    push_u16_le(mut buf, b.len())
+    let i: u64 = 0u64
+    while i < b.len() {
+        buf.push(b[i])
+        i = i + 1u64
+    }
+}
+
+test "bench_kernel_smoke" {
+    let raw: Vec<u8> = Vec.new<u8>()
+    // Magic "PCPE"
+    raw.push(0x50u8)
+    raw.push(0x43u8)
+    raw.push(0x50u8)
+    raw.push(0x45u8)
+    // 2 PURLs, 3 CPEs, 4 pairs
+    push_u32_le(mut raw, 2u64)
+    push_u32_le(mut raw, 3u64)
+    push_u32_le(mut raw, 4u64)
+
+    push_str_rec(mut raw, "pkg:PYPI/Django_Rest@3.14.0?File_Name=dr.whl#rest/views.py")
+    push_str_rec(mut raw, "pkg:npm/%40babel/core@7.24.0?vcs_url=git+https://github.com/babel/babel")
+
+    push_str_rec(mut raw, "cpe:2.3:a:microsoft:internet_explorer:8.0.6001:beta:*:*:*:*:*:*")
+    push_str_rec(mut raw, "cpe:2.3:a:hp:insight_diagnostics:7.4.0.1570:-:*:*:online:win2003:x64:*")
+    push_str_rec(mut raw, "cpe:2.3:a:microsoft:internet_explorer:8.*:*:*:*:*:*:*:*")
+
+    // Pairs: (0,0)=Equal, (2,0)=Superset, (0,2) avoided -> use (1,0)=Disjoint, (2,1)=Disjoint, (0,0)=Equal
+    push_u16_le(mut raw, 0u64)
+    push_u16_le(mut raw, 0u64)
+    push_u16_le(mut raw, 2u64)
+    push_u16_le(mut raw, 0u64)
+    push_u16_le(mut raw, 1u64)
+    push_u16_le(mut raw, 0u64)
+    push_u16_le(mut raw, 2u64)
+    push_u16_le(mut raw, 1u64)
+
+    let p: u64 = one_call(raw.view_of())
+
+    // Verify exact deterministic FNV-1a checksum against hand-computed canonical outputs
+    let want: u64 = mix(mix(mix(FNV_OFFSET, 2u64), 3u64), 4u64)
+    // PURL 0
+    want = fold_str(want, "pypi")
+    want = fold_opt_str(want, .None)
+    want = fold_str(want, "django-rest")
+    want = fold_opt_str(want, .Some("3.14.0"))
+    want = mix(want, 1u64)
+    want = fold_str(want, "file_name")
+    want = fold_str(want, "dr.whl")
+    want = fold_opt_str(want, .Some("rest/views.py"))
+    want = fold_str(want, "pkg:pypi/django-rest@3.14.0?file_name=dr.whl#rest/views.py")
+    // PURL 1
+    want = fold_str(want, "npm")
+    want = fold_opt_str(want, .Some("@babel"))
+    want = fold_str(want, "core")
+    want = fold_opt_str(want, .Some("7.24.0"))
+    want = mix(want, 1u64)
+    want = fold_str(want, "vcs_url")
+    want = fold_str(want, "git+https://github.com/babel/babel")
+    want = fold_opt_str(want, .None)
+    want = fold_str(want, "pkg:npm/%40babel/core@7.24.0?vcs_url=git%2Bhttps:%2F%2Fgithub.com%2Fbabel%2Fbabel")
+    // CPE 0
+    want = fold_str(want, "cpe:2.3:a:microsoft:internet_explorer:8.0.6001:beta:*:*:*:*:*:*")
+    want = fold_str(want, "cpe:/a:microsoft:internet_explorer:8.0.6001:beta")
+    want = fold_str(want, "wfn:[part=\"a\",vendor=\"microsoft\",product=\"internet_explorer\",version=\"8\\.0\\.6001\",update=\"beta\"]")
+    // CPE 1
+    want = fold_str(want, "cpe:2.3:a:hp:insight_diagnostics:7.4.0.1570:-:*:*:online:win2003:x64:*")
+    want = fold_str(want, "cpe:/a:hp:insight_diagnostics:7.4.0.1570:-:~~online~win2003~x64~")
+    want = fold_str(want, "wfn:[part=\"a\",vendor=\"hp\",product=\"insight_diagnostics\",version=\"7\\.4\\.0\\.1570\",update=NA,sw_edition=\"online\",target_sw=\"win2003\",target_hw=\"x64\"]")
+    // CPE 2
+    want = fold_str(want, "cpe:2.3:a:microsoft:internet_explorer:8.*:*:*:*:*:*:*:*")
+    want = fold_str(want, "cpe:/a:microsoft:internet_explorer:8.%02")
+    want = fold_str(want, "wfn:[part=\"a\",vendor=\"microsoft\",product=\"internet_explorer\",version=\"8\\.*\"]")
+    // Pairs: Equal(0), Superset(1), Disjoint(3), Disjoint(3) -> counts [1, 1, 0, 2]
+    want = mix(want, 0u64)
+    want = mix(want, 1u64)
+    want = mix(want, 3u64)
+    want = mix(want, 3u64)
+    want = mix(want, 1u64)
+    want = mix(want, 1u64)
+    want = mix(want, 0u64)
+    want = mix(want, 2u64)
+
+    assert p != REJECTED
+    assert p == want
+    assert run_kernel(raw.view_of(), 0u32, 1u32) == p
+    assert one_call([0u8]) == REJECTED
+    assert one_call([0x50u8, 0x43u8, 0x50u8, 0x58u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8]) == REJECTED
+}

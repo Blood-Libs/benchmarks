@@ -1,0 +1,225 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn quant_f64(v: f64) -> u64 {
+    let scaled: f64 = v * 1000.0
+    let q: i64 = if scaled >= 0.0 {
+        (scaled + 0.5).to_i64()
+    } else {
+        (scaled - 0.5).to_i64()
+    }
+    q.to_u64()
+}
+
+fn dim_tag(d: wkt_wkb.Dimension) -> u64 {
+    match d {
+        .XY => 1u64,
+        .XYZ => 2u64,
+        .XYM => 3u64,
+        .XYZM => 4u64,
+    }
+}
+
+@overflow(wrap)
+fn fold_coord(h0: u64, c: wkt_wkb.Coord) -> u64 {
+    let h: u64 = mix(mix(h0, quant_f64(c.x)), quant_f64(c.y))
+    if c.z is .Some(z) {
+        h = mix(h, quant_f64(z))
+    }
+    if c.m is .Some(m) {
+        h = mix(h, quant_f64(m))
+    }
+    h
+}
+
+@overflow(wrap)
+fn fold_geom(h0: u64, g: wkt_wkb.Geometry) -> u64 {
+    let dt: u64 = dim_tag(g.dim)
+    let cc: u64 = g.coord_count()
+    match g.kind {
+        .Point(opt) => {
+            let h: u64 = mix(mix(mix(h0, 1u64), dt), cc)
+            match opt {
+                .Some(c) => fold_coord(h, c),
+                .None => h,
+            }
+        },
+        .LineString(coords) => {
+            let h: u64 = mix(mix(mix(h0, 2u64), dt), cc)
+            let i: u64 = 0u64
+            let n: u64 = coords.len()
+            while i < n {
+                h = fold_coord(h, coords[i])
+                i = i + 1u64
+            }
+            h
+        },
+        .Polygon(rings) => {
+            let h: u64 = mix(mix(mix(h0, 3u64), dt), cc)
+            let rn: u64 = rings.len()
+            h = mix(h, rn)
+            let r: u64 = 0u64
+            while r < rn {
+                let ring: view Vec<wkt_wkb.Coord> = rings[r]
+                let n: u64 = ring.len()
+                h = mix(h, n)
+                let i: u64 = 0u64
+                while i < n {
+                    h = fold_coord(h, ring[i])
+                    i = i + 1u64
+                }
+                r = r + 1u64
+            }
+            h
+        },
+        .MultiPoint(pts) => {
+            let h: u64 = mix(mix(mix(h0, 4u64), dt), cc)
+            let pn: u64 = pts.len()
+            h = mix(h, pn)
+            let i: u64 = 0u64
+            while i < pn {
+                match pts[i] {
+                    .Some(c) => {
+                        h = fold_coord(mix(h, 1u64), c)
+                    },
+                    .None => {
+                        h = mix(h, 0u64)
+                    },
+                }
+                i = i + 1u64
+            }
+            h
+        },
+        .MultiLineString(lines) => {
+            let h: u64 = mix(mix(mix(h0, 5u64), dt), cc)
+            let ln: u64 = lines.len()
+            h = mix(h, ln)
+            let l: u64 = 0u64
+            while l < ln {
+                let line: view Vec<wkt_wkb.Coord> = lines[l]
+                let n: u64 = line.len()
+                h = mix(h, n)
+                let i: u64 = 0u64
+                while i < n {
+                    h = fold_coord(h, line[i])
+                    i = i + 1u64
+                }
+                l = l + 1u64
+            }
+            h
+        },
+        .MultiPolygon(polys) => {
+            let h: u64 = mix(mix(mix(h0, 6u64), dt), cc)
+            let pn: u64 = polys.len()
+            h = mix(h, pn)
+            let p: u64 = 0u64
+            while p < pn {
+                let poly: view Vec<Vec<wkt_wkb.Coord>> = polys[p]
+                let rn: u64 = poly.len()
+                h = mix(h, rn)
+                let r: u64 = 0u64
+                while r < rn {
+                    let ring: view Vec<wkt_wkb.Coord> = poly[r]
+                    let n: u64 = ring.len()
+                    h = mix(h, n)
+                    let i: u64 = 0u64
+                    while i < n {
+                        h = fold_coord(h, ring[i])
+                        i = i + 1u64
+                    }
+                    r = r + 1u64
+                }
+                p = p + 1u64
+            }
+            h
+        },
+        .GeometryCollection(geoms) => {
+            let h: u64 = mix(mix(mix(h0, 7u64), dt), cc)
+            let gn: u64 = geoms.len()
+            h = mix(h, gn)
+            let i: u64 = 0u64
+            while i < gn {
+                h = fold_geom(h, geoms[i])
+                i = i + 1u64
+            }
+            h
+        },
+    }
+}
+
+fn find_newline(data: [u8], start: u64, end: u64) -> u64 {
+    let i: u64 = start
+    while i < end {
+        if data[i] == 10u8 {
+            return i
+        }
+        i = i + 1u64
+    }
+    end
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return REJECTED
+    }
+
+    let h: u64 = FNV_OFFSET
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < n {
+        let nl: u64 = find_newline(data, pos, n)
+        let line_end: u64 = if nl > pos && data[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        if line_end > pos {
+            let line: str = try { std.text.from_utf8_slice(data[pos..line_end])? } catch { _ => return REJECTED }
+            let g: wkt_wkb.Geometry = try { wkt_wkb.parse_wkt(line)? } catch { _ => return REJECTED }
+            h = fold_geom(h, g)
+            count = count + 1u64
+        }
+        if nl == n {
+            break
+        }
+        pos = nl + 1u64
+    }
+
+    if count == 0u64 {
+        return REJECTED
+    }
+    mix(h, count)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let sample: str = "POINT (-12.5 34.125)\nPOINT Z (1.25 -2.75 10.5)\nPOINT EMPTY\nLINESTRING (0 0, 1.5 2.25, 3 -4.125)\nPOLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 2 4, 4 4, 4 2, 2 2))\nMULTIPOINT ((1.25 2.5), (-3.75 4))\nMULTILINESTRING Z ((0 0 1, 1 1 2), (2 2 3, 3 3 4))\nMULTIPOLYGON (((0 0, 4 0, 4 4, 0 0)), ((10 10, 12 10, 12 12, 10 10)))\nGEOMETRYCOLLECTION (POINT (1 2), LINESTRING (0 0, 1 1))\n"
+    let b: [u8] = sample
+    let p: u64 = one_call(b)
+    assert p != REJECTED
+    assert run_kernel(b, 0u32, 1u32) == p
+    assert one_call(b"NOT_A_GEOMETRY (1 2)") == REJECTED
+    assert one_call([0u8]) == REJECTED
+}

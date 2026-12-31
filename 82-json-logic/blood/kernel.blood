@@ -1,0 +1,253 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h: u64, bs: [u8]) -> u64 {
+    let acc: u64 = h
+    let i: u64 = 0u64
+    let n: u64 = bs.len()
+    while i < n {
+        acc = (acc ^ bs[i].to_u64()) * FNV_PRIME
+        i = i + 1u64
+    }
+    acc
+}
+
+fn fold_val(h0: u64, v: std.json.Value) -> Option<u64> {
+    let h: u64 = h0
+    match v {
+        .Null => .Some(mix(h, 1u64)),
+        .Bool { value } => .Some(mix(mix(h, 2u64), if value { 1u64 } else { 0u64 })),
+        .Number { value } => {
+            let opt_f: Option<f64> = json_logic.number_text_to_f64(value.text)
+            match opt_f {
+                .Some(f) => {
+                    if f == 0.0f64 {
+                        .Some(mix(mix(h, 3u64), 0u64))
+                    } else if std.f64.trunc(f) == f && f >= -9007199254740992.0f64 && f <= 9007199254740992.0f64 {
+                        .Some(mix(mix(h, 3u64), f.to_i64().to_u64()))
+                    } else {
+                        .Some(mix(mix(h, 4u64), f.to_bits()))
+                    }
+                },
+                .None => .None,
+            }
+        },
+        .Str { value } => {
+            let sb: [u8] = value
+            .Some(fold_bytes(mix(mix(h, 5u64), sb.len()), sb))
+        },
+        .List { items } => {
+            let len: u64 = items.len()
+            h = mix(mix(h, 6u64), len)
+            for i in 0u64..len {
+                match fold_val(h, items.get(i)) {
+                    .Some(nh) => h = nh,
+                    .None => return .None,
+                }
+            }
+            .Some(h)
+        },
+        .Object { keys, values } => {
+            let len: u64 = std.num.min<u64>(keys.len(), values.len())
+            h = mix(mix(h, 7u64), len)
+            // Sort key indices lexicographically for deterministic canonical object folding
+            let idxs: Vec<u64> = Vec.with_capacity<u64>(len)
+            for i in 0u64..len {
+                idxs.push(i)
+            }
+            // Insertion sort (objects returned in JSONLogic are small)
+            let i: u64 = 1u64
+            while i < len {
+                let cur: u64 = idxs[i]
+                let cur_s: str = keys.get(cur)
+                let cur_k: [u8] = cur_s
+                let j: u64 = i
+                while j > 0u64 {
+                    let prev_s: str = keys.get(idxs[j - 1u64])
+                    let prev_k: [u8] = prev_s
+                    if std.bytes.cmp(prev_k, cur_k) == .Greater {
+                        idxs[j] = idxs[j - 1u64]
+                        j = j - 1u64
+                    } else {
+                        break
+                    }
+                }
+                idxs[j] = cur
+                i = i + 1u64
+            }
+            for k in 0u64..len {
+                let idx: u64 = idxs[k]
+                let ks: str = keys.get(idx)
+                let kb: [u8] = ks
+                h = fold_bytes(mix(h, kb.len()), kb)
+                match fold_val(h, values.get(idx)) {
+                    .Some(nh) => h = nh,
+                    .None => return .None,
+                }
+            }
+            .Some(h)
+        },
+    }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 12u64 {
+        return REJECTED
+    }
+    if data[0] != 0x4au8 || data[1] != 0x4cu8 || data[2] != 0x4fu8 || data[3] != 0x47u8 {
+        return REJECTED
+    }
+
+    let pos: u64 = 4u64
+    let num_rules: u64 = std.bytes.load_u32_le(data, pos).to_u64()
+    pos = pos + 4u64
+    if num_rules == 0u64 {
+        return REJECTED
+    }
+
+    let engine: json_logic.Engine = json_logic.Engine.new()
+    let rules: Vec<json_logic.CompiledLogic> = Vec.with_capacity<json_logic.CompiledLogic>(num_rules)
+    for _ in 0u64..num_rules {
+        if pos + 4u64 > n {
+            return REJECTED
+        }
+        let rlen: u64 = std.bytes.load_u32_le(data, pos).to_u64()
+        pos = pos + 4u64
+        if rlen == 0u64 || pos + rlen > n {
+            return REJECTED
+        }
+        let rstr: str = try {
+            std.text.from_utf8_slice(data[pos..(pos + rlen)])?
+        } catch {
+            _ => return REJECTED,
+        }
+        pos = pos + rlen
+        let raw_rule: json_logic.CompiledLogic = try {
+            engine.compile_str(rstr)?
+        } catch {
+            _ => return REJECTED,
+        }
+        let compiled: json_logic.CompiledLogic = json_logic.optimize(raw_rule)
+        rules.push(move compiled)
+    }
+
+    if pos + 4u64 > n {
+        return REJECTED
+    }
+    let num_data: u64 = std.bytes.load_u32_le(data, pos).to_u64()
+    pos = pos + 4u64
+    if num_data == 0u64 {
+        return REJECTED
+    }
+
+    let datasets: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(num_data)
+    for _ in 0u64..num_data {
+        if pos + 4u64 > n {
+            return REJECTED
+        }
+        let dlen: u64 = std.bytes.load_u32_le(data, pos).to_u64()
+        pos = pos + 4u64
+        if dlen == 0u64 || pos + dlen > n {
+            return REJECTED
+        }
+        let dstr: str = try {
+            std.text.from_utf8_slice(data[pos..(pos + dlen)])?
+        } catch {
+            _ => return REJECTED,
+        }
+        pos = pos + dlen
+        let parsed: std.json.Value = try {
+            std.json.Value.parse(dstr)?
+        } catch {
+            _ => return REJECTED,
+        }
+        datasets.push(move parsed)
+    }
+
+    if pos != n {
+        return REJECTED
+    }
+
+    let h: u64 = FNV_OFFSET
+    let eval_count: u64 = 0u64
+    let ctx: json_logic.EvalContext = json_logic.EvalContext.new()
+
+    for ri in 0u64..num_rules {
+        for di in 0u64..num_data {
+            ctx.clear()
+            let res: std.json.Value = try {
+                engine.eval_with_context(rules[ri], datasets[di], mut ctx)?
+            } catch {
+                _ => return REJECTED,
+            }
+            match fold_val(h, res) {
+                .Some(nh) => h = nh,
+                .None => return REJECTED,
+            }
+            eval_count = eval_count + 1u64
+        }
+    }
+
+    mix(h, eval_count)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1u64
+    }
+    h
+}
+
+fn push_str_u32(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    out.push_u32_le(bs.len().to_u32())
+    out.push_bytes(bs)
+}
+
+test "bench_kernel_smoke" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("JLOG")
+    out.push_u32_le(2u32)
+    push_str_u32(mut out, "{\"if\":[{\"<=\":[18,{\"var\":\"age\"},65]},\"ADULT\",\"OTHER\"]}")
+    push_str_u32(mut out, "{\"reduce\":[{\"var\":\"xs\"},{\"+\":[{\"var\":\"current\"},{\"var\":\"accumulator\"}]},0]}")
+    out.push_u32_le(2u32)
+    push_str_u32(mut out, "{\"age\":30,\"xs\":[10,20,30]}")
+    push_str_u32(mut out, "{\"age\":12,\"xs\":[5,7]}")
+    let sample: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+
+    let p: u64 = one_call(sample.view_of())
+    assert p != REJECTED
+    // Expected: "ADULT", "OTHER", 60, 12
+    let want: u64 = FNV_OFFSET
+    let s0: [u8] = "ADULT"
+    want = fold_bytes(mix(mix(want, 5u64), s0.len()), s0)
+    let s1: [u8] = "OTHER"
+    want = fold_bytes(mix(mix(want, 5u64), s1.len()), s1)
+    want = mix(mix(want, 3u64), 60u64)
+    want = mix(mix(want, 3u64), 12u64)
+    want = mix(want, 4u64)
+
+    assert p == want
+    assert run_kernel(sample.view_of(), 0u32, 1u32) == p
+    assert one_call([]) == REJECTED
+}

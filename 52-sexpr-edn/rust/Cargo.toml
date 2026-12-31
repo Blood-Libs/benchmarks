@@ -1,0 +1,23 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+lexpr = { path = "../../../52-sexpr-edn/_upstream/lexpr-rs/lexpr" }
+edn-rs = { path = "../../../52-sexpr-edn/_upstream/edn-rs", default-features = false, features = ["sets"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

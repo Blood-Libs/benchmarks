@@ -1,0 +1,223 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h: u64, bs: [u8]) -> u64 {
+    let acc: u64 = h
+    let i: u64 = 0u64
+    let n: u64 = bs.len()
+    while i < n {
+        acc = (acc ^ bs[i].to_u64()) * FNV_PRIME
+        i = i + 1u64
+    }
+    acc
+}
+
+fn fold_str(h: u64, s: str) -> u64 {
+    let bs: [u8] = s
+    fold_bytes(mix(h, bs.len()), bs)
+}
+
+fn fold_node_id(h: u64, nid: graphviz_dot.NodeId) -> u64 {
+    let acc: u64 = fold_str(h, nid.id.value)
+    match nid.port {
+        .Some(port) => match port.id {
+            .Some(pid) => fold_str(mix(acc, 1u64), pid.value),
+            .None => match port.compass {
+                .Some(c) => fold_str(mix(acc, 1u64), c.as_str()),
+                .None => mix(acc, 0u64),
+            },
+        },
+        .None => mix(acc, 0u64),
+    }
+}
+
+fn fold_attrs(h: u64, attrs: Vec<graphviz_dot.Attr>) -> (u64, u64) {
+    let n: u64 = attrs.len()
+    let acc: u64 = mix(h, n)
+    for i in 0u64..n {
+        if attrs.get_view(i) is .Some(a) {
+            acc = fold_str(acc, a.key.value)
+            acc = fold_str(acc, a.value.value)
+        }
+    }
+    (acc, n)
+}
+
+fn fold_stmts(h: u64, stmts: Vec<graphviz_dot.Stmt>, directed: bool) -> Option<(u64, u64, u64)> {
+    let n: u64 = stmts.len()
+    let acc: u64 = mix(h, n)
+    let sc: u64 = 0u64
+    let ac: u64 = 0u64
+    let arrow_tag: u64 = if directed { 1u64 } else { 2u64 }
+
+    for i in 0u64..n {
+        let .Some(stmt) = stmts.get_view(i) else {
+            return .None
+        }
+        sc = sc + 1u64
+        match stmt {
+            .NodeStmt { node_id, attrs } => {
+                acc = mix(acc, 1u64)
+                acc = fold_node_id(acc, node_id)
+                let (nh, na) = fold_attrs(acc, attrs)
+                acc = nh
+                ac = ac + na
+            },
+            .EdgeStmt { lhs, rhs, attrs } => {
+                acc = mix(acc, 2u64)
+                match lhs {
+                    .Node(nid) => {
+                        acc = fold_node_id(acc, nid)
+                    },
+                    .Subgraph(_) => return .None,
+                }
+                let rlen: u64 = rhs.len()
+                acc = mix(acc, rlen)
+                for j in 0u64..rlen {
+                    let .Some(ep) = rhs.get_view(j) else {
+                        return .None
+                    }
+                    match ep {
+                        .Node(tnid) => {
+                            acc = mix(acc, arrow_tag)
+                            acc = fold_node_id(acc, tnid)
+                        },
+                        .Subgraph(_) => return .None,
+                    }
+                }
+                let (nh, na) = fold_attrs(acc, attrs)
+                acc = nh
+                ac = ac + na
+            },
+            .AttrStmt { target, attrs } => {
+                acc = mix(acc, 3u64)
+                let tt: u64 = match target {
+                    .Graph => 1u64,
+                    .Node => 2u64,
+                    .Edge => 3u64,
+                }
+                acc = mix(acc, tt)
+                let (nh, na) = fold_attrs(acc, attrs)
+                acc = nh
+                ac = ac + na
+            },
+            .GraphAttr(a) => {
+                acc = mix(acc, 3u64)
+                acc = mix(acc, 1u64)
+                acc = mix(acc, 1u64)
+                acc = fold_str(acc, a.key.value)
+                acc = fold_str(acc, a.value.value)
+                ac = ac + 1u64
+            },
+            .Subgraph(sg) => {
+                acc = mix(acc, 4u64)
+                let sg_name: str = match sg.id {
+                    .Some(id) => id.value.clone(),
+                    .None => "",
+                }
+                acc = fold_str(acc, sg_name)
+                let .Some((nh, nsc, nac)) = fold_stmts(acc, sg.stmts, directed) else {
+                    return .None
+                }
+                acc = nh
+                sc = sc + nsc
+                ac = ac + nac
+            },
+        }
+    }
+
+    .Some((acc, sc, ac))
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return REJECTED
+    }
+
+    let h: u64 = FNV_OFFSET
+    let doc_count: u64 = 0u64
+    let total_stmts: u64 = 0u64
+    let total_attrs: u64 = 0u64
+    let start: u64 = 0u64
+    let pos: u64 = 0u64
+
+    while true {
+        if pos == n || data[pos] == 0u8 {
+            if pos == start {
+                return REJECTED
+            }
+            let src: str = try {
+                std.text.from_utf8_slice(data[start..pos])?
+            } catch {
+                _ => return REJECTED,
+            }
+
+            let g: graphviz_dot.DotGraph = try {
+                graphviz_dot.parse(src)?
+            } catch {
+                _ => return REJECTED,
+            }
+
+            let gname: str = match g.id {
+                .Some(id) => id.value.clone(),
+                .None => "",
+            }
+            h = fold_str(h, gname)
+
+            let .Some((nh, sc, ac)) = fold_stmts(h, g.stmts, g.directed) else {
+                return REJECTED
+            }
+            h = nh
+            total_stmts = total_stmts + sc
+            total_attrs = total_attrs + ac
+            doc_count = doc_count + 1u64
+
+            if pos == n {
+                break
+            }
+            start = pos + 1u64
+            pos = start
+            continue
+        }
+        pos = pos + 1u64
+    }
+
+    mix(mix(mix(h, doc_count), total_stmts), total_attrs)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let sample: str = "digraph G0 { rankdir=LR; node [shape=box]; a [label=\"Start\"]; a -> b -> c [weight=3]; subgraph cluster_0 { label=\"Sub\"; x:out0 -> y:in1 [style=dashed]; } }\0strict digraph G1 { n0 -> n1; }"
+    let bs: [u8] = sample
+    let p: u64 = one_call(bs)
+    assert p != REJECTED
+    assert run_kernel(bs, 0u32, 1u32) == p
+    assert one_call([]) == REJECTED
+    assert one_call([0u8]) == REJECTED
+}

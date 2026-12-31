@@ -1,0 +1,296 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+const REJECTED: u64 = 0xdead_beef_dead_beef
+
+@overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i = i + 1u64
+    }
+    h
+}
+
+@derive(Eq)
+priv struct TelemetryRecord {
+    pub id: u64
+    pub delta: i64
+    pub seq: u32
+    pub temp_milli: i32
+    pub flags: u16
+    pub active: bool
+    pub label: str
+    pub tags: Vec<str>
+    pub samples: Vec<i32>
+    pub opt_note: Option<str>
+    pub payload: Vec<u8>
+}
+
+impl postcard.Encode for TelemetryRecord {
+    fn encode(v: Self, mut ser: postcard.Serializer) fails { postcard.PostcardError } {
+        ser.write_u64(v.id)
+        ser.write_i64(v.delta)
+        ser.write_u32(v.seq)
+        ser.write_i32(v.temp_milli)
+        ser.write_u16(v.flags)
+        ser.write_bool(v.active)
+        ser.write_str(v.label)
+        ser.write_seq_len(v.tags.len())
+        let ti: u64 = 0u64
+        while ti < v.tags.len() {
+            ser.write_str(v.tags[ti])
+            ti = ti + 1u64
+        }
+        ser.write_seq_len(v.samples.len())
+        let si: u64 = 0u64
+        while si < v.samples.len() {
+            ser.write_i32(v.samples[si])
+            si = si + 1u64
+        }
+        match v.opt_note {
+            .None => ser.write_option_none(),
+            .Some(note) => {
+                ser.write_option_some()
+                ser.write_str(note)
+            },
+        }
+        ser.write_bytes(v.payload.view_of())
+    }
+}
+
+impl postcard.Decode for TelemetryRecord {
+    fn decode(de: postcard.Deserializer) -> (Self, u64) fails { postcard.PostcardError } {
+        let d: postcard.Deserializer = de
+        let id: u64 = d.read_u64()?
+        let delta: i64 = d.read_i64()?
+        let seq: u32 = d.read_u32()?
+        let temp_milli: i32 = d.read_i32()?
+        let flags: u16 = d.read_u16()?
+        let active: bool = d.read_bool()?
+        let label: str = d.read_str()?
+        let tags_len: u64 = d.read_seq_len()?
+        let tags: Vec<str> = Vec.with_capacity<str>(tags_len)
+        let ti: u64 = 0u64
+        while ti < tags_len {
+            tags.push(d.read_str()?)
+            ti = ti + 1u64
+        }
+        let samples_len: u64 = d.read_seq_len()?
+        let samples: Vec<i32> = Vec.with_capacity<i32>(samples_len)
+        let si: u64 = 0u64
+        while si < samples_len {
+            samples.push(d.read_i32()?)
+            si = si + 1u64
+        }
+        let opt_note: Option<str> = if d.read_option_tag()? {
+            .Some(d.read_str()?)
+        } else {
+            .None
+        }
+        let payload_slice: [u8] = d.read_bytes()?
+        let payload: Vec<u8> = payload_slice.to_vec()
+        (TelemetryRecord {
+            id,
+            delta,
+            seq,
+            temp_milli,
+            flags,
+            active,
+            label: move label,
+            tags: move tags,
+            samples: move samples,
+            opt_note: move opt_note,
+            payload: move payload,
+        }, d.pos())
+    }
+}
+
+priv fn read_str_le(data: [u8], pos: u64) -> Option<(str, u64)> {
+    let n: u64 = data.len()
+    if n - pos < 2u64 {
+        return .None
+    }
+    let slen: u64 = std.bytes.load_u16_le(data, pos).to_u64()
+    let p: u64 = pos + 2u64
+    if slen > n - p {
+        return .None
+    }
+    let s: str = try { std.bytes.to_str(data[p..p + slen])? } catch { _ => return .None }
+    .Some((move s, p + slen))
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n < 4u64 {
+        return REJECTED
+    }
+
+    let rec_count: u64 = std.bytes.load_u32_le(data, 0u64).to_u64()
+    if rec_count == 0u64 {
+        return REJECTED
+    }
+    let pos: u64 = 4u64
+    let h: u64 = FNV_OFFSET
+
+    let r: u64 = 0u64
+    while r < rec_count {
+        if n - pos < 27u64 {
+            return REJECTED
+        }
+        let id: u64 = std.bytes.load_u64_le(data, pos)
+        let delta: i64 = std.bytes.load_u64_le(data, pos + 8u64).to_i64()
+        let seq: u32 = std.bytes.load_u32_le(data, pos + 16u64)
+        let temp_milli: i32 = std.bytes.load_u32_le(data, pos + 20u64).to_i32()
+        let flags: u16 = std.bytes.load_u16_le(data, pos + 24u64)
+        let active_b: u8 = data[pos + 26u64]
+        let active: bool = if active_b == 0u8 {
+            false
+        } else if active_b == 1u8 {
+            true
+        } else {
+            return REJECTED
+        }
+        pos = pos + 27u64
+
+        let .Some((label, p1)) = read_str_le(data, pos) else { return REJECTED }
+        pos = p1
+
+        if n - pos < 2u64 { return REJECTED }
+        let tags_len: u64 = std.bytes.load_u16_le(data, pos).to_u64()
+        pos = pos + 2u64
+        let tags: Vec<str> = Vec.with_capacity<str>(tags_len)
+        let ti: u64 = 0u64
+        while ti < tags_len {
+            let .Some((tag, pt)) = read_str_le(data, pos) else { return REJECTED }
+            tags.push(move tag)
+            pos = pt
+            ti = ti + 1u64
+        }
+
+        if n - pos < 2u64 { return REJECTED }
+        let samples_len: u64 = std.bytes.load_u16_le(data, pos).to_u64()
+        pos = pos + 2u64
+        if samples_len * 4u64 > n - pos { return REJECTED }
+        let samples: Vec<i32> = Vec.with_capacity<i32>(samples_len)
+        let si: u64 = 0u64
+        while si < samples_len {
+            samples.push(std.bytes.load_u32_le(data, pos).to_i32())
+            pos = pos + 4u64
+            si = si + 1u64
+        }
+
+        if n - pos < 1u64 { return REJECTED }
+        let has_note: u8 = data[pos]
+        pos = pos + 1u64
+        let opt_note: Option<str> = if has_note == 0u8 {
+            .None
+        } else if has_note == 1u8 {
+            let .Some((note, pn)) = read_str_le(data, pos) else { return REJECTED }
+            pos = pn
+            .Some(move note)
+        } else {
+            return REJECTED
+        }
+
+        if n - pos < 2u64 { return REJECTED }
+        let plen: u64 = std.bytes.load_u16_le(data, pos).to_u64()
+        pos = pos + 2u64
+        if plen > n - pos { return REJECTED }
+        let payload: Vec<u8> = data[pos..pos + plen].to_vec()
+        pos = pos + plen
+
+        let rec: TelemetryRecord = TelemetryRecord {
+            id,
+            delta,
+            seq,
+            temp_milli,
+            flags,
+            active,
+            label: move label,
+            tags: move tags,
+            samples: move samples,
+            opt_note: move opt_note,
+            payload: move payload,
+        }
+
+        let cobs: Vec<u8> = try { postcard.to_stdvec_cobs(rec)? } catch { _ => return REJECTED }
+        let cb: [u8] = cobs.view_of()
+        h = fold_bytes(mix(h, cb.len()), cb)
+
+        let decoded: TelemetryRecord = try { postcard.from_bytes_cobs<TelemetryRecord>(cb)? } catch { _ => return REJECTED }
+        if decoded != rec {
+            return REJECTED
+        }
+
+        r = r + 1u64
+    }
+
+    if pos != n {
+        return REJECTED
+    }
+    mix(h, rec_count)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let total: u64 = iters.to_u64()
+    let seed64: u64 = seed.to_u64()
+    while i < total {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i = i + 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_u32_le(1u32)
+    buf.push_u64_le(1_700_000_000_000u64)
+    buf.push_u64_le((-65i64).to_u64())
+    buf.push_u32_le(300u32)
+    buf.push_u32_le((-12500i32).to_u32())
+    buf.push_u16_le(0xA5C7u16)
+    buf.push_byte(1u8)
+    // label = "smoke"
+    buf.push_u16_le(5u16)
+    buf.push_str("smoke")
+    // tags = ["a", "bb"]
+    buf.push_u16_le(2u16)
+    buf.push_u16_le(1u16)
+    buf.push_str("a")
+    buf.push_u16_le(2u16)
+    buf.push_str("bb")
+    // samples = [-1, 0, 42]
+    buf.push_u16_le(3u16)
+    buf.push_u32_le((-1i32).to_u32())
+    buf.push_u32_le(0u32)
+    buf.push_u32_le(42u32)
+    // opt_note = Some("ok")
+    buf.push_byte(1u8)
+    buf.push_u16_le(2u16)
+    buf.push_str("ok")
+    // payload = [0x01, 0x00, 0x20, 0x00]
+    buf.push_u16_le(4u16)
+    buf.push_bytes([0x01u8, 0x00u8, 0x20u8, 0x00u8])
+
+    let b: [u8] = buf.view_of()
+    let p: u64 = one_call(b)
+    assert p != REJECTED
+    assert run_kernel(b, 0u32, 1u32) == p
+}
