@@ -1,0 +1,583 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix_i32(h: u64, v: i32) -> u64 {
+    mix(h, v.to_u32().to_u64())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix_i16(h: u64, v: i16) -> u64 {
+    mix(h, v.to_u16().to_u64())
+}
+
+@inline(always)
+priv fn mix_bytes(h: u64, slice: [u8]) -> u64 {
+    let cur: u64 = mix(h, slice.len())
+    let i: u64 = 0u64
+    let n: u64 = slice.len()
+    while i < n {
+        cur = mix(cur, slice[i].to_u64())
+        i += 1u64
+    }
+    cur
+}
+
+@inline(always)
+priv fn mix_color(h: u64, c: swf_flash.Color) -> u64 {
+    let packed: u64 = (c.r.to_u64() << 24u64)
+        | (c.g.to_u64() << 16u64)
+        | (c.b.to_u64() << 8u64)
+        | c.a.to_u64()
+    mix(h, packed)
+}
+
+@inline(always)
+priv fn mix_rect(h: u64, r: swf_flash.Rectangle) -> u64 {
+    let cur: u64 = mix_i32(h, r.x_min)
+    cur = mix_i32(cur, r.x_max)
+    cur = mix_i32(cur, r.y_min)
+    mix_i32(cur, r.y_max)
+}
+
+@inline(always)
+priv fn mix_matrix(h: u64, m: swf_flash.Matrix) -> u64 {
+    let cur: u64 = mix_i32(h, m.a.raw)
+    cur = mix_i32(cur, m.b.raw)
+    cur = mix_i32(cur, m.c.raw)
+    cur = mix_i32(cur, m.d.raw)
+    cur = mix_i32(cur, m.tx)
+    mix_i32(cur, m.ty)
+}
+
+@inline(always)
+priv fn mix_cxform(h: u64, ct: swf_flash.ColorTransform) -> u64 {
+    let cur: u64 = mix_i16(h, ct.r_mult.raw)
+    cur = mix_i16(cur, ct.g_mult.raw)
+    cur = mix_i16(cur, ct.b_mult.raw)
+    cur = mix_i16(cur, ct.a_mult.raw)
+    cur = mix_i16(cur, ct.r_add)
+    cur = mix_i16(cur, ct.g_add)
+    cur = mix_i16(cur, ct.b_add)
+    mix_i16(cur, ct.a_add)
+}
+
+priv fn mix_fill_style(
+    h: u64,
+    fv: swf_flash.FillStyleView,
+    payload: [u8],
+    shape_version: u8,
+) -> u64 fails { swf_flash.SwfError } {
+    let cur: u64 = h
+    match fv {
+        .Color { color } => {
+            cur = mix(cur, 0u64)
+            cur = mix_color(cur, color)
+        }
+        .LinearGradient { matrix, spread, interpolation, stop_count, stops_span } => {
+            cur = mix(cur, 1u64)
+            cur = mix_matrix(cur, matrix)
+            cur = mix(cur, spread.to_u8().to_u64())
+            cur = mix(cur, interpolation.to_u8().to_u64())
+            cur = mix(cur, stop_count.to_u64())
+            let sit: swf_flash.GradientStopIter = swf_flash.GradientStopIter.new(stops_span, stop_count, shape_version)
+            loop {
+                let .Some(gr) = sit.next(payload)? else { break }
+                cur = mix(cur, gr.ratio.to_u64())
+                cur = mix_color(cur, gr.color)
+            }
+        }
+        .RadialGradient { matrix, spread, interpolation, stop_count, stops_span } => {
+            cur = mix(cur, 2u64)
+            cur = mix_matrix(cur, matrix)
+            cur = mix(cur, spread.to_u8().to_u64())
+            cur = mix(cur, interpolation.to_u8().to_u64())
+            cur = mix(cur, stop_count.to_u64())
+            let sit: swf_flash.GradientStopIter = swf_flash.GradientStopIter.new(stops_span, stop_count, shape_version)
+            loop {
+                let .Some(gr) = sit.next(payload)? else { break }
+                cur = mix(cur, gr.ratio.to_u64())
+                cur = mix_color(cur, gr.color)
+            }
+        }
+        .FocalGradient { matrix, spread, interpolation, focal_point, stop_count, stops_span } => {
+            cur = mix(cur, 3u64)
+            cur = mix_matrix(cur, matrix)
+            cur = mix(cur, spread.to_u8().to_u64())
+            cur = mix(cur, interpolation.to_u8().to_u64())
+            cur = mix(cur, stop_count.to_u64())
+            let sit: swf_flash.GradientStopIter = swf_flash.GradientStopIter.new(stops_span, stop_count, shape_version)
+            loop {
+                let .Some(gr) = sit.next(payload)? else { break }
+                cur = mix(cur, gr.ratio.to_u64())
+                cur = mix_color(cur, gr.color)
+            }
+            cur = mix_i16(cur, focal_point.raw)
+        }
+        .Bitmap { id, matrix, is_smoothed, is_repeating } => {
+            cur = mix(cur, 4u64)
+            cur = mix(cur, id.to_u64())
+            cur = mix_matrix(cur, matrix)
+            let b: u64 = (if is_smoothed { 2u64 } else { 0u64 }) | (if is_repeating { 1u64 } else { 0u64 })
+            cur = mix(cur, b)
+        }
+    }
+    cur
+}
+
+priv fn mix_shape_styles(
+    h: u64,
+    st: swf_flash.ShapeStyleHeader,
+    payload: [u8],
+    shape_version: u8,
+    swf_version: u8,
+) -> u64 fails { swf_flash.SwfError } {
+    let cur: u64 = mix(h, st.fill_count.to_u64())
+    let fit: swf_flash.FillStyleIter = swf_flash.FillStyleIter.from_styles(st, shape_version, swf_version)
+    loop {
+        let .Some(fv) = fit.next(payload)? else { break }
+        cur = mix_fill_style(cur, fv, payload, shape_version)?
+    }
+    cur = mix(cur, st.line_count.to_u64())
+    let lit: swf_flash.LineStyleIter = swf_flash.LineStyleIter.from_styles(st, shape_version, swf_version)
+    loop {
+        let .Some(lv) = lit.next(payload)? else { break }
+        cur = mix(cur, lv.width.to_u64())
+        cur = mix(cur, lv.start_cap().to_u8().to_u64())
+        cur = mix(cur, lv.end_cap().to_u8().to_u64())
+        let jcode: u8 = lv.join_code()
+        cur = mix(cur, jcode.to_u64())
+        cur = mix_i16(cur, if jcode == 2u8 { lv.miter_limit.raw } else { 0i16 })
+        let bbits: u64 = (if lv.allow_close() { 1u64 } else { 0u64 })
+            | (if lv.allow_scale_x() { 2u64 } else { 0u64 })
+            | (if lv.allow_scale_y() { 4u64 } else { 0u64 })
+            | (if lv.is_pixel_hinted() { 8u64 } else { 0u64 })
+        cur = mix(cur, bbits)
+        cur = mix_fill_style(cur, lv.fill, payload, shape_version)?
+    }
+    cur
+}
+
+priv fn mix_filter(h: u64, fv: swf_flash.FilterView) -> u64 {
+    let cur: u64 = h
+    match fv.kind {
+        .DropShadow => {
+            cur = mix(cur, 0u64)
+            cur = mix_color(cur, fv.color)
+            cur = mix_i32(cur, fv.blur_x.raw)
+            cur = mix_i32(cur, fv.blur_y.raw)
+            cur = mix_i32(cur, fv.angle.raw)
+            cur = mix_i32(cur, fv.distance.raw)
+            cur = mix_i16(cur, fv.strength.raw)
+            cur = mix(cur, fv.flags.to_u64())
+        }
+        .Blur => {
+            cur = mix(cur, 1u64)
+            cur = mix_i32(cur, fv.blur_x.raw)
+            cur = mix_i32(cur, fv.blur_y.raw)
+            cur = mix(cur, fv.flags.to_u64())
+        }
+        .Glow => {
+            cur = mix(cur, 2u64)
+            cur = mix_color(cur, fv.color)
+            cur = mix_i32(cur, fv.blur_x.raw)
+            cur = mix_i32(cur, fv.blur_y.raw)
+            cur = mix_i16(cur, fv.strength.raw)
+            cur = mix(cur, fv.flags.to_u64())
+        }
+        .Bevel => {
+            cur = mix(cur, 3u64)
+            cur = mix_color(cur, fv.color)
+            cur = mix_color(cur, fv.shadow_color)
+            cur = mix_i32(cur, fv.blur_x.raw)
+            cur = mix_i32(cur, fv.blur_y.raw)
+            cur = mix_i32(cur, fv.angle.raw)
+            cur = mix_i32(cur, fv.distance.raw)
+            cur = mix_i16(cur, fv.strength.raw)
+            cur = mix(cur, fv.flags.to_u64())
+        }
+        _ => {
+            cur = mix(cur, 99u64)
+        }
+    }
+    cur
+}
+
+@derive(Copy)
+priv struct FoldCounters {
+    priv shapes: u64
+    priv sprites: u64
+    priv frames: u64
+    priv total_tags: u64
+}
+
+priv fn fold_tag_stream(
+    buf: [u8],
+    start: u64,
+    end: u64,
+    swf_version: u8,
+    depth: u32,
+    h_in: u64,
+    mut cnt: FoldCounters,
+) -> u64 fails { swf_flash.SwfError } {
+    if depth > swf_flash.MAX_SPRITE_DEPTH {
+        fail .MaxSpriteDepthExceeded { max_depth: swf_flash.MAX_SPRITE_DEPTH }
+    }
+    let h: u64 = h_in
+    let tag_count: u64 = 0u64
+    let it: swf_flash.RawTagIter = swf_flash.RawTagIter.new(start, end)
+    loop {
+        let .Some(rt) = it.next(buf)? else { break }
+        tag_count += 1u64
+        cnt.total_tags += 1u64
+        let pl: [u8] = rt.payload(buf)
+        let code: u16 = rt.code
+
+        if code == swf_flash.TAG_SHOW_FRAME {
+            if depth == 0u32 {
+                cnt.frames += 1u64
+            }
+            h = mix(h, 1u64)
+        } else if code == swf_flash.TAG_SET_BACKGROUND_COLOR {
+            let c: swf_flash.Color = swf_flash.parse_set_background_color(pl)?
+            h = mix(h, 9u64)
+            h = mix_color(h, c)
+        } else if code == swf_flash.TAG_FILE_ATTRIBUTES {
+            let fa: swf_flash.FileAttributes = swf_flash.parse_file_attributes(pl)?
+            h = mix(h, 69u64)
+            h = mix(h, fa.raw.to_u64())
+        } else if code == swf_flash.TAG_METADATA {
+            let sp: swf_flash.ByteSpan = swf_flash.parse_metadata(pl)?
+            h = mix(h, 77u64)
+            h = mix_bytes(h, sp.slice(pl))
+        } else if code == swf_flash.TAG_SCRIPT_LIMITS {
+            let sl: swf_flash.ScriptLimits = swf_flash.parse_script_limits(pl)?
+            h = mix(h, 65u64)
+            h = mix(h, sl.max_recursion_depth.to_u64())
+            h = mix(h, sl.timeout_in_seconds.to_u64())
+        } else if code == swf_flash.TAG_FRAME_LABEL {
+            let fl: swf_flash.FrameLabelView = swf_flash.parse_frame_label(pl)?
+            h = mix(h, 43u64)
+            h = mix_bytes(h, fl.label.slice(pl))
+            h = mix(h, if fl.is_anchor { 1u64 } else { 0u64 })
+        } else if code == swf_flash.TAG_EXPORT_ASSETS || code == swf_flash.TAG_SYMBOL_CLASS {
+            let nit: swf_flash.IdNameIter = swf_flash.IdNameIter.parse(pl)?
+            h = mix(h, code.to_u64())
+            h = mix(h, nit.remaining.to_u64())
+            loop {
+                let .Some(e) = nit.next(pl)? else { break }
+                h = mix(h, e.id.to_u64())
+                h = mix_bytes(h, e.name.slice(pl))
+            }
+        } else if code == swf_flash.TAG_DEFINE_SCENE_AND_FRAME_LABEL_DATA {
+            let sit: swf_flash.SceneAndLabelIter = swf_flash.SceneAndLabelIter.parse(pl)?
+            h = mix(h, 86u64)
+            h = mix(h, sit.scene_remaining.to_u64())
+            let wrote_label_count: bool = false
+            loop {
+                if !sit.in_labels && sit.scene_remaining == 0u32 && !wrote_label_count {
+                    // Trigger transition to labels and fold label_remaining
+                    let (lc, pnext) = swf_flash.read_encoded_u32_at(pl, sit.pos, sit.end)?
+                    sit.pos = pnext
+                    sit.label_remaining = lc
+                    sit.in_labels = true
+                    h = mix(h, lc.to_u64())
+                    wrote_label_count = true
+                }
+                let .Some(ev) = sit.next(pl)? else { break }
+                h = mix(h, ev.frame_num.to_u64())
+                h = mix_bytes(h, ev.label.slice(pl))
+            }
+            if !wrote_label_count {
+                h = mix(h, 0u64)
+            }
+        } else if code == swf_flash.TAG_DO_ACTION {
+            h = mix(h, 12u64)
+            h = mix_bytes(h, pl)
+        } else if code == swf_flash.TAG_DO_ABC2 {
+            let abc: swf_flash.DoAbc2View = swf_flash.parse_do_abc2(pl)?
+            h = mix(h, 82u64)
+            h = mix(h, (abc.flags & 1u32).to_u64())
+            h = mix_bytes(h, abc.name.slice(pl))
+            h = mix_bytes(h, abc.data.slice(pl))
+        } else if code == swf_flash.TAG_REMOVE_OBJECT || code == swf_flash.TAG_REMOVE_OBJECT2 {
+            let rm: swf_flash.RemoveObject = if code == swf_flash.TAG_REMOVE_OBJECT {
+                swf_flash.parse_remove_object1(pl)?
+            } else {
+                swf_flash.parse_remove_object2(pl)?
+            }
+            h = mix(h, 28u64)
+            h = mix(h, rm.depth.to_u64())
+            if rm.has_character_id {
+                h = mix(h, 1u64)
+                h = mix(h, rm.character_id.to_u64())
+            } else {
+                h = mix(h, 0u64)
+            }
+        } else if code == swf_flash.TAG_PLACE_OBJECT || code == swf_flash.TAG_PLACE_OBJECT2 || code == swf_flash.TAG_PLACE_OBJECT3 {
+            let pv: u8 = if code == swf_flash.TAG_PLACE_OBJECT {
+                1u8
+            } else if code == swf_flash.TAG_PLACE_OBJECT2 {
+                2u8
+            } else {
+                3u8
+            }
+            let po: swf_flash.PlaceObjectView = swf_flash.parse_place_object_v(pl, pv, swf_version)?
+            h = mix(h, 26u64)
+            h = mix(h, po.version.to_u64())
+            h = mix(h, po.depth.to_u64())
+            match po.action {
+                .None => { h = mix(h, 0u64); h = mix(h, 0u64) }
+                .Modify => { h = mix(h, 1u64); h = mix(h, 0u64) }
+                .Place { character_id } => { h = mix(h, 2u64); h = mix(h, character_id.to_u64()) }
+                .Replace { character_id } => { h = mix(h, 3u64); h = mix(h, character_id.to_u64()) }
+            }
+            if po.has_matrix { h = mix(h, 1u64); h = mix_matrix(h, po.matrix) } else { h = mix(h, 0u64) }
+            if po.has_color_transform { h = mix(h, 1u64); h = mix_cxform(h, po.color_transform) } else { h = mix(h, 0u64) }
+            if po.has_ratio { h = mix(h, 1u64); h = mix(h, po.ratio.to_u64()) } else { h = mix(h, 0u64) }
+            if po.has_name { h = mix(h, 1u64); h = mix_bytes(h, po.name.slice(pl)) } else { h = mix(h, 0u64) }
+            if po.has_clip_depth { h = mix(h, 1u64); h = mix(h, po.clip_depth.to_u64()) } else { h = mix(h, 0u64) }
+            if po.has_class_name { h = mix(h, 1u64); h = mix_bytes(h, po.class_name.slice(pl)) } else { h = mix(h, 0u64) }
+            if po.has_blend_mode { h = mix(h, 1u64); h = mix(h, po.blend_mode.to_u8().to_u64()) } else { h = mix(h, 0u64) }
+            if po.has_bitmap_cache { h = mix(h, 1u64); h = mix(h, if po.is_bitmap_cached { 1u64 } else { 0u64 }) } else { h = mix(h, 0u64) }
+            if po.has_visible { h = mix(h, 1u64); h = mix(h, if po.is_visible { 1u64 } else { 0u64 }) } else { h = mix(h, 0u64) }
+            if po.has_background_color { h = mix(h, 1u64); h = mix_color(h, po.background_color) } else { h = mix(h, 0u64) }
+            h = mix(h, po.filter_count.to_u64())
+            if po.has_filters {
+                let fit: swf_flash.FilterIter = po.filters()
+                loop {
+                    let .Some(fv) = fit.next(pl)? else { break }
+                    h = mix_filter(h, fv)
+                }
+            }
+        } else if code == swf_flash.TAG_DEFINE_SHAPE
+            || code == swf_flash.TAG_DEFINE_SHAPE2
+            || code == swf_flash.TAG_DEFINE_SHAPE3
+            || code == swf_flash.TAG_DEFINE_SHAPE4
+        {
+            cnt.shapes += 1u64
+            let sv: u8 = if code == swf_flash.TAG_DEFINE_SHAPE {
+                1u8
+            } else if code == swf_flash.TAG_DEFINE_SHAPE2 {
+                2u8
+            } else if code == swf_flash.TAG_DEFINE_SHAPE3 {
+                3u8
+            } else {
+                4u8
+            }
+            let sh: swf_flash.ShapeHeader = swf_flash.parse_shape_header(pl, sv, swf_version)?
+            h = mix(h, 32u64)
+            h = mix(h, sv.to_u64())
+            h = mix(h, sh.id.to_u64())
+            h = mix_rect(h, sh.shape_bounds)
+            h = mix_rect(h, sh.edge_bounds)
+            h = mix(h, sh.flags.to_u64())
+            h = mix_shape_styles(h, sh.styles, pl, sv, swf_version)?
+
+            let rit: swf_flash.ShapeRecordIter = swf_flash.ShapeRecordIter.from_header(sh, pl.len(), swf_version)
+            let rec_count: u64 = 0u64
+            loop {
+                let .Some(rv) = rit.next(pl)? else { break }
+                rec_count += 1u64
+                match rv {
+                    .StraightEdge { dx, dy } => {
+                        h = mix(h, 1u64)
+                        h = mix_i32(h, dx)
+                        h = mix_i32(h, dy)
+                    }
+                    .CurvedEdge { control_dx, control_dy, anchor_dx, anchor_dy } => {
+                        h = mix(h, 2u64)
+                        h = mix_i32(h, control_dx)
+                        h = mix_i32(h, control_dy)
+                        h = mix_i32(h, anchor_dx)
+                        h = mix_i32(h, anchor_dy)
+                    }
+                    .StyleChange {
+                        has_move, move_x, move_y,
+                        has_fill0, fill0,
+                        has_fill1, fill1,
+                        has_line, line,
+                        has_new_styles, new_styles,
+                    } => {
+                        h = mix(h, 3u64)
+                        if has_move {
+                            h = mix(h, 1u64)
+                            h = mix_i32(h, move_x)
+                            h = mix_i32(h, move_y)
+                        } else {
+                            h = mix(h, 0u64)
+                        }
+                        if has_fill0 { h = mix(h, 1u64); h = mix(h, fill0.to_u64()) } else { h = mix(h, 0u64) }
+                        if has_fill1 { h = mix(h, 1u64); h = mix(h, fill1.to_u64()) } else { h = mix(h, 0u64) }
+                        if has_line { h = mix(h, 1u64); h = mix(h, line.to_u64()) } else { h = mix(h, 0u64) }
+                        if has_new_styles {
+                            h = mix(h, 1u64)
+                            h = mix_shape_styles(h, new_styles, pl, sv, swf_version)?
+                        } else {
+                            h = mix(h, 0u64)
+                        }
+                    }
+                }
+            }
+            h = mix(h, rec_count)
+        } else if code == swf_flash.TAG_DEFINE_SPRITE {
+            cnt.sprites += 1u64
+            let sp: swf_flash.SpriteHeader = swf_flash.parse_sprite_header(pl)?
+            h = mix(h, 39u64)
+            h = mix(h, sp.id.to_u64())
+            h = mix(h, sp.num_frames.to_u64())
+            h = fold_tag_stream(pl, sp.tags_start, sp.tags_end, swf_version, depth + 1u32, h, mut cnt)?
+        } else {
+            fail .InvalidTagData { tag_code: code }
+        }
+    }
+    mix(h, tag_count)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { swf_flash.SwfError } {
+    if data.len() < 8u64 {
+        fail .Truncated { needed: 8u64, available: data.len() }
+    }
+    let ext: swf_flash.SwfHeaderExt = swf_flash.parse_uncompressed_header_ext(data)?
+    let hdr: swf_flash.SwfHeader = ext.header
+
+    let h: u64 = FNV_OFFSET
+    h = mix(h, hdr.version.to_u64())
+    h = mix(h, hdr.uncompressed_len.to_u64())
+    h = mix_rect(h, hdr.stage_size)
+    h = mix_i16(h, hdr.frame_rate.raw)
+    h = mix(h, hdr.num_frames.to_u64())
+    h = mix(h, ext.file_attributes.raw.to_u64())
+    if ext.has_background_color {
+        h = mix(h, 1u64)
+        h = mix_color(h, ext.background_color)
+    } else {
+        h = mix(h, 0u64)
+    }
+
+    let cnt: FoldCounters = FoldCounters { shapes: 0u64, sprites: 0u64, frames: 0u64, total_tags: 0u64 }
+    h = fold_tag_stream(data, hdr.tags_offset, hdr.tags_end, hdr.version, 0u32, h, mut cnt)?
+
+    if cnt.total_tags == 0u64 || cnt.shapes == 0u64 || cnt.sprites == 0u64 || cnt.frames == 0u64 {
+        fail .InvalidTagData { tag_code: 0u16 }
+    }
+    h = mix(h, cnt.shapes)
+    h = mix(h, cnt.sprites)
+    h = mix(h, cnt.frames)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        swf_flash.SwfError.Truncated { .. }
+        | swf_flash.SwfError.InvalidMagic
+        | swf_flash.SwfError.InvalidVersion
+        | swf_flash.SwfError.InvalidLength { .. }
+        | swf_flash.SwfError.LimitExceeded { .. }
+        | swf_flash.SwfError.IntegerOverflow
+        | swf_flash.SwfError.InvalidBitWidth { .. }
+        | swf_flash.SwfError.InvalidZlibHeader
+        | swf_flash.SwfError.CorruptDeflateData
+        | swf_flash.SwfError.Adler32Mismatch { .. }
+        | swf_flash.SwfError.UnsupportedCompression
+        | swf_flash.SwfError.InvalidTagHeader
+        | swf_flash.SwfError.InvalidTagData { .. }
+        | swf_flash.SwfError.MaxSpriteDepthExceeded { .. }
+        | swf_flash.SwfError.UnterminatedString
+        | swf_flash.SwfError.InvalidFillStyle { .. }
+        | swf_flash.SwfError.InvalidFilterType { .. }
+        | swf_flash.SwfError.InvalidBlendMode { .. }
+        | swf_flash.SwfError.InvalidBitmapFormat { .. }
+        | swf_flash.SwfError.InvalidSoundFormat
+        | swf_flash.SwfError.InvalidLanguage { .. }
+        | swf_flash.SwfError.InvalidWriterInput
+        | swf_flash.SwfError.BufferTooSmall { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_swf" {
+    let w: swf_flash.SwfWriter = swf_flash.SwfWriter.new(
+        .None,
+        19u8,
+        swf_flash.Rectangle.from_pixels(0i32, 640i32, 0i32, 480i32),
+        swf_flash.Fixed8.from_int(60i16),
+        1u16,
+    )?
+    w.tags.write_file_attributes(swf_flash.FileAttributes.from_bits_truncate(swf_flash.FILE_ATTR_IS_ACTION_SCRIPT_3))?
+    w.tags.write_set_background_color(swf_flash.Color.rgb(20u8, 30u8, 40u8))?
+
+    let fills: Vec<swf_flash.FillStyle> = Vec.new()
+    fills.push(.Color { color: swf_flash.Color.rgba(255u8, 80u8, 40u8, 255u8) })
+    let lines: Vec<swf_flash.LineStyle> = Vec.new()
+    lines.push(swf_flash.LineStyle.solid(40u16, swf_flash.Color.white()))
+    let recs: Vec<swf_flash.ShapeRecord> = Vec.new()
+    recs.push(.StyleChange {
+        data: swf_flash.StyleChange {
+            move_to: .Some(swf_flash.Point { x: 0i32, y: 0i32 }),
+            fill_style_0: .Some(1u32),
+            fill_style_1: .None,
+            line_style: .Some(1u32),
+            new_styles: .None,
+        },
+    })
+    recs.push(.StraightEdge { dx: 200i32, dy: 0i32 })
+    recs.push(.CurvedEdge { control_dx: 0i32, control_dy: 200i32, anchor_dx: -200i32, anchor_dy: 0i32 })
+    w.tags.write_define_shape(swf_flash.Shape {
+        version: 4u8,
+        id: 1u16,
+        shape_bounds: swf_flash.Rectangle.from_pixels(0i32, 20i32, 0i32, 20i32),
+        edge_bounds: swf_flash.Rectangle.from_pixels(0i32, 20i32, 0i32, 20i32),
+        flags: swf_flash.SHAPE_FLAG_HAS_SCALING_STROKES,
+        styles: swf_flash.ShapeStyles { fill_styles: fills, line_styles: lines },
+        records: recs,
+    })?
+
+    let sp: swf_flash.TagBuffer = swf_flash.TagBuffer.new(19u8)
+    sp.write_place_object(swf_flash.PlaceObjectSpec.place2(1u16, 1u16))?
+    sp.write_show_frame()?
+    w.tags.write_define_sprite(101u16, 1u16, sp)?
+
+    w.tags.write_place_object(swf_flash.PlaceObjectSpec.place2(101u16, 1u16))?
+    w.tags.write_show_frame()?
+
+    let swf_bytes: Vec<u8> = w.finish()?
+    let cs: u64 = zero_alloc_one_call(swf_bytes.view_of())
+    assert cs != REJECTED
+    assert run_kernel(swf_bytes.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call([0u8]) == REJECTED
+}

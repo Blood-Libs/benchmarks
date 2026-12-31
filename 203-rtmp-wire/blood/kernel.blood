@@ -1,0 +1,389 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_raw_bytes(h0: u64, b: [u8]) -> u64 {
+    let n: u64 = b.len()
+    let h: u64 = h0
+    let i: u64 = 0u64
+    while i < n {
+        h = mix(h, b[i].to_u64())
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = mix(h0, b.len())
+    fold_raw_bytes(h, b)
+}
+
+@overflow(wrap)
+priv fn fold_amf0_view(
+    h0: u64,
+    v: rtmp_wire.Amf0ValueView,
+    lim: rtmp_wire.Limits,
+    depth: u8,
+) -> u64 fails { rtmp_wire.RtmpError } {
+    match v {
+        .Number { bits, .. } => {
+            let h: u64 = mix(h0, 0u64)
+            mix(h, bits)
+        }
+        .Boolean { value } => {
+            let h: u64 = mix(h0, 1u64)
+            mix(h, if value { 1u64 } else { 0u64 })
+        }
+        .String { bytes } => {
+            let h: u64 = mix(h0, 2u64)
+            fold_bytes(h, bytes)
+        }
+        .Object { body } => fold_amf0_object_body(h0, body, lim, depth)?,
+        .EcmaArray { body, .. } => fold_amf0_object_body(h0, body, lim, depth)?,
+        .Null => mix(h0, 5u64),
+        .Undefined => mix(h0, 6u64),
+        .StrictArray { count, body } => {
+            let h: u64 = mix(h0, 10u64)
+            h = mix(h, count.to_u64())
+            let ait: rtmp_wire.Amf0ArrayIter = rtmp_wire.Amf0ArrayIter.new(body, count, lim, depth + 1u8)
+            loop {
+                let .Some(elem) = ait.next()? else { break }
+                h = fold_amf0_view(h, elem, lim, depth + 1u8)?
+            }
+            h
+        }
+        _ => fail rtmp_wire.RtmpError.UnknownAmf0Marker { marker: 0xFFu8 },
+    }
+}
+
+@overflow(wrap)
+priv fn fold_amf0_object_body(
+    h0: u64,
+    body: [u8],
+    lim: rtmp_wire.Limits,
+    depth: u8,
+) -> u64 fails { rtmp_wire.RtmpError } {
+    let h: u64 = mix(h0, 3u64)
+    let pit: rtmp_wire.Amf0PropIter = rtmp_wire.Amf0PropIter.new(body, lim, depth + 1u8)
+    let count: u64 = 0u64
+    let acc_xor: u64 = 0u64
+    let acc_sum: u64 = 0u64
+    loop {
+        let .Some(prop) = pit.next()? else { break }
+        let eh: u64 = fold_bytes(FNV_OFFSET, prop.name)
+        eh = fold_amf0_view(eh, prop.value, lim, depth + 1u8)?
+        acc_xor = acc_xor ^ eh
+        acc_sum = acc_sum + eh
+        count += 1u64
+    }
+    h = mix(h, count)
+    h = mix(h, acc_xor)
+    mix(h, acc_sum)
+}
+
+priv fn count_amf0_values(raw: [u8], lim: rtmp_wire.Limits) -> u64 fails { rtmp_wire.RtmpError } {
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    while pos < raw.len() {
+        let _ = rtmp_wire.parse_amf0_view_at(raw, mut pos, lim, 0u8)?
+        count += 1u64
+    }
+    count
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { rtmp_wire.RtmpError } {
+    let lim: rtmp_wire.Limits = rtmp_wire.Limits.default()
+    let it: rtmp_wire.ChunkFrameIter = rtmp_wire.ChunkFrameIter.with_limits(data, lim)
+    let h: u64 = FNV_OFFSET
+    let total_msgs: u64 = 0u64
+    let video_msgs: u64 = 0u64
+    let audio_msgs: u64 = 0u64
+    let amf_msgs: u64 = 0u64
+    let open_media_csid: u32 = 0u32
+
+    loop {
+        let .Some(ch) = it.next()? else { break }
+        let csid: u32 = ch.csid
+        let tid: u8 = ch.type_id
+        let ts: u32 = ch.timestamp
+        let msid: u32 = ch.message_stream_id
+        let mlen: u32 = ch.message_length
+        let is_single: bool = ch.is_single_chunk
+        let is_first: bool = ch.is_first_chunk
+        let is_last: bool = ch.is_last_chunk
+
+        // Multi-chunk contiguous media fast path (zero-copy, zero-alloc streaming!)
+        if !is_single {
+            if tid != rtmp_wire.MSG_VIDEO && tid != rtmp_wire.MSG_AUDIO {
+                fail rtmp_wire.RtmpError.InconsistentChunkContinuation { csid: csid }
+            }
+            if is_first {
+                if open_media_csid != 0u32 {
+                    fail rtmp_wire.RtmpError.InconsistentChunkContinuation { csid: csid }
+                }
+                open_media_csid = csid
+                h = mix(h, ts.to_u64())
+                h = mix(h, msid.to_u64())
+                h = mix(h, tid.to_u64())
+                let tag: u64 = if tid == rtmp_wire.MSG_AUDIO { 0x0800u64 } else { 0x0900u64 }
+                h = mix(h, tag)
+                h = mix(h, mlen.to_u64())
+            } else if open_media_csid != csid {
+                fail rtmp_wire.RtmpError.InconsistentChunkContinuation { csid: csid }
+            }
+            h = fold_raw_bytes(h, ch.payload)
+            if is_last {
+                open_media_csid = 0u32
+                if tid == rtmp_wire.MSG_AUDIO {
+                    audio_msgs += 1u64
+                } else {
+                    video_msgs += 1u64
+                }
+                total_msgs += 1u64
+            }
+            continue
+        }
+
+        if open_media_csid != 0u32 {
+            fail rtmp_wire.RtmpError.InconsistentChunkContinuation { csid: csid }
+        }
+
+        h = mix(h, ts.to_u64())
+        h = mix(h, msid.to_u64())
+        h = mix(h, tid.to_u64())
+
+        let pending_chunk_size: u32 = 0u32
+        let pending_abort_csid: u32 = 0u32
+
+        match tid {
+            1u8 => {
+                let sz: u32 = rtmp_wire.decode_set_chunk_size(ch.payload)?
+                h = mix(h, 0x0100u64)
+                h = mix(h, sz.to_u64())
+                pending_chunk_size = sz
+            }
+            2u8 => {
+                let sid: u32 = rtmp_wire.decode_abort(ch.payload)?
+                h = mix(h, 0x0200u64)
+                h = mix(h, sid.to_u64())
+                pending_abort_csid = sid
+            }
+            3u8 => {
+                let seq: u32 = rtmp_wire.decode_acknowledgement(ch.payload)?
+                h = mix(h, 0x0300u64)
+                h = mix(h, seq.to_u64())
+            }
+            4u8 => {
+                let ev: rtmp_wire.UserControlEvent = rtmp_wire.decode_user_control(ch.payload)?
+                h = mix(h, 0x0400u64)
+                h = mix(h, ev.event_code().to_u64())
+                match ev {
+                    .StreamBegin { stream_id } => h = mix(h, stream_id.to_u64()),
+                    .StreamEof { stream_id } => h = mix(h, stream_id.to_u64()),
+                    .StreamDry { stream_id } => h = mix(h, stream_id.to_u64()),
+                    .SetBufferLength { stream_id, buffer_length_ms } => {
+                        h = mix(h, stream_id.to_u64())
+                        h = mix(h, buffer_length_ms.to_u64())
+                    }
+                    .StreamIsRecorded { stream_id } => h = mix(h, stream_id.to_u64()),
+                    .PingRequest { timestamp } => h = mix(h, timestamp.to_u64()),
+                    .PingResponse { timestamp } => h = mix(h, timestamp.to_u64()),
+                    .BufferEmpty { stream_id } => h = mix(h, stream_id.to_u64()),
+                    .BufferReady { stream_id } => h = mix(h, stream_id.to_u64()),
+                }
+            }
+            5u8 => {
+                let sz: u32 = rtmp_wire.decode_window_ack_size(ch.payload)?
+                h = mix(h, 0x0500u64)
+                h = mix(h, sz.to_u64())
+            }
+            6u8 => {
+                let bw: rtmp_wire.SetPeerBandwidth = rtmp_wire.decode_set_peer_bandwidth(ch.payload)?
+                h = mix(h, 0x0600u64)
+                h = mix(h, bw.size.to_u64())
+                h = mix(h, bw.limit_type.to_u8().to_u64())
+            }
+            8u8 => {
+                h = mix(h, 0x0800u64)
+                h = fold_bytes(h, ch.payload)
+                audio_msgs += 1u64
+            }
+            9u8 => {
+                h = mix(h, 0x0900u64)
+                h = fold_bytes(h, ch.payload)
+                video_msgs += 1u64
+            }
+            18u8 => {
+                let nvals: u64 = count_amf0_values(ch.payload, lim)?
+                h = mix(h, 0x1200u64)
+                h = mix(h, nvals)
+                let pos: u64 = 0u64
+                while pos < ch.payload.len() {
+                    let v: rtmp_wire.Amf0ValueView = rtmp_wire.parse_amf0_view_at(ch.payload, mut pos, lim, 0u8)?
+                    h = fold_amf0_view(h, v, lim, 0u8)?
+                }
+                amf_msgs += 1u64
+            }
+            20u8 => {
+                let cmd: rtmp_wire.Amf0CommandView = rtmp_wire.parse_amf0_command_view(ch.payload, lim)?
+                h = mix(h, 0x1400u64)
+                h = fold_bytes(h, cmd.command_name)
+                h = mix(h, cmd.transaction_id_bits)
+                h = fold_amf0_view(h, cmd.command_object, lim, 0u8)?
+                let extra_cnt: u64 = count_amf0_values(cmd.additional_args_raw, lim)?
+                h = mix(h, extra_cnt)
+                let pos: u64 = 0u64
+                while pos < cmd.additional_args_raw.len() {
+                    let arg: rtmp_wire.Amf0ValueView = rtmp_wire.parse_amf0_view_at(cmd.additional_args_raw, mut pos, lim, 0u8)?
+                    h = fold_amf0_view(h, arg, lim, 0u8)?
+                }
+                amf_msgs += 1u64
+            }
+            _ => fail rtmp_wire.RtmpError.InvalidMessageFormat { type_id: tid },
+        }
+
+        if pending_chunk_size != 0u32 {
+            it.set_max_chunk_size(pending_chunk_size)?
+        }
+        if pending_abort_csid != 0u32 {
+            it.abort_chunk_stream(pending_abort_csid)
+        }
+        total_msgs += 1u64
+    }
+
+    if total_msgs == 0u64 || open_media_csid != 0u32 {
+        fail rtmp_wire.RtmpError.Truncated { needed: 1u64, available: 0u64 }
+    }
+    h = mix(h, total_msgs)
+    h = mix(h, video_msgs)
+    h = mix(h, audio_msgs)
+    h = mix(h, amf_msgs)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        rtmp_wire.RtmpError.Truncated { .. }
+        | rtmp_wire.RtmpError.BufferTooSmall { .. }
+        | rtmp_wire.RtmpError.IntegerOverflow
+        | rtmp_wire.RtmpError.InvalidUtf8
+        | rtmp_wire.RtmpError.NestingTooDeep { .. }
+        | rtmp_wire.RtmpError.TooManyElements { .. }
+        | rtmp_wire.RtmpError.StringTooLong { .. }
+        | rtmp_wire.RtmpError.UnknownAmf0Marker { .. }
+        | rtmp_wire.RtmpError.ReservedAmf0Marker { .. }
+        | rtmp_wire.RtmpError.UnexpectedAmf0ObjectEnd
+        | rtmp_wire.RtmpError.InvalidAmf0ObjectEnd { .. }
+        | rtmp_wire.RtmpError.UnknownAmf3Marker { .. }
+        | rtmp_wire.RtmpError.InvalidAmf3U29
+        | rtmp_wire.RtmpError.InvalidAmf3Reference { .. }
+        | rtmp_wire.RtmpError.ExternalizableAmf3Unsupported
+        | rtmp_wire.RtmpError.InvalidHandshakeVersion { .. }
+        | rtmp_wire.RtmpError.NonZeroHandshakeField { .. }
+        | rtmp_wire.RtmpError.HandshakeEchoMismatch
+        | rtmp_wire.RtmpError.HandshakeInvalidState
+        | rtmp_wire.RtmpError.InvalidCsid { .. }
+        | rtmp_wire.RtmpError.CsidExceedsFastTable { .. }
+        | rtmp_wire.RtmpError.NoPreviousChunkHeader { .. }
+        | rtmp_wire.RtmpError.InvalidChunkSize { .. }
+        | rtmp_wire.RtmpError.TooManyChunkStreams { .. }
+        | rtmp_wire.RtmpError.MessageTooLarge { .. }
+        | rtmp_wire.RtmpError.InconsistentChunkContinuation { .. }
+        | rtmp_wire.RtmpError.InvalidMessageFormat { .. }
+        | rtmp_wire.RtmpError.InvalidBandwidthLimitType { .. }
+        | rtmp_wire.RtmpError.InvalidUserControlEvent { .. }
+        | rtmp_wire.RtmpError.InvalidFlvAudioTag
+        | rtmp_wire.RtmpError.InvalidFlvVideoTag
+        | rtmp_wire.RtmpError.InvalidAggregateMessage
+        | rtmp_wire.RtmpError.TrailingBytes { .. }
+        | rtmp_wire.RtmpError.InvalidEncoderInput => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_rtmp" {
+    let ser: rtmp_wire.ChunkSerializer = rtmp_wire.ChunkSerializer.new()
+    let stream: Vec<u8> = Vec.new()
+    let scs: Vec<u8> = ser.set_max_chunk_size(4096u32, 0u32)?
+    rtmp_wire.vec_push_slice(mut stream, scs.view_of())
+
+    let win: Vec<u8> = rtmp_wire.encode_message(.WindowAcknowledgementSize { size: 2_500_000u32 })?
+    ser.serialize_on_csid_into(mut stream, 2u32, rtmp_wire.MSG_WINDOW_ACK_SIZE, 0u32, 0u32, win.view_of(), false)?
+
+    let bw: Vec<u8> = rtmp_wire.encode_message(.SetPeerBandwidth { size: 2_500_000u32, limit_type: .Dynamic })?
+    ser.serialize_on_csid_into(mut stream, 2u32, rtmp_wire.MSG_SET_PEER_BANDWIDTH, 0u32, 0u32, bw.view_of(), false)?
+
+    let uc: Vec<u8> = rtmp_wire.encode_message(.UserControl { event: .StreamBegin { stream_id: 1u32 } })?
+    ser.serialize_on_csid_into(mut stream, 2u32, rtmp_wire.MSG_USER_CONTROL, 0u32, 0u32, uc.view_of(), false)?
+
+    let conn: Vec<u8> = rtmp_wire.encode_message(.Amf0Command {
+        command_name: "connect",
+        transaction_id: 1.0,
+        command_object: .Object {
+            properties: [
+                rtmp_wire.Amf0Property { name: "app", value: .String { value: "live" } },
+                rtmp_wire.Amf0Property { name: "fpad", value: .Boolean { value: false } },
+            ],
+        },
+        additional_arguments: [],
+    })?
+    ser.serialize_on_csid_into(mut stream, 3u32, rtmp_wire.MSG_AMF0_COMMAND, 0u32, 0u32, conn.view_of(), false)?
+
+    let meta: Vec<u8> = rtmp_wire.encode_message(.Amf0Data {
+        values: [
+            .String { value: "@setDataFrame" },
+            .String { value: "onMetaData" },
+            .EcmaArray {
+                associative_count: 1u32,
+                properties: [rtmp_wire.Amf0Property { name: "width", value: .Number { value: 1920.0 } }],
+            },
+        ],
+    })?
+    ser.serialize_on_csid_into(mut stream, 3u32, rtmp_wire.MSG_AMF0_DATA, 10u32, 1u32, meta.view_of(), false)?
+
+    let kf: Vec<u8> = Vec.filled(5000u64, 0x22u8)
+    kf[0u64] = 0x17u8; kf[1u64] = 0x01u8
+    ser.serialize_on_csid_into(mut stream, 4u32, rtmp_wire.MSG_VIDEO, 33u32, 1u32, kf.view_of(), false)?
+
+    let af: [u8; 6] = [0xAFu8, 0x01u8, 1u8, 2u8, 3u8, 4u8]
+    ser.serialize_on_csid_into(mut stream, 5u32, rtmp_wire.MSG_AUDIO, 23u32, 1u32, af, false)?
+
+    let cs: u64 = zero_alloc_one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

@@ -1,0 +1,28 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official Google UEFI GPT disk codec crates (google/gpt-disk-rs, MIT OR Apache-2.0):
+# Both gpt_disk_io 0.17.0 and gpt_disk_types 0.16.1 are pure `#![no_std]` with
+# default-features = false (depending only on bytemuck, crc/crc-catalog, ucs2/bit_field,
+# and uguid — zero OS/FS/clock/RNG syscalls -> 0 host imports on wasm32-unknown-unknown).
+bytemuck = { version = "1.4", default-features = false }
+gpt_disk_io = { version = "0.17.0", default-features = false }
+gpt_disk_types = { version = "0.16.1", default-features = false, features = ["bytemuck"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

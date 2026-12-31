@@ -1,0 +1,171 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_packet(h0: u64, raw: [u8]) -> (u64, u64) fails { ntp_wire.NtpError } {
+    let pkt: ntp_wire.NtpPacketView = ntp_wire.parse_packet(raw)?
+    if pkt.has_mac() {
+        fail ntp_wire.NtpError.InvalidMacLength { length: 0u64 }
+    }
+    let hdr: ntp_wire.NtpHeader = pkt.header
+
+    let h: u64 = mix(h0, hdr.leap.to_u8().to_u64())
+    h = mix(h, hdr.version.to_u8().to_u64())
+    h = mix(h, hdr.mode.to_u8().to_u64())
+    h = mix(h, hdr.stratum.to_u64())
+    h = mix(h, hdr.poll.to_u8().to_u64())
+    h = mix(h, hdr.precision.to_u8().to_u64())
+    h = mix(h, hdr.root_delay.to_raw().to_u64())
+    h = mix(h, hdr.root_dispersion.to_raw().to_u64())
+    h = mix(h, hdr.reference_id.to_u32_be().to_u64())
+    h = mix(h, hdr.reference_timestamp.to_raw())
+    h = mix(h, hdr.origin_timestamp.to_raw())
+    h = mix(h, hdr.receive_timestamp.to_raw())
+    h = mix(h, hdr.transmit_timestamp.to_raw())
+
+    let it: ntp_wire.ExtFieldIter = pkt.extensions()
+    let ef_count: u64 = 0u64
+    loop {
+        let .Some(ef) = it.next()? else { break }
+        h = mix(h, ef.field_type_raw.to_u64())
+        h = mix(h, ef.value.len())
+        h = fold_bytes(h, ef.value)
+        ef_count += 1u64
+    }
+    h = mix(h, ef_count)
+    (h, ef_count)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { ntp_wire.NtpError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    let pkt_count: u64 = 0u64
+    let total_efs: u64 = 0u64
+
+    while pos < n {
+        if n - pos < 2u64 {
+            fail ntp_wire.NtpError.Truncated { needed: 2u64, available: n - pos }
+        }
+        let plen: u64 = std.bytes.load_u16_le(data, pos).to_u64()
+        pos += 2u64
+        if plen < ntp_wire.NTP_HEADER_LEN || plen > n - pos {
+            fail ntp_wire.NtpError.Truncated { needed: plen, available: n - pos }
+        }
+        let raw: [u8] = data[pos..pos + plen]
+        pos += plen
+
+        let (h_next, efs): (u64, u64) = fold_packet(h, raw)?
+        h = h_next
+        total_efs += efs
+        pkt_count += 1u64
+    }
+
+    if pkt_count == 0u64 {
+        fail ntp_wire.NtpError.Truncated { needed: 2u64, available: 0u64 }
+    }
+    h = mix(h, pkt_count)
+    h = mix(h, total_efs)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        ntp_wire.NtpError.Truncated { .. }
+        | ntp_wire.NtpError.BufferTooSmall { .. }
+        | ntp_wire.NtpError.UnsupportedVersion { .. }
+        | ntp_wire.NtpError.InvalidLeapIndicator { .. }
+        | ntp_wire.NtpError.InvalidMode { .. }
+        | ntp_wire.NtpError.InvalidExtFieldLength { .. }
+        | ntp_wire.NtpError.UnalignedExtFieldLength { .. }
+        | ntp_wire.NtpError.TruncatedExtField { .. }
+        | ntp_wire.NtpError.ExtensionNotAllowedInV3
+        | ntp_wire.NtpError.InvalidMacLength { .. }
+        | ntp_wire.NtpError.MalformedCookiePlaceholder
+        | ntp_wire.NtpError.MalformedNtsAuthenticator { .. }
+        | ntp_wire.NtpError.ExtFieldTooLarge { .. }
+        | ntp_wire.NtpError.InvalidNanos { .. }
+        | ntp_wire.NtpError.TimestampOverflow
+        | ntp_wire.NtpError.InvalidWriterState
+        | ntp_wire.NtpError.IntegerOverflow => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_ntp" {
+    let pbuf: [u8; 256] = [0u8; 256]
+    let w: ntp_wire.SliceNtpWriter = ntp_wire.SliceNtpWriter.new()
+
+    // Packet 1: NTPv4 NTS Client Request (UniqueIdentifier + NtsCookie + NtsCookiePlaceholder)
+    let h1: ntp_wire.NtpHeader = ntp_wire.NtpHeader.client_request(
+        .V4,
+        6i8,
+        ntp_wire.NtpTimestamp.new(3_999_000_001u32, 0x8000_0000u32),
+    )
+    w.begin_packet(mut pbuf, h1)?
+    w.push_unique_identifier(mut pbuf, [0xAAu8; 32])?
+    w.push_nts_cookie(mut pbuf, [0xBBu8; 48])?
+    w.push_nts_cookie_placeholder(mut pbuf, 48u16)?
+    let n1: u64 = w.finish_packet(mut pbuf)?
+
+    // Packet 2: Stratum 0 KoD RATE response
+    let start2: u64 = w.position()
+    let h2: ntp_wire.NtpHeader = ntp_wire.NtpHeader.kiss_response(h1, .Rate)
+    w.begin_packet(mut pbuf, h2)?
+    let n2: u64 = w.finish_packet(mut pbuf)?
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_u16_le(n1.to_u16())
+    stream.push_bytes(pbuf[0u64..n1])
+    stream.push_u16_le(n2.to_u16())
+    stream.push_bytes(pbuf[start2..start2 + n2])
+
+    let cs: u64 = zero_alloc_one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

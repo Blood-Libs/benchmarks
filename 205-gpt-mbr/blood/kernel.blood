@@ -1,0 +1,220 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_disk(h0: u64, bs_raw: u32, disk: [u8]) -> (u64, u64) fails { gpt_mbr.GptError } {
+    if bs_raw != 512u32 && bs_raw != 4096u32 {
+        fail gpt_mbr.GptError.InvalidBlockSize { block_size: bs_raw }
+    }
+    let bs: gpt_mbr.BlockSize = gpt_mbr.BlockSize.new(bs_raw)?
+    let view: gpt_mbr.GptDiskView = gpt_mbr.GptDiskView.parse_strict(disk, bs)?
+    let .Some(bak) = view.backup_header else {
+        fail gpt_mbr.GptError.PrimaryBackupMismatch
+    }
+    let pri: gpt_mbr.GptHeader = view.header
+
+    let h: u64 = mix(h0, bs_raw.to_u64())
+    h = mix(h, disk.len())
+
+    // Protective MBR fields
+    let p0: gpt_mbr.MbrPartitionRecord = view.mbr.partitions[0]
+    h = mix(h, view.mbr.disk_signature.to_u64())
+    h = mix(h, view.mbr.copy_protected.to_u64())
+    h = mix(h, view.mbr.boot_signature.to_u64())
+    h = mix(h, p0.os_type.to_u64())
+    h = mix(h, p0.starting_lba.to_u64())
+    h = mix(h, p0.size_in_lba.to_u64())
+
+    // Primary GPT Header
+    h = mix(h, pri.header_size.to_u64())
+    h = mix(h, pri.header_crc32.to_u64())
+    h = mix(h, pri.my_lba)
+    h = mix(h, pri.alternate_lba)
+    h = mix(h, pri.first_usable_lba)
+    h = mix(h, pri.last_usable_lba)
+    h = fold_bytes(h, pri.disk_guid.to_bytes())
+    h = mix(h, pri.partition_entry_lba)
+    h = mix(h, pri.number_of_partition_entries.to_u64())
+    h = mix(h, pri.size_of_partition_entry.to_u64())
+    h = mix(h, pri.partition_entry_array_crc32.to_u64())
+
+    // Backup GPT Header
+    h = mix(h, bak.header_crc32.to_u64())
+    h = mix(h, bak.my_lba)
+    h = mix(h, bak.alternate_lba)
+    h = mix(h, bak.partition_entry_lba)
+    h = mix(h, bak.partition_entry_array_crc32.to_u64())
+
+    // Active partition entries via zero-alloc GptPartitionIter
+    let it: gpt_mbr.GptPartitionIter = view.partitions()
+    let name_buf: [u8; 144] = [0u8; 144]
+    let active: u64 = 0u64
+    loop {
+        let .Some(e) = it.next() else { break }
+        let nlen: u64 = e.name_utf8_into(mut name_buf)?
+        h = mix(h, e.index.to_u64())
+        h = fold_bytes(h, e.type_guid.to_bytes())
+        h = fold_bytes(h, e.unique_guid.to_bytes())
+        h = mix(h, e.starting_lba)
+        h = mix(h, e.ending_lba)
+        h = mix(h, e.attributes.raw())
+        h = mix(h, nlen)
+        h = fold_bytes(h, name_buf[0u64..nlen])
+        active += 1u64
+    }
+    h = mix(h, active)
+    (h, active)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { gpt_mbr.GptError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    let disk_count: u64 = 0u64
+    let total_active: u64 = 0u64
+
+    while pos < n {
+        if n - pos < 8u64 {
+            fail gpt_mbr.GptError.Truncated { needed: 8u64, available: n - pos }
+        }
+        let bs_raw: u32 = std.bytes.load_u32_le(data, pos)
+        let dlen: u64 = std.bytes.load_u32_le(data, pos + 4u64).to_u64()
+        pos += 8u64
+        if dlen == 0u64 || dlen > n - pos {
+            fail gpt_mbr.GptError.Truncated { needed: dlen, available: n - pos }
+        }
+        let disk: [u8] = data[pos..pos + dlen]
+        pos += dlen
+
+        let (h_next, active): (u64, u64) = fold_disk(h, bs_raw, disk)?
+        h = h_next
+        total_active += active
+        disk_count += 1u64
+    }
+
+    if disk_count == 0u64 {
+        fail gpt_mbr.GptError.Truncated { needed: 8u64, available: 0u64 }
+    }
+    h = mix(h, disk_count)
+    h = mix(h, total_active)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        gpt_mbr.GptError.Truncated { .. }
+        | gpt_mbr.GptError.BufferTooSmall { .. }
+        | gpt_mbr.GptError.IntegerOverflow
+        | gpt_mbr.GptError.InvalidBlockSize { .. }
+        | gpt_mbr.GptError.InvalidDiskSize { .. }
+        | gpt_mbr.GptError.InvalidGuidLength { .. }
+        | gpt_mbr.GptError.InvalidGuidSeparator { .. }
+        | gpt_mbr.GptError.InvalidGuidHex { .. }
+        | gpt_mbr.GptError.InvalidMbrSignature { .. }
+        | gpt_mbr.GptError.MissingProtectiveMbr
+        | gpt_mbr.GptError.InvalidMbrPartition { .. }
+        | gpt_mbr.GptError.InvalidGptSignature { .. }
+        | gpt_mbr.GptError.UnsupportedGptRevision { .. }
+        | gpt_mbr.GptError.InvalidHeaderSize { .. }
+        | gpt_mbr.GptError.NonZeroHeaderReserved { .. }
+        | gpt_mbr.GptError.HeaderCrcMismatch { .. }
+        | gpt_mbr.GptError.HeaderMyLbaMismatch { .. }
+        | gpt_mbr.GptError.InvalidUsableRange { .. }
+        | gpt_mbr.GptError.InvalidPartitionEntrySize { .. }
+        | gpt_mbr.GptError.InvalidPartitionEntryCount { .. }
+        | gpt_mbr.GptError.PartitionArrayOutOfBounds { .. }
+        | gpt_mbr.GptError.PartitionArrayCrcMismatch { .. }
+        | gpt_mbr.GptError.PrimaryBackupMismatch
+        | gpt_mbr.GptError.PartitionOutOfUsableRange { .. }
+        | gpt_mbr.GptError.OverlappingPartitions { .. }
+        | gpt_mbr.GptError.DuplicateUniqueGuid { .. }
+        | gpt_mbr.GptError.InvalidUtf16
+        | gpt_mbr.GptError.InvalidUtf8Name
+        | gpt_mbr.GptError.InvalidWriterInput => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_gpt_mbr" {
+    let cfg: gpt_mbr.GptDiskConfig = gpt_mbr.GptDiskConfig {
+        block_size: gpt_mbr.BlockSize.bs_512(),
+        total_blocks: 24u64,
+        disk_guid: gpt_mbr.Guid.parse("57a7feb6-8cd5-4922-b7bd-c78b0914e870")?,
+        num_partition_entries: 16u32,
+        partition_entry_size: 128u32,
+        write_protective_mbr: true,
+        write_backup: true,
+    }
+    let w: gpt_mbr.GptDiskWriter = gpt_mbr.GptDiskWriter.new(cfg)?
+    let _ = w.add_partition(
+        gpt_mbr.EFI_SYSTEM,
+        gpt_mbr.Guid.parse("37c75ffd-8932-467a-9c56-8cf1f0456b12")?,
+        6u64,
+        10u64,
+        gpt_mbr.GptAttributes.empty().with_required_partition(true),
+        "EFI System",
+    )?
+    let _ = w.add_partition(
+        gpt_mbr.LINUX_ROOT_X86_64,
+        gpt_mbr.Guid.parse("9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d")?,
+        11u64,
+        18u64,
+        gpt_mbr.GptAttributes.empty().with_legacy_bios_bootable(true),
+        "Linux-Root-Dados",
+    )?
+    let disk: Vec<u8> = w.finish()?
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_u32_le(512u32)
+    stream.push_u32_le(disk.len().to_u32())
+    stream.push_bytes(disk.view_of())
+
+    let cs: u64 = zero_alloc_one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

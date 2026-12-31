@@ -1,0 +1,28 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Protomaps PMTiles v3 codec (stadiamaps/pmtiles-rs 0.28.1, MIT OR Apache-2.0).
+# default-features = false disables tokio/rustix/reqwest/async-stream/futures-util,
+# leaving only pure Rust crates (bytes, fast_hilbert, flate2+zlib-rs, integer-encoding, thiserror).
+# Using synchronous Header::try_from_bytes, Directory::try_from, Directory::find_tile_id,
+# TileCoord and TileId compiles cleanly to freestanding wasm32-unknown-unknown with 0 host imports.
+pmtiles = { version = "0.28.1", default-features = false }
+bytes = "1.10"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

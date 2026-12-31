@@ -199,3 +199,9 @@ repo	exit_code	elapsed_s	summary
 198-proxy-protocol	0	1.04	ok listed=0 picked=32 executed=32 passed=32 failed=0 skipped=0 refused=0
 199-sevenz-archive	0	0.90	ok listed=0 picked=33 executed=33 passed=33 failed=0 skipped=0 refused=0
 200-ptp-ieee1588	0	0.85	ok listed=0 picked=32 executed=32 passed=32 failed=0 skipped=0 refused=0
+201-pmtiles	0	1.13	ok listed=0 picked=30 executed=30 passed=30 failed=0 skipped=0 refused=0
+202-osmpbf	0	0.99	ok listed=0 picked=34 executed=34 passed=34 failed=0 skipped=0 refused=0
+203-rtmp-wire	0	1.07	ok listed=0 picked=32 executed=32 passed=32 failed=0 skipped=0 refused=0
+204-swf-flash	0	0.92	ok listed=0 picked=32 executed=32 passed=32 failed=0 skipped=0 refused=0 
+205-gpt-mbr	0	0.70	ok listed=0 picked=30 executed=30 passed=30 failed=0 skipped=0 refused=0
+206-ntp-wire	0	1.13	ok listed=0 picked=31 executed=31 passed=31 failed=0 skipped=0 refused=0

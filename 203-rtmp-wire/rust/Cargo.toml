@@ -1,0 +1,33 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Adobe RTMP 1.0 wire & AMF0 codec (KallDrexx/rust-media-libs, MIT, 376K+ dl).
+# `rml_rtmp 0.8.0` re-exports `rml_amf0 0.3.0` (`rml_rtmp::rml_amf0`).
+# Dependency audit for freestanding wasm32-unknown-unknown (0 host imports):
+# - `rml_rtmp 0.8.0` pulls `rand = "0.8"` (`getrandom 0.2`) exclusively in `handshake`.
+# - Enabling `getrandom = { version = "0.2", features = ["custom"] }` on wasm32 with a
+#   stub custom backend lets `getrandom 0.2` compile without JS host imports; because this
+#   workload exercises only `ChunkDeserializer` + `RtmpMessage` + `rml_amf0` (never `Handshake`),
+#   `lto = "fat"` eliminates `rand` and `getrandom` completely -> 0 host imports in WASM32.
+rml_rtmp = "0.8.0"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["custom"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

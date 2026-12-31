@@ -1,0 +1,25 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official upstream Ruffle SWF codec (`ruffle-rs/ruffle`, crate `swf 0.5.0`, MIT OR Apache-2.0, ~173K dl).
+# `default-features = false` disables optional `flate2` and `lzma-rs`, compiling 100% pure Rust
+# with 0 host imports for freestanding `wasm32-unknown-unknown` on uncompressed `"FWS"` SWF streams.
+swf = { version = "0.5.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

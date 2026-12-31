@@ -216,6 +216,12 @@ const ALL_SLUGS = [
   '198-proxy-protocol',
   '199-sevenz-archive',
   '200-ptp-ieee1588',
+  '201-pmtiles',
+  '202-osmpbf',
+  '203-rtmp-wire',
+  '204-swf-flash',
+  '205-gpt-mbr',
+  '206-ntp-wire',
 ];
 
 const P = 0x100000001b3n;

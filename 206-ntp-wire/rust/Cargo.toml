@@ -1,0 +1,32 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Pure `#![no_std]` zero-dependency RFC 5905 (NTPv3/NTPv4) + RFC 7822 Extension Fields
+# wire codec (`remade-with-rust/rusty_time`, MIT OR Apache-2.0, `0 unsafe`, `0` external
+# dependencies, `0` heap allocations -> compiles cleanly to native x86_64 and freestanding
+# `wasm32-unknown-unknown` with `0` host imports).
+#
+# Why `ntp-proto 1.9.0` (and its 2.0 successor `statime-ntp 2.0.0`) cannot be used here:
+# - `NtpPacket` is gated behind `__internal-api` (`ExtensionField` behind `__internal-fuzz`)
+# - Mandatory deps `tokio`, `rustls23` (`std`), `rustls-platform-verifier`, `tokio-rustls`,
+#   and `rand 0.8` (`getrandom 0.2`) plus a `compile_error!` requiring `rustcrypto`/`openssl`
+#   prevent compiling on freestanding `wasm32-unknown-unknown` with 0 host imports.
+rusty_time-core = { version = "0.3.3", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

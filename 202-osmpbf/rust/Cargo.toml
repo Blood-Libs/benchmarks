@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# OpenStreetMap PBF reader (b-r-u/osmpbf 0.3.8, MIT OR Apache-2.0).
+# Uses `rust-zlib` (pure Rust flate2/miniz_oxide, 0 C deps). Note: osmpbf 0.3.8 has no
+# feature flag to disable `rayon` or `memmap2`, so single-threaded execution is enforced
+# by using `BlobReader::new(Cursor::new(data))` (never calling `par_map_reduce` or `Mmap`).
+osmpbf = { version = "0.3.8", default-features = false, features = ["rust-zlib"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
