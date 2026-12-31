@@ -1,0 +1,333 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let n: u64 = b.len()
+    let h: u64 = mix(h0, n)
+    let i: u64 = 0u64
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_dex_str(
+    h0: u64,
+    sv: android_dex.StringDataView,
+    mut str_buf: [u8],
+) -> u64 fails { android_dex.DexError } {
+    if sv.is_direct_utf8() {
+        fold_bytes(h0, sv.raw_bytes())
+    } else {
+        let len: u64 = sv.decode_into(mut str_buf)?
+        fold_bytes(h0, str_buf[0u64..len])
+    }
+}
+
+@overflow(wrap)
+priv fn fold_field_list(
+    dex: android_dex.DexView,
+    mut it: android_dex.EncodedFieldIter,
+    h0: u64,
+    mut str_buf: [u8],
+) -> (u64, u64, u64) fails { android_dex.DexError } {
+    let h: u64 = h0
+    let count: u64 = 0u64
+    loop {
+        let .Some(ef) = it.next()? else { break }
+        let fid: android_dex.FieldIdItem = dex.field_at(ef.field_idx)?
+        h = mix(h, ef.access_flags.raw().to_u64())
+        h = fold_dex_str(h, dex.string_at(fid.name_idx)?, mut str_buf)?
+        h = fold_dex_str(h, dex.type_descriptor(fid.type_idx.to_u32())?, mut str_buf)?
+        count += 1u64
+    }
+    (h, count, it.offset())
+}
+
+@overflow(wrap)
+priv fn fold_method_list(
+    dex: android_dex.DexView,
+    mut it: android_dex.EncodedMethodIter,
+    h0: u64,
+    mut str_buf: [u8],
+) -> (u64, u64, u64, u64, u64) fails { android_dex.DexError } {
+    let h: u64 = h0
+    let count: u64 = 0u64
+    let insns_acc: u64 = 0u64
+    let tries_acc: u64 = 0u64
+    loop {
+        let .Some(em) = it.next()? else { break }
+        let mid: android_dex.MethodIdItem = dex.method_at(em.method_idx)?
+        let proto: android_dex.ProtoIdItem = dex.proto_at(mid.proto_idx.to_u32())?
+
+        h = mix(h, em.access_flags.raw().to_u64())
+        h = fold_dex_str(h, dex.string_at(mid.name_idx)?, mut str_buf)?
+        h = fold_dex_str(h, dex.string_at(proto.shorty_idx)?, mut str_buf)?
+        h = fold_dex_str(h, dex.type_descriptor(proto.return_type_idx)?, mut str_buf)?
+
+        let p_it: android_dex.TypeListIter = dex.proto_params(proto)?
+        h = mix(h, p_it.remaining().to_u64())
+        loop {
+            let .Some(ptid) = p_it.next() else { break }
+            h = fold_dex_str(h, dex.type_descriptor(ptid.to_u32())?, mut str_buf)?
+        }
+
+        if em.code_off == 0u32 {
+            h = mix(h, 0u64)
+        } else {
+            let code: android_dex.CodeItemView = android_dex.CodeItemView.parse(dex, em.code_off)?
+            h = mix(h, 1u64)
+            h = mix(h, code.registers_size.to_u64())
+            h = mix(h, code.ins_size.to_u64())
+            h = mix(h, code.outs_size.to_u64())
+            let icnt: u32 = code.insns_size
+            h = mix(h, icnt.to_u64())
+            let insns_raw: [u8] = code.insns_raw()
+            let endian: android_dex.Endian = dex.endian()
+            let iu: u64 = 0u64
+            let nbytes: u64 = insns_raw.len()
+            while iu < nbytes {
+                let unit: u16 = android_dex.load_u16_endian(insns_raw, iu, endian)
+                h = mix(h, unit.to_u64())
+                iu += 2u64
+            }
+            insns_acc += icnt.to_u64()
+
+            let tr_it: android_dex.TryItemIter = code.tries()
+            h = mix(h, tr_it.remaining().to_u64())
+            loop {
+                let .Some(tr) = tr_it.next() else { break }
+                h = mix(h, tr.start_addr.to_u64())
+                h = mix(h, tr.insn_count.to_u64())
+                let ch_it: android_dex.CatchHandlerIter = code.catch_handlers_for(tr.handler_off)?
+                h = mix(h, ch_it.remaining().to_u64())
+                loop {
+                    let .Some(ch) = ch_it.next()? else { break }
+                    h = mix(h, ch.addr.to_u64())
+                    match ch.type_idx {
+                        .None => h = mix(h, 0u64),
+                        .Some(etid) => {
+                            h = mix(h, 1u64)
+                            h = fold_dex_str(h, dex.type_descriptor(etid)?, mut str_buf)?
+                        },
+                    }
+                }
+                tries_acc += 1u64
+            }
+        }
+        count += 1u64
+    }
+    (h, count, insns_acc, tries_acc, it.offset())
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { android_dex.DexError } {
+    // Open with Adler-32 + header + bounds verification (exact parity with dex::DexReader::from_vec).
+    let dex: android_dex.DexView = android_dex.DexView.open_standard(data)?
+
+    // Validate all map_list item types (matching DexReader::from_vec parsing MapList).
+    let map_it: android_dex.MapListIter = dex.map_list()?
+    loop {
+        if map_it.next()?.is_none() { break }
+    }
+
+    let hdr: android_dex.DexHeader = dex.header()?
+    let h: u64 = FNV_OFFSET
+    h = mix(h, hdr.file_size.to_u64())
+    h = mix(h, hdr.checksum.to_u64())
+    h = mix(h, hdr.string_ids_size.to_u64())
+    h = mix(h, hdr.type_ids_size.to_u64())
+    h = mix(h, hdr.proto_ids_size.to_u64())
+    h = mix(h, hdr.field_ids_size.to_u64())
+    h = mix(h, hdr.method_ids_size.to_u64())
+    h = mix(h, hdr.class_defs_size.to_u64())
+
+    let str_buf: [u8; 512] = [0u8; 512]
+    let cls_it: android_dex.ClassDefIter = dex.class_defs()
+    let class_count: u64 = 0u64
+    let total_fields: u64 = 0u64
+    let total_methods: u64 = 0u64
+    let total_insns: u64 = 0u64
+    let total_tries: u64 = 0u64
+    let raw: [u8] = dex.bytes()
+
+    loop {
+        let .Some(cls) = cls_it.next() else { break }
+        h = fold_dex_str(h, dex.type_descriptor(cls.class_idx)?, mut str_buf[0u64..512u64])?
+        h = mix(h, cls.access_flags.raw().to_u64())
+
+        match cls.superclass() {
+            .Some(sup_id) => {
+                h = mix(h, 1u64)
+                h = fold_dex_str(h, dex.type_descriptor(sup_id)?, mut str_buf[0u64..512u64])?
+            },
+            .None => h = mix(h, 0u64),
+        }
+
+        match cls.source_file() {
+            .Some(sf_id) => {
+                h = mix(h, 1u64)
+                h = fold_dex_str(h, dex.string_at(sf_id)?, mut str_buf[0u64..512u64])?
+            },
+            .None => h = mix(h, 0u64),
+        }
+
+        let if_it: android_dex.TypeListIter = dex.interfaces_of(cls)?
+        h = mix(h, if_it.remaining().to_u64())
+        loop {
+            let .Some(itid) = if_it.next() else { break }
+            h = fold_dex_str(h, dex.type_descriptor(itid.to_u32())?, mut str_buf[0u64..512u64])?
+        }
+
+        if cls.class_data_off != 0u32 {
+            let cd_hdr: android_dex.ClassDataHeader = android_dex.parse_class_data_header(dex, cls.class_data_off)?
+
+            let sf_it: android_dex.EncodedFieldIter = android_dex.EncodedFieldIter.new(raw, cd_hdr.body_off, cd_hdr.static_fields_size)
+            let (h1, sf_cnt, pos1): (u64, u64, u64) = fold_field_list(dex, mut sf_it, h, mut str_buf[0u64..512u64])?
+
+            let inf_it: android_dex.EncodedFieldIter = android_dex.EncodedFieldIter.new(raw, pos1, cd_hdr.instance_fields_size)
+            let (h2, inf_cnt, pos2): (u64, u64, u64) = fold_field_list(dex, mut inf_it, h1, mut str_buf[0u64..512u64])?
+            let cls_fields: u64 = sf_cnt + inf_cnt
+            h = mix(h2, cls_fields)
+            total_fields += cls_fields
+
+            let dm_it: android_dex.EncodedMethodIter = android_dex.EncodedMethodIter.new(raw, pos2, cd_hdr.direct_methods_size)
+            let (h3, dm_cnt, di, dt, pos3): (u64, u64, u64, u64, u64) = fold_method_list(dex, mut dm_it, h, mut str_buf[0u64..512u64])?
+
+            let vm_it: android_dex.EncodedMethodIter = android_dex.EncodedMethodIter.new(raw, pos3, cd_hdr.virtual_methods_size)
+            let (h4, vm_cnt, vi, vt, _): (u64, u64, u64, u64, u64) = fold_method_list(dex, mut vm_it, h3, mut str_buf[0u64..512u64])?
+            let cls_methods: u64 = dm_cnt + vm_cnt
+            h = mix(h4, cls_methods)
+            total_methods += cls_methods
+            total_insns += di + vi
+            total_tries += dt + vt
+        } else {
+            h = mix(h, 0u64)
+            h = mix(h, 0u64)
+        }
+        class_count += 1u64
+    }
+
+    if class_count == 0u64 || class_count != hdr.class_defs_size.to_u64() {
+        fail android_dex.DexError.InvalidMagic
+    }
+    h = mix(h, class_count)
+    h = mix(h, total_fields)
+    h = mix(h, total_methods)
+    h = mix(h, total_insns)
+    h = mix(h, total_tries)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        android_dex.DexError.Truncated { .. }
+        | android_dex.DexError.InvalidMagic
+        | android_dex.DexError.UnsupportedVersion { .. }
+        | android_dex.DexError.InvalidHeaderSize { .. }
+        | android_dex.DexError.InvalidEndianTag { .. }
+        | android_dex.DexError.InvalidFileSize { .. }
+        | android_dex.DexError.ChecksumMismatch { .. }
+        | android_dex.DexError.SignatureMismatch
+        | android_dex.DexError.InvalidSectionBounds { .. }
+        | android_dex.DexError.OffsetOutOfDataSection { .. }
+        | android_dex.DexError.InvalidMapItemType { .. }
+        | android_dex.DexError.InvalidIndex { .. }
+        | android_dex.DexError.InvalidLeb128 { .. }
+        | android_dex.DexError.Leb128Overflow { .. }
+        | android_dex.DexError.InvalidMutf8 { .. }
+        | android_dex.DexError.MissingStringTerminator { .. }
+        | android_dex.DexError.BufferTooSmall { .. }
+        | android_dex.DexError.InvalidEncodedValue { .. }
+        | android_dex.DexError.InvalidVisibility { .. }
+        | android_dex.DexError.InvalidMethodHandleType { .. }
+        | android_dex.DexError.InvalidCatchHandlerOffset { .. }
+        | android_dex.DexError.InvalidInstruction { .. }
+        | android_dex.DexError.MaxDepthExceeded { .. }
+        | android_dex.DexError.InvalidWriterInput
+        | android_dex.DexError.TableOverflow { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_android_dex" {
+    let w: android_dex.DexWriter = android_dex.DexWriter.new()
+    w.add_class(android_dex.ClassDefSpec {
+        descriptor: "Lbench/Smoke;",
+        access_flags: android_dex.ACC_PUBLIC | android_dex.ACC_FINAL,
+        superclass: .Some("Ljava/lang/Object;"),
+        interfaces: [],
+        source_file: .Some("Smoke.java"),
+        static_fields: [
+            android_dex.FieldDefSpec {
+                name: "N",
+                type_descriptor: "I",
+                access_flags: android_dex.ACC_PUBLIC | android_dex.ACC_STATIC | android_dex.ACC_FINAL,
+            },
+        ],
+        instance_fields: [],
+        direct_methods: [
+            android_dex.MethodDefSpec {
+                name: "<init>",
+                return_type: "V",
+                param_types: [],
+                access_flags: android_dex.ACC_PUBLIC | android_dex.ACC_CONSTRUCTOR,
+                code: .Some(android_dex.CodeSpec {
+                    registers_size: 2u16, ins_size: 1u16, outs_size: 1u16,
+                    insns: [0x0012u16, 0x000Eu16, 0x000Du16, 0x000Eu16],
+                    tries: [android_dex.TrySpec { start_addr: 0u32, insn_count: 1u16, handler_index: 0u32 }],
+                    handlers: [
+                        android_dex.CatchHandlerSpec {
+                            typed_descriptors: ["Ljava/lang/Exception;"],
+                            typed_addrs: [2u32],
+                            catch_all_addr: .Some(2u32),
+                        },
+                    ],
+                }),
+            },
+        ],
+        virtual_methods: [],
+        static_values: [],
+        class_annotations: [],
+    })
+    let raw: Vec<u8> = w.finish()?
+    let cs: u64 = zero_alloc_one_call(raw.view_of())
+    assert cs != REJECTED
+    assert run_kernel(raw.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

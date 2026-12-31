@@ -1,0 +1,353 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_str(h0: u64, s: str) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        h = (h ^ s.byte(i).to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn one_call_inner(
+    data: [u8],
+    mut decoder: aseprite.AseDecoder,
+    mut file: aseprite.AsepriteFile,
+    mut rgba_buf: [u8],
+) -> u64 fails { aseprite.AseError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    let file_count: u64 = 0u64
+    let limits: aseprite.AseLimits = aseprite.AseLimits.default()
+
+    while pos < n {
+        if n - pos < 4u64 {
+            fail aseprite.AseError.Truncated { needed: 4u64, available: n - pos }
+        }
+        let blen: u64 = std.bytes.load_u32_le(data, pos).to_u64()
+        pos += 4u64
+        if blen == 0u64 || blen > n - pos {
+            fail aseprite.AseError.Truncated { needed: blen, available: n - pos }
+        }
+        let blob: [u8] = data[pos..pos + blen]
+        pos += blen
+
+        h = mix(h, blen)
+        decoder.parse_into(blob, limits, mut file)?
+
+        // Fold sprite metadata
+        h = mix(h, file.width().to_u64())
+        h = mix(h, file.height().to_u64())
+        h = mix(h, file.num_frames().to_u64())
+        h = mix(h, file.num_layers().to_u64())
+        h = mix(h, file.header.color_depth.bytes_per_pixel())
+        let pal_len: u64 = match file.palette {
+            .Some(pal) => pal.num_colors().to_u64()
+            .None => 0u64
+        }
+        h = mix(h, pal_len)
+
+        // Fold layers
+        let nl: u64 = file.layers.len()
+        let li: u64 = 0u64
+        while li < nl {
+            h = mix(h, file.layers[li].name.len())
+            h = fold_str(h, file.layers[li].name)
+            h = mix(h, file.layers[li].opacity.to_u64())
+            h = mix(h, if file.layers[li].effective_visible { 1u64 } else { 0u64 })
+            h = mix(h, file.layers[li].blend_mode.to_u16().to_u64())
+            li += 1u64
+        }
+
+        // Fold tags
+        let nt: u64 = file.tags.len()
+        h = mix(h, nt)
+        let ti: u64 = 0u64
+        while ti < nt {
+            h = mix(h, file.tags[ti].name.len())
+            h = fold_str(h, file.tags[ti].name)
+            h = mix(h, file.tags[ti].from_frame.to_u64())
+            h = mix(h, file.tags[ti].to_frame.to_u64())
+            h = mix(h, file.tags[ti].direction.to_u8().to_u64())
+            h = mix(h, file.tags[ti].repeat.to_u64())
+            ti += 1u64
+        }
+
+        // Fold slices
+        let ns: u64 = file.slices.len()
+        h = mix(h, ns)
+        let si: u64 = 0u64
+        while si < ns {
+            h = mix(h, file.slices[si].name.len())
+            h = fold_str(h, file.slices[si].name)
+            let nk: u64 = file.slices[si].keys.len()
+            h = mix(h, nk)
+            let ki: u64 = 0u64
+            while ki < nk {
+                let k: aseprite.SliceKey = file.slices[si].keys[ki]
+                h = mix(h, k.from_frame.to_u64())
+                h = mix(h, k.origin_x.to_u32().to_u64())
+                h = mix(h, k.origin_y.to_u32().to_u64())
+                h = mix(h, k.width.to_u64())
+                h = mix(h, k.height.to_u64())
+                if k.nine_patch is .Some(s9) {
+                    h = mix(h, 1u64)
+                    h = mix(h, s9.center_x.to_u32().to_u64())
+                    h = mix(h, s9.center_y.to_u32().to_u64())
+                    h = mix(h, s9.center_width.to_u64())
+                    h = mix(h, s9.center_height.to_u64())
+                } else {
+                    h = mix(h, 0u64)
+                }
+                if k.pivot is .Some(pv) {
+                    h = mix(h, 1u64)
+                    h = mix(h, pv.x.to_u32().to_u64())
+                    h = mix(h, pv.y.to_u32().to_u64())
+                } else {
+                    h = mix(h, 0u64)
+                }
+                ki += 1u64
+            }
+            si += 1u64
+        }
+
+        // Render every frame to RGBA32 into reusable buffer and fold duration + all pixels
+        let rgba_len: u64 = file.header.rgba_byte_len()
+        let nf: u16 = file.num_frames()
+        let fi: u16 = 0u16
+        while fi < nf {
+            h = mix(h, file.frame_duration_ms(fi)?.to_u64())
+            aseprite.render_frame_rgba_into(file, fi, mut rgba_buf[0u64..rgba_len])?
+            h = mix(h, rgba_len)
+            h = fold_bytes(h, rgba_buf[0u64..rgba_len])
+            fi += 1u16
+        }
+
+        file_count += 1u64
+    }
+
+    if file_count == 0u64 {
+        fail aseprite.AseError.Truncated { needed: 4u64, available: 0u64 }
+    }
+    h = mix(h, file_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+/// Zero-alloc scan of 128-byte headers to determine max RGBA32 canvas buffer size once per run.
+priv fn measure_max_rgba(data: [u8]) -> u64 fails { aseprite.AseError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let max_rgba: u64 = 4u64
+    while pos < n {
+        if n - pos < 4u64 {
+            fail aseprite.AseError.Truncated { needed: 4u64, available: n - pos }
+        }
+        let blen: u64 = std.bytes.load_u32_le(data, pos).to_u64()
+        pos += 4u64
+        if blen == 0u64 || blen > n - pos {
+            fail aseprite.AseError.Truncated { needed: blen, available: n - pos }
+        }
+        let hdr: aseprite.AseHeader = aseprite.parse_header(data[pos..pos + blen])?
+        pos += blen
+        let r: u64 = hdr.rgba_byte_len()
+        if r > max_rgba { max_rgba = r }
+    }
+    max_rgba
+}
+
+priv fn catch_ase_error_to_rejected(
+    data: [u8],
+    mut decoder: aseprite.AseDecoder,
+    mut file: aseprite.AsepriteFile,
+    mut rgba_buf: [u8],
+) -> u64 {
+    one_call_inner(data, mut decoder, mut file, mut rgba_buf) catch {
+        aseprite.AseError.Truncated { .. }
+        | aseprite.AseError.IntegerOverflow
+        | aseprite.AseError.InvalidFileMagic { .. }
+        | aseprite.AseError.InvalidFrameMagic { .. }
+        | aseprite.AseError.InvalidColorDepth { .. }
+        | aseprite.AseError.InvalidDimensions { .. }
+        | aseprite.AseError.InvalidFrameSize { .. }
+        | aseprite.AseError.InvalidChunkSize { .. }
+        | aseprite.AseError.InvalidLayerType { .. }
+        | aseprite.AseError.InvalidBlendMode { .. }
+        | aseprite.AseError.InvalidCelType { .. }
+        | aseprite.AseError.InvalidLoopDirection { .. }
+        | aseprite.AseError.InvalidColorProfile { .. }
+        | aseprite.AseError.InvalidUtf8
+        | aseprite.AseError.InvalidPalette
+        | aseprite.AseError.InvalidPaletteIndex { .. }
+        | aseprite.AseError.InvalidLayerHierarchy { .. }
+        | aseprite.AseError.DuplicateCel { .. }
+        | aseprite.AseError.InvalidCelReference { .. }
+        | aseprite.AseError.InvalidTilemap { .. }
+        | aseprite.AseError.DanglingUserData
+        | aseprite.AseError.InvalidZlib
+        | aseprite.AseError.LimitExceeded { .. }
+        | aseprite.AseError.FrameOutOfBounds { .. }
+        | aseprite.AseError.LayerOutOfBounds { .. }
+        | aseprite.AseError.BufferTooSmall { .. }
+        | aseprite.AseError.InvalidWriterInput => REJECTED,
+    }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let max_rgba: u64 = measure_max_rgba(data) catch {
+        aseprite.AseError.Truncated { .. }
+        | aseprite.AseError.IntegerOverflow
+        | aseprite.AseError.InvalidFileMagic { .. }
+        | aseprite.AseError.InvalidFrameMagic { .. }
+        | aseprite.AseError.InvalidColorDepth { .. }
+        | aseprite.AseError.InvalidDimensions { .. }
+        | aseprite.AseError.InvalidFrameSize { .. }
+        | aseprite.AseError.InvalidChunkSize { .. }
+        | aseprite.AseError.InvalidLayerType { .. }
+        | aseprite.AseError.InvalidBlendMode { .. }
+        | aseprite.AseError.InvalidCelType { .. }
+        | aseprite.AseError.InvalidLoopDirection { .. }
+        | aseprite.AseError.InvalidColorProfile { .. }
+        | aseprite.AseError.InvalidUtf8
+        | aseprite.AseError.InvalidPalette
+        | aseprite.AseError.InvalidPaletteIndex { .. }
+        | aseprite.AseError.InvalidLayerHierarchy { .. }
+        | aseprite.AseError.DuplicateCel { .. }
+        | aseprite.AseError.InvalidCelReference { .. }
+        | aseprite.AseError.InvalidTilemap { .. }
+        | aseprite.AseError.DanglingUserData
+        | aseprite.AseError.InvalidZlib
+        | aseprite.AseError.LimitExceeded { .. }
+        | aseprite.AseError.FrameOutOfBounds { .. }
+        | aseprite.AseError.LayerOutOfBounds { .. }
+        | aseprite.AseError.BufferTooSmall { .. }
+        | aseprite.AseError.InvalidWriterInput => return REJECTED,
+    }
+    let decoder: aseprite.AseDecoder = aseprite.AseDecoder.new()
+    let file: aseprite.AsepriteFile = aseprite.AsepriteFile.empty()
+    let rgba: Vec<u8> = Vec.filled<u8>(max_rgba, 0u8)
+    let rs: [u8] = rgba.view_of_mut()
+    catch_ase_error_to_rejected(data, mut decoder, mut file, mut rs)
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    if iters == 0u32 {
+        return 0u64
+    }
+    let max_rgba: u64 = measure_max_rgba(data) catch {
+        aseprite.AseError.Truncated { .. }
+        | aseprite.AseError.IntegerOverflow
+        | aseprite.AseError.InvalidFileMagic { .. }
+        | aseprite.AseError.InvalidFrameMagic { .. }
+        | aseprite.AseError.InvalidColorDepth { .. }
+        | aseprite.AseError.InvalidDimensions { .. }
+        | aseprite.AseError.InvalidFrameSize { .. }
+        | aseprite.AseError.InvalidChunkSize { .. }
+        | aseprite.AseError.InvalidLayerType { .. }
+        | aseprite.AseError.InvalidBlendMode { .. }
+        | aseprite.AseError.InvalidCelType { .. }
+        | aseprite.AseError.InvalidLoopDirection { .. }
+        | aseprite.AseError.InvalidColorProfile { .. }
+        | aseprite.AseError.InvalidUtf8
+        | aseprite.AseError.InvalidPalette
+        | aseprite.AseError.InvalidPaletteIndex { .. }
+        | aseprite.AseError.InvalidLayerHierarchy { .. }
+        | aseprite.AseError.DuplicateCel { .. }
+        | aseprite.AseError.InvalidCelReference { .. }
+        | aseprite.AseError.InvalidTilemap { .. }
+        | aseprite.AseError.DanglingUserData
+        | aseprite.AseError.InvalidZlib
+        | aseprite.AseError.LimitExceeded { .. }
+        | aseprite.AseError.FrameOutOfBounds { .. }
+        | aseprite.AseError.LayerOutOfBounds { .. }
+        | aseprite.AseError.BufferTooSmall { .. }
+        | aseprite.AseError.InvalidWriterInput => return REJECTED,
+    }
+    // Reuse AseDecoder (ZLIB InflateScratch), AsepriteFile pools, and RGBA buffer across all iterations.
+    let decoder: aseprite.AseDecoder = aseprite.AseDecoder.new()
+    let file: aseprite.AsepriteFile = aseprite.AsepriteFile.empty()
+    let rgba: Vec<u8> = Vec.filled<u8>(max_rgba, 0u8)
+    let rs: [u8] = rgba.view_of_mut()
+
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = catch_ase_error_to_rejected(data, mut decoder, mut file, mut rs)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+test "bench_kernel_smoke_aseprite_stream" {
+    let w1: aseprite.AsepriteWriter = aseprite.AsepriteWriter.new(8u16, 8u16, .Rgba32)?
+    let f0: u16 = w1.add_frame(80u16)
+    let f1: u16 = w1.add_frame(100u16)
+    let l0: u16 = w1.add_layer("background", aseprite.LAYER_FLAG_VISIBLE | aseprite.LAYER_FLAG_BACKGROUND, .Normal, 255u8)
+    let l1: u16 = w1.add_layer("highlight", aseprite.LAYER_FLAG_VISIBLE, .Screen, 180u8)
+    let bg: Vec<u8> = Vec.filled<u8>(8u64 * 8u64 * 4u64, 0x60u8)
+    let hi: Vec<u8> = Vec.filled<u8>(4u64 * 4u64 * 4u64, 0xC0u8)
+    let _ = w1.add_cel_raw(f0, l0, 0i16, 0i16, 255u8, 8u16, 8u16, bg.view_of())?
+    let _ = w1.add_cel_compressed(f0, l1, 2i16, 2i16, 200u8, 4u16, 4u16, hi.view_of())?
+    let _ = w1.add_cel_linked(f1, l0, 0i16, 0i16, 255u8, f0)
+    let _ = w1.add_cel_compressed(f1, l1, 1i16, 1i16, 200u8, 4u16, 4u16, hi.view_of())?
+    w1.add_tag("idle", 0u16, 1u16, .Forward, 0u16, aseprite.Rgba8.new(10u8, 200u8, 80u8, 255u8), .None)
+    w1.add_slice(aseprite.Slice {
+        name: "hitbox",
+        flags: 3u32,
+        keys: [aseprite.SliceKey {
+            from_frame: 0u32,
+            origin_x: 1i32,
+            origin_y: 1i32,
+            width: 6u32,
+            height: 6u32,
+            nine_patch: .Some(aseprite.Slice9 { center_x: 1i32, center_y: 1i32, center_width: 4u32, center_height: 4u32 }),
+            pivot: .Some(aseprite.SlicePivot { x: 3i32, y: 3i32 }),
+        }],
+        user_data: .None,
+    })
+    let blob1: Vec<u8> = w1.finish()?
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_u32_le(blob1.len().to_u32())
+    stream.push_bytes(blob1.view_of())
+
+    let cs: u64 = one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

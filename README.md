@@ -1,18 +1,18 @@
-# Blood-Libs/benchmarks — Blood `v0.0.26` vs Rust `1.101` (206 Libraries)
+# Blood-Libs/benchmarks — Blood `v0.0.26` vs Rust `1.101` (212 Libraries)
 
-Reproducible, anti-cheat-verified **Native Linux x86_64 + Freestanding `wasm32-unknown-unknown`** benchmark suite comparing all **206 pure-Blood libraries** in [`Blood-Libs`](https://github.com/Blood-Libs) against their upstream Rust crates.
+Reproducible, anti-cheat-verified **Native Linux x86_64 + Freestanding `wasm32-unknown-unknown`** benchmark suite comparing all **212 pure-Blood libraries** in [`Blood-Libs`](https://github.com/Blood-Libs) against their upstream Rust crates.
 
-## Summary Across All 206 Libraries (No Cherry-Picking)
+## Summary Across All 212 Libraries (No Cherry-Picking)
 
-| Metric | All 206 Libraries (Score) | Geometric Mean (All 206) | Wave 1 Optimized (14 Libs) |
+| Metric | All 212 Libraries (Score) | Geometric Mean (All 212) | Wave 1 Optimized (14 Libs) |
 |---|---|---|---|
-| **Native LLVM Tests (`--engine native`)** | **206/206 repos · 6,666/6,666 tests** | — | `0 failed, 0 refused` (316.9s across 1,331,523 LOC) |
-| **Native x86_64 Speed** | **Blood 193/206** · Rust 13/206 | **Blood 2.38× faster** | **Blood 14/14** (**Blood 2.03× faster**; **2.44×** over `v0.1.0`) |
-| **Freestanding `wasm32-unknown-unknown` (0 imports)** | **Blood 206/206 (100%)** · Rust 177/206 (86%) | — | 29 Rust crates require `wasm-bindgen` / fail freestanding |
-| **WASM32 Speed (Node v22 V8, 177 shared pairs)** | **Blood 161/177** · Rust 16/177 | **Blood 2.16× faster** | **Blood 6/9** (**Blood 1.46× faster**) |
-| **WASM32 Size (`size + wasm-opt -Oz` gz, 177 pairs)** | **Blood 160/177** | **-59%** (2.43× smaller) | Smallest: `2.2 KiB` (`spirv-wire`), `2.3 KiB` (`ntp-wire`), up to -98% |
-| **Native ELF Binary Size** | **Blood 203/206** | **-56%** (2.29× smaller) | Up to −87% (`rrule`, `sqlparser`, `tantivy`) |
-| **Native Peak RSS** | **Blood 199/206** | **-25%** | Up to −74% (`tantivy`), −69% (`fst`), −63% (`rrule`) |
+| **Native LLVM Tests (`--engine native`)** | **212/212 repos · 6,854/6,854 tests** | — | `0 failed, 0 refused` (323.3s across 1,368,912 LOC) |
+| **Native x86_64 Speed** | **Blood 199/212** · Rust 13/212 | **Blood 2.39× faster** | **Blood 14/14** (**Blood 2.03× faster**; **2.44×** over `v0.1.0`) |
+| **Freestanding `wasm32-unknown-unknown` (0 imports)** | **Blood 212/212 (100%)** · Rust 183/212 (86%) | — | 29 Rust crates require `wasm-bindgen` / fail freestanding |
+| **WASM32 Speed (Node v22 V8, 183 shared pairs)** | **Blood 167/183** · Rust 16/183 | **Blood 2.18× faster** | **Blood 6/9** (**Blood 1.46× faster**) |
+| **WASM32 Size (`size + wasm-opt -Oz` gz, 183 pairs)** | **Blood 166/183** | **-59%** (2.46× smaller) | Smallest: `2.2 KiB` (`spirv-wire`), `2.3 KiB` (`ntp-wire`), up to -98% |
+| **Native ELF Binary Size** | **Blood 209/212** | **-56%** (2.29× smaller) | Up to −87% (`rrule`, `sqlparser`, `tantivy`) |
+| **Native Peak RSS** | **Blood 205/212** | **-25%** | Up to −74% (`tantivy`), −69% (`fst`), −63% (`rrule`) |
 
 ## Hardware, Toolchains & Anti-Cheat Gates
 
@@ -21,7 +21,7 @@ Reproducible, anti-cheat-verified **Native Linux x86_64 + Freestanding `wasm32-u
 - **Build flags:** Blood uses `0 unsafe`, `caps: []`, default overflow traps enabled (`--release --opt 3 --lto thin` native; `--opt 3` / `--opt z` WASM). Rust uses `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`, and `+simd128 --stack-first -zstack-size=1048576` for WASM32.
 - **Hard anti-cheat gates:** deterministic fixture SHA-256; exact FNV-1a 64-bit payload checksum equality (`Blood Native == Rust Native == Blood WASM == Rust WASM`); `imports.length === 0` and stripped `name` section in WASM; `5×` liveness scaling check (`T(5·iters)/T(iters) ∈ [3.2, 7.0]`); 15 ABBA samples (native) and 21 ABBA samples (WASM).
 
-## Native x86_64 Results (206/206)
+## Native x86_64 Results (212/212)
 
 | # | Library | Ver | Blood ms/call | Rust ms/call | Faster | Blood RSS | Rust RSS | Blood ELF | Rust ELF | Δ ELF |
 |---|---|---|---:|---:|---|---:|---:|---:|---:|---:|
@@ -231,6 +231,12 @@ Reproducible, anti-cheat-verified **Native Linux x86_64 + Freestanding `wasm32-u
 | 204 | [`swf-flash`](https://github.com/Blood-Libs/swf-flash) | `v0.1.0` | 0.334 | 1.091 | **Blood 3.26×** | 1900 KiB | 4456 KiB | 188.7 KiB | 414.6 KiB | -54% |
 | 205 | [`gpt-mbr`](https://github.com/Blood-Libs/gpt-mbr) | `v0.1.0` | 0.016 | 0.190 | **Blood 11.83×** | 1884 KiB | 2200 KiB | 160.6 KiB | 306.7 KiB | -48% |
 | 206 | [`ntp-wire`](https://github.com/Blood-Libs/ntp-wire) | `v0.1.0` | 0.098 | 0.097 | Rust 1.01× | 2096 KiB | 2240 KiB | 144.6 KiB | 298.4 KiB | -52% |
+| 207 | [`aseprite`](https://github.com/Blood-Libs/aseprite) | `v0.1.0` | 4.210 | 6.246 | **Blood 1.48×** | 2404 KiB | 2696 KiB | 256.7 KiB | 414.4 KiB | -38% |
+| 208 | [`matlab-mat`](https://github.com/Blood-Libs/matlab-mat) | `v0.1.0` | 0.054 | 0.120 | **Blood 2.21×** | 2108 KiB | 2772 KiB | 160.6 KiB | 367.8 KiB | -56% |
+| 209 | [`soundfont-sf2`](https://github.com/Blood-Libs/soundfont-sf2) | `v0.1.0` | 0.095 | 0.120 | **Blood 1.26×** | 1880 KiB | 2184 KiB | 165.8 KiB | 339.9 KiB | -51% |
+| 210 | [`beancount`](https://github.com/Blood-Libs/beancount) | `v0.1.0` | 0.389 | 2.301 | **Blood 5.92×** | 1956 KiB | 4428 KiB | 207.0 KiB | 428.8 KiB | -52% |
+| 211 | [`android-dex`](https://github.com/Blood-Libs/android-dex) | `v0.1.0` | 0.147 | 0.372 | **Blood 2.52×** | 1888 KiB | 2412 KiB | 171.1 KiB | 377.1 KiB | -55% |
+| 212 | [`xdr-rpc`](https://github.com/Blood-Libs/xdr-rpc) | `v0.1.0` | 0.074 | 0.241 | **Blood 3.26×** | 1908 KiB | 2432 KiB | 161.8 KiB | 540.9 KiB | -70% |
 
 ## WASM32 Results (`wasm32-unknown-unknown`, Node v22 V8, 0 Host Imports)
 
@@ -442,6 +448,12 @@ Reproducible, anti-cheat-verified **Native Linux x86_64 + Freestanding `wasm32-u
 | 204 | [`swf-flash`](https://github.com/Blood-Libs/swf-flash) | 0.456 | 1.010 | **Blood 2.21×** | 17.8 KiB | 51.7 KiB | **12.2 KiB** | 48.9 KiB | -75% |
 | 205 | [`gpt-mbr`](https://github.com/Blood-Libs/gpt-mbr) | 0.073 | 0.225 | **Blood 3.08×** | 9.8 KiB | 11.6 KiB | **9.0 KiB** | 11.7 KiB | -23% |
 | 206 | [`ntp-wire`](https://github.com/Blood-Libs/ntp-wire) | 0.101 | 0.106 | **Blood 1.05×** | 2.6 KiB | 8.0 KiB | **2.3 KiB** | 7.3 KiB | -69% |
+| 207 | [`aseprite`](https://github.com/Blood-Libs/aseprite) | 4.704 | 8.343 | **Blood 1.77×** | 47.5 KiB | 56.5 KiB | **41.4 KiB** | 47.4 KiB | -13% |
+| 208 | [`matlab-mat`](https://github.com/Blood-Libs/matlab-mat) | 0.058 | 0.234 | **Blood 4.02×** | 7.7 KiB | 40.3 KiB | **6.4 KiB** | 37.2 KiB | -83% |
+| 209 | [`soundfont-sf2`](https://github.com/Blood-Libs/soundfont-sf2) | 0.096 | 0.124 | **Blood 1.29×** | 8.0 KiB | 25.2 KiB | **6.8 KiB** | 24.2 KiB | -72% |
+| 210 | [`beancount`](https://github.com/Blood-Libs/beancount) | 0.521 | 3.250 | **Blood 6.24×** | 23.1 KiB | 57.1 KiB | **18.8 KiB** | 57.2 KiB | -67% |
+| 211 | [`android-dex`](https://github.com/Blood-Libs/android-dex) | 0.168 | 0.464 | **Blood 2.76×** | 10.0 KiB | 40.9 KiB | **7.0 KiB** | 38.6 KiB | -82% |
+| 212 | [`xdr-rpc`](https://github.com/Blood-Libs/xdr-rpc) | 0.108 | 0.441 | **Blood 4.07×** | 11.0 KiB | 44.1 KiB | **8.3 KiB** | 37.9 KiB | -78% |
 
 ## Wave 1 Optimization Evolution (`v0.1.0` → `v0.2.0`)
 
@@ -670,6 +682,12 @@ Reproducible, anti-cheat-verified **Native Linux x86_64 + Freestanding `wasm32-u
 - **`swf-flash`**: **Blood is 3.26× faster natively** (`0.334 ms` vs `1.091 ms`) and **Blood is 2.21× faster in WASM32** (-75% `Oz` gz), with `0 unsafe`, `caps: []`, -54% native ELF, and -57% Peak RSS.
 - **`gpt-mbr`**: **Blood is 11.83× faster natively** (`0.016 ms` vs `0.190 ms`) and **Blood is 3.08× faster in WASM32** (-23% `Oz` gz), with `0 unsafe`, `caps: []`, -48% native ELF, and -14% Peak RSS.
 - **`ntp-wire`**: Rust leads **1.01×** natively (`0.098 ms` vs `0.097 ms`) and **Blood is 1.05× faster in WASM32** (-69% `Oz` gz), with `0 unsafe`, `caps: []`, -52% native ELF, and -6% Peak RSS.
+- **`aseprite`**: **Blood is 1.48× faster natively** (`4.210 ms` vs `6.246 ms`) and **Blood is 1.77× faster in WASM32** (-13% `Oz` gz), with `0 unsafe`, `caps: []`, -38% native ELF, and -11% Peak RSS.
+- **`matlab-mat`**: **Blood is 2.21× faster natively** (`0.054 ms` vs `0.120 ms`) and **Blood is 4.02× faster in WASM32** (-83% `Oz` gz), with `0 unsafe`, `caps: []`, -56% native ELF, and -24% Peak RSS.
+- **`soundfont-sf2`**: **Blood is 1.26× faster natively** (`0.095 ms` vs `0.120 ms`) and **Blood is 1.29× faster in WASM32** (-72% `Oz` gz), with `0 unsafe`, `caps: []`, -51% native ELF, and -14% Peak RSS.
+- **`beancount`**: **Blood is 5.92× faster natively** (`0.389 ms` vs `2.301 ms`) and **Blood is 6.24× faster in WASM32** (-67% `Oz` gz), with `0 unsafe`, `caps: []`, -52% native ELF, and -56% Peak RSS.
+- **`android-dex`**: **Blood is 2.52× faster natively** (`0.147 ms` vs `0.372 ms`) and **Blood is 2.76× faster in WASM32** (-82% `Oz` gz), with `0 unsafe`, `caps: []`, -55% native ELF, and -22% Peak RSS.
+- **`xdr-rpc`**: **Blood is 3.26× faster natively** (`0.074 ms` vs `0.241 ms`) and **Blood is 4.07× faster in WASM32** (-78% `Oz` gz), with `0 unsafe`, `caps: []`, -70% native ELF, and -22% Peak RSS.
 
 ## License
 

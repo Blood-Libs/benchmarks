@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official RFC 4506 XDR & RFC 5531 §11 Record Marking runtime crate (`jsgf/rust-xdr`,
+# MIT OR Apache-2.0, ~7.27M downloads). Pure Rust over `std::io::Cursor<&[u8]>` with only
+# `byteorder ^1.0` and `error-chain ^0.10` (`backtrace 0.3` is a no-op stub on
+# `wasm32-unknown-unknown`) -> 0 host imports in freestanding WASM32.
+xdr-codec = "0.4.4"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

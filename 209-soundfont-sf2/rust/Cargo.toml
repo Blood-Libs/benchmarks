@@ -1,0 +1,25 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official SoundFont 2.01 / 2.04 pure Rust parser from PolyMeilex/OxiSynth (MIT license).
+# Zero external dependencies; uses only std::io::{Read, Seek} over in-memory Cursor<&[u8]>,
+# compiling cleanly to native x86_64 and freestanding wasm32-unknown-unknown with 0 host imports.
+soundfont = "0.1.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

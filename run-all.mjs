@@ -222,6 +222,12 @@ const ALL_SLUGS = [
   '204-swf-flash',
   '205-gpt-mbr',
   '206-ntp-wire',
+  '207-aseprite',
+  '208-matlab-mat',
+  '209-soundfont-sf2',
+  '210-beancount',
+  '211-android-dex',
+  '212-xdr-rpc',
 ];
 
 const P = 0x100000001b3n;

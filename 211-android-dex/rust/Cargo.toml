@@ -1,0 +1,32 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official upstream Android DEX parser (`letmutx/dex-parser`, crate `dex` 0.5.0, MIT).
+# Dependency & WASM32 audit:
+# - `dex` has no Cargo feature flags (memmap is an unconditional dependency).
+# - The 2021 crates.io tarball (`dex = "0.5.0"`) still depends on deprecated `memmap 0.7.0`,
+#   which lacks a `not(any(unix, windows))` stub and fails to compile on `wasm32-unknown-unknown`.
+# - Upstream HEAD (`4902c0d6838d8d53908e33f8c925c35d805f727e`, still version `0.5.0`) upgraded
+#   to `memmap2 0.9.4` (stubbed on non-unix/non-windows) and `lru 0.12.3` (`hashbrown 0.15` +
+#   `foldhash`, zero `getrandom`). Using `DexReader::from_vec(data)` (pure in-memory slice,
+#   never calling `from_file`/`Mmap`) lets `lto = "fat"` eliminate `memmap2`, compiling cleanly
+#   on both Linux x86_64 and freestanding `wasm32-unknown-unknown` with 0 host imports.
+dex = { git = "https://github.com/letmutx/dex-parser.git", rev = "4902c0d6838d8d53908e33f8c925c35d805f727e" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

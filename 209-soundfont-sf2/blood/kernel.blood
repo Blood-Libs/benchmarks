@@ -1,0 +1,238 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_str(h0: u64, b: [u8]) -> u64 {
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_str(h0: u64, opt: Option<[u8]>) -> u64 {
+    match opt {
+        .Some(b) => fold_str(mix(h0, 1u64), b),
+        .None => mix(h0, 0u64),
+    }
+}
+
+@overflow(wrap)
+priv fn fold_zones(h0: u64, mut zit: soundfont_sf2.ZoneIter) -> u64 {
+    let h: u64 = mix(h0, zit.remaining().to_u64())
+    loop {
+        let .Some(z) = zit.next() else { break }
+        let git: soundfont_sf2.GeneratorIter = z.generators()
+        h = mix(h, git.remaining().to_u64())
+        loop {
+            let .Some(g) = git.next() else { break }
+            h = mix(h, g.gen_oper.to_raw().to_u64())
+            match g.amount {
+                .Range { lo, hi } => {
+                    h = mix(h, 1u64)
+                    h = mix(h, lo.to_u64())
+                    h = mix(h, hi.to_u64())
+                }
+                .U16 { value } => {
+                    h = mix(h, 2u64)
+                    h = mix(h, value.to_u64())
+                }
+                .I16 { value } => {
+                    h = mix(h, 3u64)
+                    h = mix(h, value.to_u16().to_u64())
+                }
+            }
+        }
+        let mit: soundfont_sf2.ModulatorIter = z.modulators()
+        h = mix(h, mit.remaining().to_u64())
+        loop {
+            let .Some(m) = mit.next() else { break }
+            h = mix(h, m.src_oper.to_raw().to_u64())
+            h = mix(h, m.dest_oper.to_raw().to_u64())
+            h = mix(h, m.amount.to_u16().to_u64())
+            h = mix(h, m.amt_src_oper.to_raw().to_u64())
+            h = mix(h, m.trans_oper.to_raw().to_u64())
+        }
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { soundfont_sf2.Sf2Error } {
+    let view: soundfont_sf2.Sf2View = soundfont_sf2.Sf2View.parse(data)?
+    let info: soundfont_sf2.InfoView = view.info()?
+
+    // 1. INFO metadata (0 heap allocations)
+    let h: u64 = FNV_OFFSET
+    h = mix(h, info.version.major.to_u64())
+    h = mix(h, info.version.minor.to_u64())
+    h = fold_str(h, info.bank_name())
+    h = fold_str(h, info.sound_engine())
+    h = fold_opt_str(h, info.software())
+    h = fold_opt_str(h, info.creation_date())
+    h = fold_opt_str(h, info.engineers())
+    h = fold_opt_str(h, info.product())
+    h = fold_opt_str(h, info.copyright())
+    h = fold_opt_str(h, info.comments())
+
+    // 2. Presets + zones + generators + modulators (0 heap allocations)
+    h = mix(h, view.preset_count().to_u64())
+    let pit: soundfont_sf2.PresetIter = view.presets()
+    loop {
+        let .Some(p) = pit.next() else { break }
+        h = fold_str(h, p.name)
+        h = mix(h, p.preset.to_u64())
+        h = mix(h, p.bank.to_u64())
+        h = mix(h, p.bag_index.to_u64())
+        h = mix(h, p.library.to_u64())
+        h = mix(h, p.genre.to_u64())
+        h = mix(h, p.morphology.to_u64())
+        let pzit: soundfont_sf2.ZoneIter = view.preset_zones(p.index)
+        h = fold_zones(h, mut pzit)
+    }
+
+    // 3. Instruments + zones + generators + modulators (0 heap allocations)
+    h = mix(h, view.instrument_count().to_u64())
+    let iit: soundfont_sf2.InstrumentIter = view.instruments()
+    loop {
+        let .Some(inst) = iit.next() else { break }
+        h = fold_str(h, inst.name)
+        h = mix(h, inst.bag_index.to_u64())
+        let izit: soundfont_sf2.ZoneIter = view.instrument_zones(inst.index)
+        h = fold_zones(h, mut izit)
+    }
+
+    // 4. Sample headers (0 heap allocations)
+    h = mix(h, view.sample_count().to_u64())
+    let sit: soundfont_sf2.SampleHeaderIter = view.sample_headers()
+    loop {
+        let .Some(sh) = sit.next() else { break }
+        h = fold_str(h, sh.name)
+        h = mix(h, sh.start.to_u64())
+        h = mix(h, sh.end.to_u64())
+        h = mix(h, sh.start_loop.to_u64())
+        h = mix(h, sh.end_loop.to_u64())
+        h = mix(h, sh.sample_rate.to_u64())
+        h = mix(h, sh.original_pitch.to_u64())
+        h = mix(h, sh.pitch_correction.to_u8().to_u64())
+        h = mix(h, sh.sample_link.to_u64())
+        h = mix(h, sh.sample_type.to_raw().to_u64())
+    }
+
+    // 5. SampleData (smpl offset/len + all 16-bit PCM samples + optional sm24)
+    if view.has_smpl() {
+        h = mix(h, 1u64)
+        h = mix(h, view.smpl_offset())
+        h = mix(h, view.smpl_len().to_u64())
+        let pcm: soundfont_sf2.SamplePcmIter = view.all_pcm()
+        loop {
+            let .Some(s) = pcm.next() else { break }
+            h = mix(h, s.to_u16().to_u64())
+        }
+    } else {
+        h = mix(h, 0u64)
+    }
+
+    if view.has_sm24() {
+        h = mix(h, 1u64)
+        h = mix(h, view.sm24_offset())
+        h = mix(h, view.sm24_len().to_u64())
+    } else {
+        h = mix(h, 0u64)
+    }
+
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let r: Result<u64, soundfont_sf2.Sf2Error> = try { one_call_inner(data)? }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+pub fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_soundfont_sf2" {
+    let w: soundfont_sf2.Sf2Writer = soundfont_sf2.Sf2Writer.new("Smoke Bank")
+    w.set_sound_engine("EMU8000")
+    w.set_creation_date("2026-12-31")
+    w.set_engineers("Blood")
+    w.set_product("Synth")
+    w.set_copyright("MIT")
+    w.set_comments("smoke")
+    w.set_software("soundfont_sf2")
+
+    let s0: u16 = w.add_sample("Sine", [0i16, 1000i16, 2000i16, -1000i16], 0u32, 4u32, 44100u32, 60u8, 0i8, 0u16, .Mono)?
+    let i0: u16 = w.add_instrument("Inst0")?
+    w.add_instrument_global_zone(
+        i0,
+        [soundfont_sf2.Generator.i16(.InitialFilterFc, 9000i16)],
+        [soundfont_sf2.default_mod_vel_to_filter()],
+    )?
+    w.add_instrument_zone(
+        i0,
+        s0,
+        [
+            soundfont_sf2.Generator.key_range(0u8, 127u8),
+            soundfont_sf2.Generator.vel_range(1u8, 127u8),
+            soundfont_sf2.Generator.i16(.Pan, -100i16),
+        ],
+        [soundfont_sf2.default_mod_cc1_to_vibrato()],
+    )?
+    let p0: u16 = w.add_preset("Preset0", 0u16, 0u16)?
+    w.add_preset_global_zone(
+        p0,
+        [soundfont_sf2.Generator.i16(.ReverbEffectsSend, 200i16)],
+        [soundfont_sf2.default_mod_cc10_to_pan()],
+    )?
+    w.add_preset_zone(p0, i0, [soundfont_sf2.Generator.key_range(0u8, 127u8)], [])?
+
+    let sf2: Vec<u8> = w.finish()?
+    let cs: u64 = zero_alloc_one_call(sf2.view_of())
+    assert cs != REJECTED
+    assert run_kernel(sf2.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

@@ -1,0 +1,618 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+const TAG_OPT: u64 = 0x11u64
+const TAG_INC: u64 = 0x12u64
+const TAG_TXN: u64 = 0x21u64
+const TAG_OPEN: u64 = 0x22u64
+const TAG_CLOSE: u64 = 0x23u64
+const TAG_COMMODITY: u64 = 0x24u64
+const TAG_BALANCE: u64 = 0x25u64
+const TAG_PAD: u64 = 0x26u64
+const TAG_PRICE: u64 = 0x27u64
+const TAG_EVENT: u64 = 0x28u64
+const TAG_POSTING: u64 = 0x30u64
+
+const SET_TAG: u64 = 0x54u64
+const SET_LINK: u64 = 0x4cu64
+const SET_CUR: u64 = 0x43u64
+const META_KEY_TAG: u64 = 0x6bu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_str(h0: u64, b: [u8]) -> u64 {
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_span_unescaped(
+    h0: u64,
+    data: [u8],
+    sp: beancount.Span,
+    mut scratch: [u8],
+) -> u64 fails { beancount.BeancountError } {
+    if !beancount.span_needs_unescape(data, sp) {
+        return fold_str(h0, sp.slice(data))
+    }
+    let n: u64 = beancount.unescape_string_into(data, sp, mut scratch)?
+    fold_str(h0, scratch[0u64..n])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_date(h0: u64, d: beancount.Date) -> u64 {
+    let h: u64 = mix(h0, d.year.to_u64())
+    h = mix(h, d.month.to_u64())
+    mix(h, d.day.to_u64())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_decimal(h0: u64, d: beancount.Decimal) -> u64 {
+    let n: beancount.Decimal = d.normalize()
+    let neg: u64 = if n.is_negative() { 1u64 } else { 0u64 }
+    let h: u64 = mix(h0, neg)
+    h = mix(h, n.scale().to_u64())
+    h = mix(h, n.mantissa_lo())
+    mix(h, n.mantissa_hi().to_u64())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_amount(h0: u64, d: beancount.Decimal, cur: [u8]) -> u64 {
+    fold_str(fold_decimal(h0, d), cur)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_set_item(tag_const: u64, b: [u8]) -> u64 {
+    let p: u64 = fold_str(mix(FNV_OFFSET, tag_const), b)
+    mix(p, p >> 32u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_meta_entry(
+    data: [u8],
+    key: beancount.Span,
+    val: beancount.MetaValueView,
+    mut scratch: [u8],
+) -> u64 fails { beancount.BeancountError } {
+    let kh: u64 = fold_str(mix(FNV_OFFSET, META_KEY_TAG), key.slice(data))
+    let vh: u64 = match val {
+        .StringVal { raw } => fold_span_unescaped(mix(FNV_OFFSET, 1u64), data, raw, mut scratch)?,
+        .NumberVal { value } => fold_decimal(mix(FNV_OFFSET, 2u64), value),
+        .CurrencyVal { symbol } => fold_str(mix(FNV_OFFSET, 3u64), symbol.slice(data)),
+        _ => fail beancount.BeancountError.InvalidMetadata { offset: key.start, line: 0u64 },
+    }
+    let p: u64 = mix(mix(FNV_OFFSET, kh), vh)
+    mix(p, p >> 32u64)
+}
+
+@inline
+priv fn span_in_buf(data: [u8], arr: [beancount.Span], len: u64, needle: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < len {
+        if beancount.bytes_eq(arr[i].slice(data), needle) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { beancount.BeancountError, std.Malformed } {
+    if data.is_empty() {
+        fail beancount.BeancountError.InvalidSyntax { offset: 0u64, line: 1u64 }
+    }
+    std.bytes.validate_utf8(data)?
+
+    // Fixed stack scratch buffers — 0 heap allocations across the entire ledger!
+    let scratch: [u8; 4096] = [0u8; 4096]
+    let tag_stack: [beancount.Span; 16] = [beancount.Span.EMPTY; 16]
+    let tag_stack_len: u64 = 0u64
+    let seen_tags: [beancount.Span; 32] = [beancount.Span.EMPTY; 32]
+    let seen_links: [beancount.Span; 16] = [beancount.Span.EMPTY; 16]
+    let seen_curs: [beancount.Span; 16] = [beancount.Span.EMPTY; 16]
+
+    let h_opts: u64 = FNV_OFFSET
+    let opt_count: u64 = 0u64
+    let h_incs: u64 = FNV_OFFSET
+    let inc_count: u64 = 0u64
+    let h_dirs: u64 = FNV_OFFSET
+    let dir_count: u64 = 0u64
+    let total_postings: u64 = 0u64
+    let total_metas: u64 = 0u64
+
+    // Active directive / transaction / posting streaming state
+    let has_active_dir: bool = false
+    let in_txn: bool = false
+    let dir_meta_flushed: bool = false
+    let d_mcnt: u64 = 0u64
+    let d_msum: u64 = 0u64
+    let d_mxor: u64 = 0u64
+
+    let in_posting: bool = false
+    let post_saw_cost: bool = false
+    let post_saw_price: bool = false
+    let p_mcnt: u64 = 0u64
+    let p_msum: u64 = 0u64
+    let p_mxor: u64 = 0u64
+    let txn_postings: u64 = 0u64
+
+    let it: beancount.BeancountStreamIter = beancount.BeancountStreamIter.new(data)
+    loop {
+        let .Some(ev) = it.next()? else { break }
+
+        // Check whether this event continues the current directive or begins a new top-level item
+        let continues_dir: bool = match ev {
+            .Posting { .. } | .PostingCost { .. } | .PostingPrice { .. } | .Metadata { .. } => true,
+            _ => false,
+        }
+
+        if !continues_dir && has_active_dir {
+            // Finalize active directive
+            if !dir_meta_flushed {
+                h_dirs = mix(mix(mix(h_dirs, d_mcnt), d_msum), d_mxor)
+                total_metas += d_mcnt
+                dir_meta_flushed = true
+            }
+            if in_txn {
+                if in_posting {
+                    if !post_saw_cost { h_dirs = mix(h_dirs, 0u64) }
+                    if !post_saw_price { h_dirs = mix(h_dirs, 0u64) }
+                    h_dirs = mix(mix(mix(h_dirs, p_mcnt), p_msum), p_mxor)
+                    total_metas += p_mcnt
+                    in_posting = false
+                }
+                h_dirs = mix(h_dirs, txn_postings)
+                in_txn = false
+            }
+            has_active_dir = false
+        }
+
+        match ev {
+            .OptionDir { name, value, .. } => {
+                h_opts = mix(h_opts, TAG_OPT)
+                h_opts = fold_span_unescaped(h_opts, data, name, mut scratch)?
+                h_opts = fold_span_unescaped(h_opts, data, value, mut scratch)?
+                opt_count += 1u64
+            },
+            .Include { path, .. } => {
+                h_incs = mix(h_incs, TAG_INC)
+                h_incs = fold_span_unescaped(h_incs, data, path, mut scratch)?
+                inc_count += 1u64
+            },
+            .Plugin { .. } => {},
+            .PushTag { tag, .. } => {
+                let tb: [u8] = tag.slice(data)
+                if !span_in_buf(data, tag_stack, tag_stack_len, tb) && tag_stack_len < 16u64 {
+                    tag_stack[tag_stack_len] = tag
+                    tag_stack_len += 1u64
+                }
+            },
+            .PopTag { tag, .. } => {
+                let tb: [u8] = tag.slice(data)
+                let idx: u64 = 0u64
+                while idx < tag_stack_len {
+                    if beancount.bytes_eq(tag_stack[idx].slice(data), tb) {
+                        let j: u64 = idx
+                        while j + 1u64 < tag_stack_len {
+                            tag_stack[j] = tag_stack[j + 1u64]
+                            j += 1u64
+                        }
+                        tag_stack_len -= 1u64
+                        break
+                    }
+                    idx += 1u64
+                }
+            },
+            .Transaction { date, has_flag, flag, has_payee, payee, has_narration, narration, tags_links, line } => {
+                dir_count += 1u64
+                has_active_dir = true
+                in_txn = true
+                dir_meta_flushed = false
+                d_mcnt = 0u64
+                d_msum = 0u64
+                d_mxor = 0u64
+                in_posting = false
+                txn_postings = 0u64
+
+                h_dirs = mix(h_dirs, TAG_TXN)
+                h_dirs = fold_date(h_dirs, date)
+                h_dirs = mix(h_dirs, if has_flag { flag.to_u64() } else { 0u64 })
+                if has_payee {
+                    h_dirs = fold_span_unescaped(mix(h_dirs, 1u64), data, payee, mut scratch)?
+                } else {
+                    h_dirs = mix(h_dirs, 0u64)
+                }
+                if has_narration {
+                    h_dirs = fold_span_unescaped(mix(h_dirs, 1u64), data, narration, mut scratch)?
+                } else {
+                    h_dirs = mix(h_dirs, 0u64)
+                }
+
+                // Commutative tag set (union of active tag_stack + inline tags, deduped)
+                let tcnt: u64 = 0u64
+                let tsum: u64 = 0u64
+                let txor: u64 = 0u64
+                let seen_t_len: u64 = 0u64
+                let si: u64 = 0u64
+                while si < tag_stack_len {
+                    let st: beancount.Span = tag_stack[si]
+                    let ih: u64 = hash_set_item(SET_TAG, st.slice(data))
+                    tsum = tsum + ih
+                    txor = txor ^ ih
+                    tcnt += 1u64
+                    if seen_t_len < 32u64 {
+                        seen_tags[seen_t_len] = st
+                        seen_t_len += 1u64
+                    }
+                    si += 1u64
+                }
+
+                let lcnt: u64 = 0u64
+                let lsum: u64 = 0u64
+                let lxor: u64 = 0u64
+                let seen_l_len: u64 = 0u64
+
+                let tlit: beancount.TagLinkIter = beancount.TagLinkIter.new(tags_links, line)
+                loop {
+                    let .Some(tl) = tlit.next(data)? else { break }
+                    match tl {
+                        .Tag { name } => {
+                            let nb: [u8] = name.slice(data)
+                            if !span_in_buf(data, seen_tags, seen_t_len, nb) {
+                                let ih: u64 = hash_set_item(SET_TAG, nb)
+                                tsum = tsum + ih
+                                txor = txor ^ ih
+                                tcnt += 1u64
+                                if seen_t_len < 32u64 {
+                                    seen_tags[seen_t_len] = name
+                                    seen_t_len += 1u64
+                                }
+                            }
+                        },
+                        .Link { name } => {
+                            let nb: [u8] = name.slice(data)
+                            if !span_in_buf(data, seen_links, seen_l_len, nb) {
+                                let ih: u64 = hash_set_item(SET_LINK, nb)
+                                lsum = lsum + ih
+                                lxor = lxor ^ ih
+                                lcnt += 1u64
+                                if seen_l_len < 16u64 {
+                                    seen_links[seen_l_len] = name
+                                    seen_l_len += 1u64
+                                }
+                            }
+                        },
+                    }
+                }
+                h_dirs = mix(mix(mix(h_dirs, tcnt), tsum), txor)
+                h_dirs = mix(mix(mix(h_dirs, lcnt), lsum), lxor)
+            },
+            .Posting { has_flag, flag, account, has_amount, amount, currency, .. } => {
+                if !dir_meta_flushed {
+                    h_dirs = mix(mix(mix(h_dirs, d_mcnt), d_msum), d_mxor)
+                    total_metas += d_mcnt
+                    dir_meta_flushed = true
+                }
+                if in_posting {
+                    if !post_saw_cost { h_dirs = mix(h_dirs, 0u64) }
+                    if !post_saw_price { h_dirs = mix(h_dirs, 0u64) }
+                    h_dirs = mix(mix(mix(h_dirs, p_mcnt), p_msum), p_mxor)
+                    total_metas += p_mcnt
+                }
+                in_posting = true
+                post_saw_cost = false
+                post_saw_price = false
+                p_mcnt = 0u64
+                p_msum = 0u64
+                p_mxor = 0u64
+                txn_postings += 1u64
+                total_postings += 1u64
+
+                h_dirs = mix(h_dirs, TAG_POSTING)
+                h_dirs = mix(h_dirs, if has_flag { flag.to_u64() } else { 0u64 })
+                h_dirs = fold_str(h_dirs, account.slice(data))
+                if has_amount {
+                    h_dirs = mix(h_dirs, 1u64)
+                    h_dirs = fold_amount(h_dirs, amount, currency.slice(data))
+                } else {
+                    h_dirs = mix(h_dirs, 0u64)
+                }
+            },
+            .PostingCost { has_amount, amount, currency, has_date, date, .. } => {
+                post_saw_cost = true
+                h_dirs = mix(h_dirs, 1u64)
+                if has_amount {
+                    h_dirs = mix(h_dirs, 1u64)
+                    h_dirs = fold_amount(h_dirs, amount, currency.slice(data))
+                } else {
+                    h_dirs = mix(h_dirs, 0u64)
+                }
+                if has_date {
+                    h_dirs = mix(h_dirs, 1u64)
+                    h_dirs = fold_date(h_dirs, date)
+                } else {
+                    h_dirs = mix(h_dirs, 0u64)
+                }
+            },
+            .PostingPrice { kind, amount, currency, .. } => {
+                if !post_saw_cost {
+                    h_dirs = mix(h_dirs, 0u64)
+                    post_saw_cost = true
+                }
+                post_saw_price = true
+                h_dirs = mix(h_dirs, 1u64)
+                h_dirs = mix(h_dirs, match kind { .Unit => 1u64, .Total => 2u64 })
+                h_dirs = fold_amount(h_dirs, amount, currency.slice(data))
+            },
+            .Metadata { key, value, is_posting, .. } => {
+                let eh: u64 = hash_meta_entry(data, key, value, mut scratch)?
+                if is_posting {
+                    p_msum = p_msum + eh
+                    p_mxor = p_mxor ^ eh
+                    p_mcnt += 1u64
+                } else {
+                    d_msum = d_msum + eh
+                    d_mxor = d_mxor ^ eh
+                    d_mcnt += 1u64
+                }
+            },
+            .Open { date, account, currencies, has_booking, booking, line } => {
+                dir_count += 1u64
+                has_active_dir = true
+                in_txn = false
+                dir_meta_flushed = false
+                d_mcnt = 0u64
+                d_msum = 0u64
+                d_mxor = 0u64
+
+                h_dirs = mix(h_dirs, TAG_OPEN)
+                h_dirs = fold_date(h_dirs, date)
+                h_dirs = fold_str(h_dirs, account.slice(data))
+
+                let ccnt: u64 = 0u64
+                let csum: u64 = 0u64
+                let cxor: u64 = 0u64
+                let seen_c_len: u64 = 0u64
+                let cit: beancount.CurrencyListIter = beancount.CurrencyListIter.new(currencies, line)
+                loop {
+                    let .Some(csp) = cit.next(data)? else { break }
+                    let cb: [u8] = csp.slice(data)
+                    if !span_in_buf(data, seen_curs, seen_c_len, cb) {
+                        let ih: u64 = hash_set_item(SET_CUR, cb)
+                        csum = csum + ih
+                        cxor = cxor ^ ih
+                        ccnt += 1u64
+                        if seen_c_len < 16u64 {
+                            seen_curs[seen_c_len] = csp
+                            seen_c_len += 1u64
+                        }
+                    }
+                }
+                h_dirs = mix(mix(mix(h_dirs, ccnt), csum), cxor)
+                if has_booking {
+                    h_dirs = fold_span_unescaped(mix(h_dirs, 1u64), data, booking, mut scratch)?
+                } else {
+                    h_dirs = mix(h_dirs, 0u64)
+                }
+            },
+            .Close { date, account, .. } => {
+                dir_count += 1u64
+                has_active_dir = true
+                in_txn = false
+                dir_meta_flushed = false
+                d_mcnt = 0u64
+                d_msum = 0u64
+                d_mxor = 0u64
+
+                h_dirs = mix(h_dirs, TAG_CLOSE)
+                h_dirs = fold_date(h_dirs, date)
+                h_dirs = fold_str(h_dirs, account.slice(data))
+            },
+            .Commodity { date, currency, .. } => {
+                dir_count += 1u64
+                has_active_dir = true
+                in_txn = false
+                dir_meta_flushed = false
+                d_mcnt = 0u64
+                d_msum = 0u64
+                d_mxor = 0u64
+
+                h_dirs = mix(h_dirs, TAG_COMMODITY)
+                h_dirs = fold_date(h_dirs, date)
+                h_dirs = fold_str(h_dirs, currency.slice(data))
+            },
+            .Balance { date, account, amount, currency, has_tolerance, tolerance, .. } => {
+                dir_count += 1u64
+                has_active_dir = true
+                in_txn = false
+                dir_meta_flushed = false
+                d_mcnt = 0u64
+                d_msum = 0u64
+                d_mxor = 0u64
+
+                h_dirs = mix(h_dirs, TAG_BALANCE)
+                h_dirs = fold_date(h_dirs, date)
+                h_dirs = fold_str(h_dirs, account.slice(data))
+                h_dirs = fold_amount(h_dirs, amount, currency.slice(data))
+                if has_tolerance {
+                    h_dirs = fold_decimal(mix(h_dirs, 1u64), tolerance)
+                } else {
+                    h_dirs = mix(h_dirs, 0u64)
+                }
+            },
+            .Pad { date, account, source_account, .. } => {
+                dir_count += 1u64
+                has_active_dir = true
+                in_txn = false
+                dir_meta_flushed = false
+                d_mcnt = 0u64
+                d_msum = 0u64
+                d_mxor = 0u64
+
+                h_dirs = mix(h_dirs, TAG_PAD)
+                h_dirs = fold_date(h_dirs, date)
+                h_dirs = fold_str(h_dirs, account.slice(data))
+                h_dirs = fold_str(h_dirs, source_account.slice(data))
+            },
+            .Price { date, currency, amount, amount_currency, .. } => {
+                dir_count += 1u64
+                has_active_dir = true
+                in_txn = false
+                dir_meta_flushed = false
+                d_mcnt = 0u64
+                d_msum = 0u64
+                d_mxor = 0u64
+
+                h_dirs = mix(h_dirs, TAG_PRICE)
+                h_dirs = fold_date(h_dirs, date)
+                h_dirs = fold_str(h_dirs, currency.slice(data))
+                h_dirs = fold_amount(h_dirs, amount, amount_currency.slice(data))
+            },
+            .Event { date, name, value, .. } => {
+                dir_count += 1u64
+                has_active_dir = true
+                in_txn = false
+                dir_meta_flushed = false
+                d_mcnt = 0u64
+                d_msum = 0u64
+                d_mxor = 0u64
+
+                h_dirs = mix(h_dirs, TAG_EVENT)
+                h_dirs = fold_date(h_dirs, date)
+                h_dirs = fold_span_unescaped(h_dirs, data, name, mut scratch)?
+                h_dirs = fold_span_unescaped(h_dirs, data, value, mut scratch)?
+            },
+            _ => fail beancount.BeancountError.InvalidDirective { offset: 0u64, line: 0u64 },
+        }
+    }
+
+    // Flush final active directive at EOF
+    if has_active_dir {
+        if !dir_meta_flushed {
+            h_dirs = mix(mix(mix(h_dirs, d_mcnt), d_msum), d_mxor)
+            total_metas += d_mcnt
+        }
+        if in_txn {
+            if in_posting {
+                if !post_saw_cost { h_dirs = mix(h_dirs, 0u64) }
+                if !post_saw_price { h_dirs = mix(h_dirs, 0u64) }
+                h_dirs = mix(mix(mix(h_dirs, p_mcnt), p_msum), p_mxor)
+                total_metas += p_mcnt
+            }
+            h_dirs = mix(h_dirs, txn_postings)
+        }
+    }
+
+    if dir_count == 0u64 {
+        fail beancount.BeancountError.InvalidSyntax { offset: 0u64, line: 1u64 }
+    }
+
+    let h: u64 = mix(FNV_OFFSET, h_opts)
+    h = mix(h, opt_count)
+    h = mix(h, h_incs)
+    h = mix(h, inc_count)
+    h = mix(h, h_dirs)
+    h = mix(h, dir_count)
+    h = mix(h, total_postings)
+    h = mix(h, total_metas)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        beancount.BeancountError.InvalidUtf8 { .. }
+        | beancount.BeancountError.InvalidDate { .. }
+        | beancount.BeancountError.InvalidDecimal { .. }
+        | beancount.BeancountError.DivisionByZero { .. }
+        | beancount.BeancountError.DecimalOverflow { .. }
+        | beancount.BeancountError.InvalidAccount { .. }
+        | beancount.BeancountError.InvalidCurrency { .. }
+        | beancount.BeancountError.UnterminatedString { .. }
+        | beancount.BeancountError.InvalidEscape { .. }
+        | beancount.BeancountError.InvalidSyntax { .. }
+        | beancount.BeancountError.InvalidDirective { .. }
+        | beancount.BeancountError.InvalidCost { .. }
+        | beancount.BeancountError.InvalidPrice { .. }
+        | beancount.BeancountError.InvalidMetadata { .. }
+        | beancount.BeancountError.NestingTooDeep { .. }
+        | beancount.BeancountError.BufferTooSmall { .. }
+        | std.Malformed { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+pub fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_beancount" {
+    let sample: str = """
+option "title" "Smoke"
+include "sub.beancount"
+plugin "beancount.plugins.auto_accounts"
+pushtag #q1
+2026-01-01 commodity USD
+  name: "US Dollar"
+2026-01-01 open Assets:Bank:Checking USD, BRL "STRICT"
+2026-01-01 pad Assets:Bank:Checking Equity:Open
+2026-01-02 balance Assets:Bank:Checking  1,000.00 ~ 0.01 USD
+2026-01-05 * "Broker" "Buy ETF" #inv ^ord-1
+  batch: 42
+  Assets:Broker  10 VTI {100.00 USD, 2026-01-05} @ 102.50 USD
+    lot: "a"
+  Assets:Bank:Checking  -(500 + 500) USD
+2026-01-10 price VTI  104.25 USD
+2026-01-15 event "location" "Sao Paulo"
+2026-12-31 close Assets:Broker
+poptag #q1
+"""
+    let cs: u64 = zero_alloc_one_call(sample)
+    assert cs != REJECTED
+    assert run_kernel(sample, 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

@@ -205,3 +205,9 @@ repo	exit_code	elapsed_s	summary
 204-swf-flash	0	0.92	ok listed=0 picked=32 executed=32 passed=32 failed=0 skipped=0 refused=0 
 205-gpt-mbr	0	0.70	ok listed=0 picked=30 executed=30 passed=30 failed=0 skipped=0 refused=0
 206-ntp-wire	0	1.13	ok listed=0 picked=31 executed=31 passed=31 failed=0 skipped=0 refused=0
+207-aseprite	0	1.10	ok listed=0 picked=33 executed=33 passed=33 failed=0 skipped=0 refused=0
+208-matlab-mat	0	1.13	ok listed=0 picked=30 executed=30 passed=30 failed=0 skipped=0 refused=0
+209-soundfont-sf2	0	1.10	ok listed=0 picked=31 executed=31 passed=31 failed=0 skipped=0 refused=0 
+210-beancount	0	1.06	ok listed=0 picked=31 executed=31 passed=31 failed=0 skipped=0 refused=0
+211-android-dex	0	1.05	ok listed=0 picked=33 executed=33 passed=33 failed=0 skipped=0 refused=0
+212-xdr-rpc	0	0.94	ok listed=0 picked=30 executed=30 passed=30 failed=0 skipped=0 refused=0

@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Aseprite binary sprite/animation parser & compositor (alpine-alpaca/asefile, MIT).
+# Pure Rust (`flate2` default `rust_backend`/`miniz_oxide`, `image` default-features=false,
+# `byteorder`, `bitflags`, `log`, `nohash`) — compiles freestanding on wasm32-unknown-unknown
+# with 0 host imports when reading from `std::io::Cursor<&[u8]>`.
+asefile = { version = "0.3.8", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

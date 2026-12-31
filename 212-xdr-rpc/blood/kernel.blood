@@ -1,0 +1,370 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_len_bytes(h0: u64, b: [u8]) -> u64 {
+    let n: u64 = b.len()
+    let h: u64 = mix(h0, n)
+    let i: u64 = 0u64
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_fattr3(h0: u64, f: xdr_rpc.Fattr3) -> u64 {
+    let h: u64 = mix(h0, f.ftype.to_u32().to_u64())
+    h = mix(h, f.mode.to_u64())
+    h = mix(h, f.nlink.to_u64())
+    h = mix(h, f.uid.to_u64())
+    h = mix(h, f.gid.to_u64())
+    h = mix(h, f.size)
+    h = mix(h, f.used)
+    h = mix(h, f.rdev.specdata1.to_u64())
+    h = mix(h, f.rdev.specdata2.to_u64())
+    h = mix(h, f.fsid)
+    h = mix(h, f.fileid)
+    h = mix(h, f.atime.seconds.to_u64())
+    h = mix(h, f.atime.nseconds.to_u64())
+    h = mix(h, f.mtime.seconds.to_u64())
+    h = mix(h, f.mtime.nseconds.to_u64())
+    h = mix(h, f.ctime.seconds.to_u64())
+    mix(h, f.ctime.nseconds.to_u64())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_post_op_attr(h0: u64, p: xdr_rpc.PostOpAttr) -> u64 {
+    match p {
+        .None => mix(h0, 0u64),
+        .Some(f) => fold_fattr3(mix(h0, 1u64), f),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_time_how(h0: u64, t: xdr_rpc.TimeHow) -> u64 {
+    match t {
+        .DontChange => mix(h0, 0u64),
+        .SetToServerTime => mix(h0, 1u64),
+        .SetToClientTime(ts) => {
+            let h: u64 = mix(h0, 2u64)
+            h = mix(h, ts.seconds.to_u64())
+            mix(h, ts.nseconds.to_u64())
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_sattr3(h0: u64, s: xdr_rpc.Sattr3) -> u64 {
+    let h: u64 = match s.mode {
+        .None => mix(h0, 0u64),
+        .Some(v) => mix(mix(h0, 1u64), v.to_u64()),
+    }
+    h = match s.uid {
+        .None => mix(h, 0u64),
+        .Some(v) => mix(mix(h, 1u64), v.to_u64()),
+    }
+    h = match s.gid {
+        .None => mix(h, 0u64),
+        .Some(v) => mix(mix(h, 1u64), v.to_u64()),
+    }
+    h = match s.size {
+        .None => mix(h, 0u64),
+        .Some(v) => mix(mix(h, 1u64), v),
+    }
+    h = fold_time_how(h, s.atime)
+    fold_time_how(h, s.mtime)
+}
+
+@overflow(wrap)
+priv fn fold_rpc_msg(h0: u64, raw: [u8]) -> (u64, bool) fails { xdr_rpc.XdrError } {
+    let msg: xdr_rpc.RpcMsg = xdr_rpc.parse_rpc_msg(raw)?
+    let h: u64 = mix(h0, msg.xid.to_u64())
+
+    match msg.body {
+        .Call(c) => {
+            h = mix(h, xdr_rpc.MSG_CALL.to_u64())
+            h = mix(h, c.rpcvers.to_u64())
+            h = mix(h, c.prog.to_u64())
+            h = mix(h, c.vers.to_u64())
+            h = mix(h, c.proc_num.to_u64())
+
+            h = mix(h, c.cred.flavor.to_u32().to_u64())
+            if c.cred.flavor == .AuthSys {
+                let auth: xdr_rpc.AuthSysView = c.cred.as_auth_sys()?
+                h = mix(h, auth.stamp.to_u64())
+                h = fold_len_bytes(h, auth.machinename)
+                h = mix(h, auth.uid.to_u64())
+                h = mix(h, auth.gid.to_u64())
+                let gcnt: u64 = auth.gid_count.to_u64()
+                h = mix(h, gcnt)
+                let gi: u64 = 0u64
+                while gi < gcnt {
+                    h = mix(h, auth.gids[gi].to_u64())
+                    gi += 1u64
+                }
+            } else {
+                h = fold_len_bytes(h, c.cred.body)
+            }
+
+            h = mix(h, c.verf.flavor.to_u32().to_u64())
+            h = fold_len_bytes(h, c.verf.body)
+
+            let ar: xdr_rpc.XdrReader = xdr_rpc.XdrReader.new(c.args)
+            if c.proc_num == 3u32 {
+                let fh: xdr_rpc.NfsFh3View = xdr_rpc.NfsFh3View.decode(mut ar)?
+                h = fold_len_bytes(h, fh.data)
+                let (ns, ne): (u64, u64) = ar.read_string_span(255u32)?
+                h = fold_len_bytes(h, ar.slice(ns, ne))
+                let (cs, ce): (u64, u64) = ar.read_fixed_opaque_span(8u64)?
+                h = fold_len_bytes(h, ar.slice(cs, ce))
+                h = mix(h, ar.read_u64()?)
+                h = mix(h, std.f64.to_bits(ar.read_f64()?))
+                h = mix(h, if ar.read_bool()? { 1u64 } else { 0u64 })
+                ar.expect_eof()?
+            } else if c.proc_num == 2u32 {
+                let fh: xdr_rpc.NfsFh3View = xdr_rpc.NfsFh3View.decode(mut ar)?
+                h = fold_len_bytes(h, fh.data)
+                let sa: xdr_rpc.Sattr3 = xdr_rpc.Sattr3.decode(mut ar)?
+                h = fold_sattr3(h, sa)
+                h = mix(h, std.f32.to_bits(ar.read_f32()?).to_u64())
+                let tcnt: u32 = ar.read_array_len(16u32)?
+                h = mix(h, tcnt.to_u64())
+                let ti: u32 = 0u32
+                while ti < tcnt {
+                    let (ts, te): (u64, u64) = ar.read_string_span(64u32)?
+                    h = fold_len_bytes(h, ar.slice(ts, te))
+                    ti += 1u32
+                }
+                ar.expect_eof()?
+            } else {
+                fail xdr_rpc.XdrError.InvalidUnionCase { raw: c.proc_num.to_i32() }
+            }
+            (h, true)
+        }
+        .Reply(rep) => {
+            h = mix(h, xdr_rpc.MSG_REPLY.to_u64())
+            match rep {
+                .MsgAccepted(a) => {
+                    h = mix(h, xdr_rpc.REPLY_MSG_ACCEPTED.to_u64())
+                    h = mix(h, a.verf.flavor.to_u32().to_u64())
+                    h = fold_len_bytes(h, a.verf.body)
+                    h = mix(h, a.stat.code().to_u64())
+                    match a.stat {
+                        .Success { results } => {
+                            let rr: xdr_rpc.XdrReader = xdr_rpc.XdrReader.new(results)
+                            let kind: u32 = rr.read_u32()?
+                            h = mix(h, kind.to_u64())
+                            if kind == 0u32 {
+                                let poa: xdr_rpc.PostOpAttr = xdr_rpc.PostOpAttr.decode(mut rr)?
+                                h = fold_post_op_attr(h, poa)
+                                let (cs, ce): (u64, u64) = rr.read_fixed_opaque_span(8u64)?
+                                h = fold_len_bytes(h, rr.slice(cs, ce))
+                                let ecnt: u32 = rr.read_array_len(16u32)?
+                                h = mix(h, ecnt.to_u64())
+                                let ei: u32 = 0u32
+                                while ei < ecnt {
+                                    h = mix(h, rr.read_u64()?)
+                                    let (ns, ne): (u64, u64) = rr.read_string_span(255u32)?
+                                    h = fold_len_bytes(h, rr.slice(ns, ne))
+                                    h = mix(h, rr.read_u64()?)
+                                    let ea: xdr_rpc.PostOpAttr = xdr_rpc.PostOpAttr.decode(mut rr)?
+                                    h = fold_post_op_attr(h, ea)
+                                    ei += 1u32
+                                }
+                                h = mix(h, if rr.read_bool()? { 1u64 } else { 0u64 })
+                                rr.expect_eof()?
+                            } else if kind == 1u32 {
+                                let rcnt: u32 = rr.read_array_len(16u32)?
+                                h = mix(h, rcnt.to_u64())
+                                let ri: u32 = 0u32
+                                while ri < rcnt {
+                                    let prog: u32 = rr.read_u32()?
+                                    let vers: u32 = rr.read_u32()?
+                                    let (ns, ne): (u64, u64) = rr.read_string_span(64u32)?
+                                    let (as_, ae): (u64, u64) = rr.read_string_span(128u32)?
+                                    let (os, oe): (u64, u64) = rr.read_string_span(64u32)?
+                                    h = mix(h, prog.to_u64())
+                                    h = mix(h, vers.to_u64())
+                                    h = fold_len_bytes(h, rr.slice(ns, ne))
+                                    h = fold_len_bytes(h, rr.slice(as_, ae))
+                                    h = fold_len_bytes(h, rr.slice(os, oe))
+                                    ri += 1u32
+                                }
+                                h = mix(h, std.f64.to_bits(rr.read_f64()?))
+                                rr.expect_eof()?
+                            } else {
+                                fail xdr_rpc.XdrError.InvalidUnionCase { raw: kind.to_i32() }
+                            }
+                        }
+                        .ProgMismatch { low, high } => {
+                            h = mix(h, low.to_u64())
+                            h = mix(h, high.to_u64())
+                        }
+                        .ProgUnavail | .ProcUnavail | .GarbageArgs | .SystemErr => ()
+                    }
+                }
+                .MsgDenied(rej) => {
+                    h = mix(h, xdr_rpc.REPLY_MSG_DENIED.to_u64())
+                    h = mix(h, rej.code().to_u64())
+                    match rej {
+                        .RpcMismatch { low, high } => {
+                            h = mix(h, low.to_u64())
+                            h = mix(h, high.to_u64())
+                        }
+                        .AuthError(st) => {
+                            h = mix(h, st.to_u32().to_u64())
+                        }
+                    }
+                }
+            }
+            (h, false)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { xdr_rpc.XdrError } {
+    let it: xdr_rpc.RpcMsgIter = xdr_rpc.RpcMsgIter.new(data)
+    let scratch: [u8; 2048] = [0u8; 2048]
+    let h: u64 = FNV_OFFSET
+    let msg_count: u64 = 0u64
+    let call_count: u64 = 0u64
+    let reply_count: u64 = 0u64
+
+    loop {
+        let .Some(span) = it.next_span()? else { break }
+        let (h_next, is_call): (u64, bool) = match span {
+            .Single(raw) => fold_rpc_msg(h, raw)?,
+            .Multi { .. } => {
+                let n: u64 = span.reassemble_into(mut scratch)?
+                fold_rpc_msg(h, scratch[0u64..n])?
+            }
+        }
+        h = h_next
+        msg_count += 1u64
+        if is_call {
+            call_count += 1u64
+        } else {
+            reply_count += 1u64
+        }
+    }
+
+    if msg_count == 0u64 {
+        fail xdr_rpc.XdrError.Truncated { needed: 4u64, available: 0u64 }
+    }
+    h = mix(h, msg_count)
+    h = mix(h, call_count)
+    h = mix(h, reply_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        xdr_rpc.XdrError.Truncated { .. }
+        | xdr_rpc.XdrError.BufferTooSmall { .. }
+        | xdr_rpc.XdrError.InvalidBool { .. }
+        | xdr_rpc.XdrError.NonZeroPadding { .. }
+        | xdr_rpc.XdrError.InvalidUtf8 { .. }
+        | xdr_rpc.XdrError.NonAsciiString { .. }
+        | xdr_rpc.XdrError.LengthExceedsLimit { .. }
+        | xdr_rpc.XdrError.DepthLimitExceeded { .. }
+        | xdr_rpc.XdrError.InvalidEnum { .. }
+        | xdr_rpc.XdrError.InvalidUnionCase { .. }
+        | xdr_rpc.XdrError.UnterminatedRecord
+        | xdr_rpc.XdrError.RecordTooLarge { .. }
+        | xdr_rpc.XdrError.FragmentTooLarge { .. }
+        | xdr_rpc.XdrError.InvalidFragmentLength { .. }
+        | xdr_rpc.XdrError.MultiFragmentRecord { .. }
+        | xdr_rpc.XdrError.UnsupportedRpcVersion { .. }
+        | xdr_rpc.XdrError.InvalidMsgType { .. }
+        | xdr_rpc.XdrError.InvalidReplyStat { .. }
+        | xdr_rpc.XdrError.InvalidAcceptStat { .. }
+        | xdr_rpc.XdrError.InvalidRejectStat { .. }
+        | xdr_rpc.XdrError.InvalidAuthStat { .. }
+        | xdr_rpc.XdrError.AuthBodyTooLarge { .. }
+        | xdr_rpc.XdrError.InvalidAuthSys
+        | xdr_rpc.XdrError.TrailingBytes { .. }
+        | xdr_rpc.XdrError.InvalidWriterState
+        | xdr_rpc.XdrError.IntegerOverflow => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_xdr_rpc" {
+    let stream_buf: [u8; 512] = [0u8; 512]
+    let args_buf: [u8; 128] = [0u8; 128]
+    let aw: xdr_rpc.SliceXdrWriter = xdr_rpc.SliceXdrWriter.new()
+    xdr_rpc.NfsFh3View { data: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8] }.encode_slice(mut aw, mut args_buf)?
+    aw.write_string(mut args_buf, "manifest.json", 255u32)?
+    aw.write_fixed_opaque(mut args_buf, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])?
+    aw.write_u64(mut args_buf, 1_767_168_000_000_000_000u64)?
+    aw.write_f64(mut args_buf, 1.25f64)?
+    aw.write_bool(mut args_buf, true)?
+    let args_len: u64 = aw.position()
+
+    let sw: xdr_rpc.SliceRpcWriter = xdr_rpc.SliceRpcWriter.new()
+    let auth: xdr_rpc.AuthSysView = xdr_rpc.AuthSysView.new(
+        0x1000_0001u32,
+        [110u8, 102u8, 115u8, 45u8, 48u8, 49u8],
+        1000u32,
+        100u32,
+        [10u32, 27u32],
+    )?
+    let _ = sw.write_call_auth_sys_record(
+        mut stream_buf,
+        0x1000_0001u32,
+        xdr_rpc.PROG_NFS,
+        xdr_rpc.NFS_V3,
+        3u32,
+        auth,
+        xdr_rpc.OpaqueAuthView.none(),
+        args_buf[0u64..args_len],
+    )?
+    let _ = sw.write_msg_record(mut stream_buf, xdr_rpc.RpcMsg {
+        xid: 0x1000_0002u32,
+        body: .Reply(.MsgDenied(.AuthError(.RejectedCred))),
+    })?
+
+    let stream: [u8] = stream_buf[0u64..sw.position()]
+    let cs: u64 = zero_alloc_one_call(stream)
+    assert cs != REJECTED
+    assert run_kernel(stream, 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

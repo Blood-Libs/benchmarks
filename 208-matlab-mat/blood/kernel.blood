@@ -1,0 +1,270 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_numeric_slice(
+    h0: u64,
+    mx_class: matlab_mat.MxClass,
+    v: matlab_mat.NumericSliceView,
+) -> u64 fails { matlab_mat.MatError } {
+    let h: u64 = h0
+    match mx_class {
+        .Double => {
+            if v.storage_type == .Double && v.endianness == .Little {
+                let raw: [u8] = v.raw_bytes()
+                let n: u64 = v.elem_count
+                let i: u64 = 0u64
+                while i < n {
+                    h = (h ^ std.bytes.load_u64_le(raw, i * 8u64)) * FNV_PRIME
+                    i += 1u64
+                }
+            } else {
+                let it: matlab_mat.NumF64Iter = v.iter_f64()?
+                loop {
+                    let .Some(x) = it.next() else { break }
+                    h = (h ^ x.to_bits()) * FNV_PRIME
+                }
+            }
+        }
+        .Single => {
+            if v.storage_type == .Single && v.endianness == .Little {
+                let raw: [u8] = v.raw_bytes()
+                let n: u64 = v.elem_count
+                let i: u64 = 0u64
+                while i < n {
+                    h = (h ^ std.bytes.load_u32_le(raw, i * 4u64).to_u64()) * FNV_PRIME
+                    i += 1u64
+                }
+            } else {
+                let it: matlab_mat.NumF32Iter = v.iter_f32()?
+                loop {
+                    let .Some(x) = it.next() else { break }
+                    h = (h ^ x.to_bits().to_u64()) * FNV_PRIME
+                }
+            }
+        }
+        .Int8 => {
+            let it: matlab_mat.NumI8Iter = v.iter_i8()?
+            loop {
+                let .Some(x) = it.next() else { break }
+                h = (h ^ x.to_u8().to_u64()) * FNV_PRIME
+            }
+        }
+        .UInt8 => {
+            let raw: [u8] = v.raw_bytes()
+            let n: u64 = raw.len()
+            let i: u64 = 0u64
+            while i < n {
+                h = (h ^ raw[i].to_u64()) * FNV_PRIME
+                i += 1u64
+            }
+        }
+        .Int16 => {
+            if v.storage_type == .Int16 && v.endianness == .Little {
+                let raw: [u8] = v.raw_bytes()
+                let n: u64 = v.elem_count
+                let i: u64 = 0u64
+                while i < n {
+                    h = (h ^ std.bytes.load_u16_le(raw, i * 2u64).to_u64()) * FNV_PRIME
+                    i += 1u64
+                }
+            } else {
+                let it: matlab_mat.NumI16Iter = v.iter_i16()?
+                loop {
+                    let .Some(x) = it.next() else { break }
+                    h = (h ^ x.to_u16().to_u64()) * FNV_PRIME
+                }
+            }
+        }
+        .UInt16 => {
+            if v.storage_type == .UInt16 && v.endianness == .Little {
+                let raw: [u8] = v.raw_bytes()
+                let n: u64 = v.elem_count
+                let i: u64 = 0u64
+                while i < n {
+                    h = (h ^ std.bytes.load_u16_le(raw, i * 2u64).to_u64()) * FNV_PRIME
+                    i += 1u64
+                }
+            } else {
+                let it: matlab_mat.NumU16Iter = v.iter_u16()?
+                loop {
+                    let .Some(x) = it.next() else { break }
+                    h = (h ^ x.to_u64()) * FNV_PRIME
+                }
+            }
+        }
+        .Int32 => {
+            let it: matlab_mat.NumI32Iter = v.iter_i32()?
+            loop {
+                let .Some(x) = it.next() else { break }
+                h = (h ^ x.to_u32().to_u64()) * FNV_PRIME
+            }
+        }
+        .UInt32 => {
+            if v.storage_type == .UInt32 && v.endianness == .Little {
+                let raw: [u8] = v.raw_bytes()
+                let n: u64 = v.elem_count
+                let i: u64 = 0u64
+                while i < n {
+                    h = (h ^ std.bytes.load_u32_le(raw, i * 4u64).to_u64()) * FNV_PRIME
+                    i += 1u64
+                }
+            } else {
+                let it: matlab_mat.NumU32Iter = v.iter_u32()?
+                loop {
+                    let .Some(x) = it.next() else { break }
+                    h = (h ^ x.to_u64()) * FNV_PRIME
+                }
+            }
+        }
+        .Int64 => {
+            if v.storage_type == .Int64 && v.endianness == .Little {
+                let raw: [u8] = v.raw_bytes()
+                let n: u64 = v.elem_count
+                let i: u64 = 0u64
+                while i < n {
+                    h = (h ^ std.bytes.load_u64_le(raw, i * 8u64)) * FNV_PRIME
+                    i += 1u64
+                }
+            } else {
+                let it: matlab_mat.NumI64Iter = v.iter_i64()?
+                loop {
+                    let .Some(x) = it.next() else { break }
+                    h = (h ^ x.to_u64()) * FNV_PRIME
+                }
+            }
+        }
+        .UInt64 => {
+            if v.storage_type == .UInt64 && v.endianness == .Little {
+                let raw: [u8] = v.raw_bytes()
+                let n: u64 = v.elem_count
+                let i: u64 = 0u64
+                while i < n {
+                    h = (h ^ std.bytes.load_u64_le(raw, i * 8u64)) * FNV_PRIME
+                    i += 1u64
+                }
+            } else {
+                let it: matlab_mat.NumU64Iter = v.iter_u64()?
+                loop {
+                    let .Some(x) = it.next() else { break }
+                    h = (h ^ x) * FNV_PRIME
+                }
+            }
+        }
+        _ => fail matlab_mat.MatError.ClassMismatch { expected: .Double, actual: mx_class },
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { matlab_mat.MatError } {
+    let fv: matlab_mat.MatFileView = matlab_mat.MatFileView.parse(data)?
+    let h: u64 = FNV_OFFSET
+    let arr_count: u64 = 0u64
+
+    let mit: matlab_mat.MatMatrixIter = fv.matrices()
+    loop {
+        let .Some(mv) = mit.next()? else { break }
+        if mv.is_empty || !mv.mx_class().is_numeric() {
+            continue
+        }
+        arr_count += 1u64
+        h = mix(h, mv.name.len())
+        h = fold_bytes(h, mv.name)
+        h = mix(h, mv.ndims.to_u64())
+        let dit: matlab_mat.DimIter = mv.dims()
+        loop {
+            let .Some(d) = dit.next() else { break }
+            h = mix(h, d.to_u64())
+        }
+        let cls: matlab_mat.MxClass = mv.mx_class()
+        h = mix(h, cls.to_raw().to_u64())
+        h = mix(h, if mv.is_complex() { 1u64 } else { 0u64 })
+        h = mix(h, mv.total_elems)
+
+        let rv: matlab_mat.NumericSliceView = mv.real_view()?
+        h = fold_numeric_slice(h, cls, rv)?
+        if mv.imag_view()? is .Some(iv) {
+            h = fold_numeric_slice(h, cls, iv)?
+        }
+    }
+
+    if arr_count == 0u64 {
+        fail matlab_mat.MatError.EmptyMatrix
+    }
+    h = mix(h, arr_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let r: Result<u64, matlab_mat.MatError> = try { one_call_inner(data)? }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+pub fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_matlab_mat" {
+    let w: matlab_mat.MatWriter = matlab_mat.MatWriter.new()
+    w.write_f64("A", [2i32, 2i32], [1.0f64, -2.5f64, 3.25f64, 4.0f64])?
+    w.write_f64_complex("psi", [1i32, 2i32], [0.5f64, -1.5f64], [2.0f64, -3.0f64])?
+    w.write_f32_complex("fft", [1i32, 2i32], [1.25f32, -0.5f32], [0.25f32, 2.5f32])?
+    w.write_f64_as_i16("dem", [1i32, 3i32], [-10i16, 0i16, 20i16])?
+    w.write_f64_as_u8("lut", [1i32, 4i32], [1u8, 2u8, 3u8, 4u8])?
+    w.write_u32("ids", [1i32, 2i32], [100u32, 200u32])?
+    w.write_u16("adc", [1i32, 2i32], [10u16, 65000u16])?
+    w.write_i16("imu", [1i32, 2i32], [-500i16, 500i16])?
+    w.write_u8("msk", [2i32, 2i32], [0u8, 1u8, 255u8, 128u8])?
+    w.write_i8("tag4", [1i32, 4i32], [-128i8, -1i8, 0i8, 127i8])?
+    w.write_i64("ts", [1i32, 2i32], [-1000i64, 1000i64])?
+    let raw: Vec<u8> = w.finish()
+
+    let cs: u64 = zero_alloc_one_call(raw.view_of())
+    assert cs != REJECTED
+    assert run_kernel(raw.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}
