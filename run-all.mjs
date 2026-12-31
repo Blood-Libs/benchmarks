@@ -197,6 +197,14 @@ const ALL_SLUGS = [
   '179-win-evtx',
   '180-fbx-3d',
   '181-mcap-robotics',
+  '182-win-lnk',
+  '183-dash-mpd',
+  '184-lzfse-lzss',
+  '185-grib2-meteo',
+  '186-netcdf-cdf',
+  '187-iso9660',
+  '188-srt-wire',
+  '189-shell-words',
 ];
 
 const P = 0x100000001b3n;

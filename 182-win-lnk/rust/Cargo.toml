@@ -1,0 +1,30 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Microsoft Shell Link (.lnk) parser (lilopkins/lnk-rs, MIT, 161K+ downloads).
+# Note: lnk 0.7.0 unconditionally imports `serde::Serialize` in itemid/stringdata/idlist,
+# so default features (`serde`) must remain enabled. All transitive deps (binrw 0.15,
+# bitflags 2.9, encoding_rs 0.8, jiff 1.1.1 default pure-Rust TZDB, uuid 1.7, serde 1.0)
+# are 100% pure Rust with 0 host imports on freestanding wasm32-unknown-unknown when
+# parsed from in-memory `Cursor<&[u8]>` via `binrw::BinReaderExt`.
+lnk = "0.7.0"
+binrw = "0.15"
+serde = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

@@ -1,0 +1,360 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_lnk_str(h0: u64, s: win_lnk.LnkStringRef, mut scratch: [u8]) -> u64 fails { win_lnk.LnkError } {
+    let n: u64 = s.decode_utf8_into(mut scratch)?
+    let h: u64 = mix(h0, n)
+    fold_bytes(h, scratch[0u64..n])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_lnk_str(
+    h0: u64,
+    opt: Option<win_lnk.LnkStringRef>,
+    mut scratch: [u8],
+) -> u64 fails { win_lnk.LnkError } {
+    match opt {
+        .Some(s) => {
+            let h: u64 = mix(h0, 1u64)
+            fold_lnk_str(h, s, mut scratch)?
+        },
+        .None => mix(h0, 0u64),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_guid(h0: u64, g: win_lnk.Guid, mut gbuf: [u8]) -> u64 fails { win_lnk.LnkError } {
+    let n: u64 = g.format_into(mut gbuf)?
+    let h: u64 = mix(h0, n)
+    fold_bytes(h, gbuf[0u64..n])
+}
+
+@overflow(wrap)
+priv fn fold_lnk(
+    h0: u64,
+    blob: [u8],
+    mut scratch: [u8],
+    mut gbuf: [u8],
+) -> u64 fails { win_lnk.LnkError } {
+    let view: win_lnk.ShellLinkView = win_lnk.ShellLinkView.parse(blob)?
+    let hdr: win_lnk.ShellLinkHeader = view.header
+
+    // 1. Header fields
+    let h: u64 = mix(h0, hdr.header_size.to_u64())
+    h = mix(h, hdr.link_flags.raw.to_u64())
+    h = mix(h, hdr.file_attributes.raw.to_u64())
+    h = mix(h, hdr.creation_time.raw)
+    h = mix(h, hdr.access_time.raw)
+    h = mix(h, hdr.write_time.raw)
+    h = mix(h, hdr.file_size.to_u64())
+    h = mix(h, hdr.icon_index.to_u32().to_u64())
+    h = mix(h, hdr.show_command.to_raw().to_u64())
+    h = mix(h, hdr.hotkey.normalized_key().to_u64())
+    h = mix(h, hdr.hotkey.modifiers.to_u64())
+
+    // 2. LinkTargetIDList
+    if view.target_id_list is .Some(idl) {
+        h = mix(h, 1u64)
+        h = mix(h, idl.id_list_size.to_u64())
+        let iit: win_lnk.IDListIter = idl.iter()
+        let item_count: u64 = 0u64
+        loop {
+            let .Some(item) = iit.next()? else { break }
+            h = mix(h, item.raw_size.to_u64())
+            h = mix(h, item.data.len())
+            h = fold_bytes(h, item.data)
+            item_count += 1u64
+        }
+        h = mix(h, item_count)
+    } else {
+        h = mix(h, 0u64)
+    }
+
+    // 3. LinkInfo
+    if view.link_info is .Some(li) {
+        h = mix(h, 1u64)
+        h = mix(h, li.link_info_size.to_u64())
+        h = mix(h, li.link_info_header_size.to_u64())
+        h = mix(h, li.flags.raw.to_u64())
+
+        if li.volume_id is .Some(vol) {
+            h = mix(h, 1u64)
+            h = mix(h, vol.volume_id_size.to_u64())
+            h = mix(h, vol.drive_type.to_raw().to_u64())
+            h = mix(h, vol.drive_serial_number.to_u64())
+            h = fold_lnk_str(h, vol.volume_label, mut scratch)?
+        } else {
+            h = mix(h, 0u64)
+        }
+
+        h = fold_opt_lnk_str(h, li.local_base_path, mut scratch)?
+        h = fold_opt_lnk_str(h, li.local_base_path_unicode, mut scratch)?
+
+        if li.common_network_relative_link is .Some(cnrl) {
+            h = mix(h, 1u64)
+            h = fold_lnk_str(h, cnrl.resolved_name(), mut scratch)?
+        } else {
+            h = mix(h, 0u64)
+        }
+
+        h = fold_lnk_str(h, li.common_path_suffix, mut scratch)?
+        h = fold_opt_lnk_str(h, li.common_path_suffix_unicode, mut scratch)?
+    } else {
+        h = mix(h, 0u64)
+    }
+
+    // 4. StringData (all 5 fields decoded to UTF-8 with 0 heap allocs)
+    h = fold_opt_lnk_str(h, view.string_data.name_string, mut scratch)?
+    h = fold_opt_lnk_str(h, view.string_data.relative_path, mut scratch)?
+    h = fold_opt_lnk_str(h, view.string_data.working_dir, mut scratch)?
+    h = fold_opt_lnk_str(h, view.string_data.command_line_arguments, mut scratch)?
+    h = fold_opt_lnk_str(h, view.string_data.icon_location, mut scratch)?
+
+    // 5. ExtraData blocks (zero-alloc ExtraBlockIter)
+    let eit: win_lnk.ExtraBlockIter = view.extra_blocks()
+    let blk_count: u64 = 0u64
+    loop {
+        let .Some(blk) = eit.next()? else { break }
+        h = mix(h, blk.signature().to_u64())
+        match blk {
+            .EnvironmentVariable(ev) => {
+                h = fold_lnk_str(h, ev.target_ansi, mut scratch)?
+                h = fold_opt_lnk_str(h, ev.target_unicode, mut scratch)?
+            },
+            .Console(c) => {
+                h = mix(h, c.fill_attributes.to_u64())
+                h = mix(h, c.popup_fill_attributes.to_u64())
+                h = mix(h, c.screen_buffer_size_x.to_u16().to_u64())
+                h = mix(h, c.screen_buffer_size_y.to_u16().to_u64())
+                h = mix(h, c.window_size_x.to_u16().to_u64())
+                h = mix(h, c.window_size_y.to_u16().to_u64())
+                h = mix(h, c.window_origin_x.to_u16().to_u64())
+                h = mix(h, c.window_origin_y.to_u16().to_u64())
+                h = mix(h, c.font_size.to_u64())
+                h = mix(h, c.font_family.to_u64())
+                h = mix(h, c.font_weight.to_u64())
+                h = fold_lnk_str(h, c.face_name, mut scratch)?
+                h = mix(h, c.cursor_size.to_u64())
+                h = mix(h, if c.full_screen { 1u64 } else { 0u64 })
+                h = mix(h, if c.quick_edit { 1u64 } else { 0u64 })
+                h = mix(h, if c.insert_mode { 1u64 } else { 0u64 })
+                h = mix(h, if c.auto_position { 1u64 } else { 0u64 })
+                h = mix(h, c.history_buffer_size.to_u64())
+                h = mix(h, c.number_of_history_buffers.to_u64())
+                h = mix(h, if c.history_no_dup { 1u64 } else { 0u64 })
+                let ci: u64 = 0u64
+                while ci < 16u64 {
+                    h = mix(h, c.color_table[ci].to_u64())
+                    ci += 1u64
+                }
+            },
+            .Tracker(tr) => {
+                h = mix(h, tr.length.to_u64())
+                h = mix(h, tr.version.to_u64())
+                h = fold_lnk_str(h, tr.machine_id, mut scratch)?
+                h = fold_guid(h, tr.droid_volume, mut gbuf)?
+                h = fold_guid(h, tr.droid_file, mut gbuf)?
+                h = fold_guid(h, tr.birth_droid_volume, mut gbuf)?
+                h = fold_guid(h, tr.birth_droid_file, mut gbuf)?
+            },
+            .ConsoleFE(fe) => {
+                h = mix(h, fe.code_page.to_u64())
+            },
+            .SpecialFolder(sf) => {
+                h = mix(h, sf.special_folder_id.to_u64())
+                h = mix(h, sf.offset.to_u64())
+            },
+            .Darwin(dw) => {
+                h = fold_lnk_str(h, dw.darwin_data_ansi, mut scratch)?
+                h = fold_opt_lnk_str(h, dw.darwin_data_unicode, mut scratch)?
+            },
+            .IconEnvironment(ie) => {
+                h = fold_lnk_str(h, ie.target_ansi, mut scratch)?
+                h = fold_opt_lnk_str(h, ie.target_unicode, mut scratch)?
+            },
+            .Shim(sh) => {
+                h = fold_lnk_str(h, sh.layer_name, mut scratch)?
+            },
+            .PropertyStore(ps) => {
+                h = mix(h, ps.property_store.len())
+                h = fold_bytes(h, ps.property_store)
+            },
+            .KnownFolder(kf) => {
+                h = fold_guid(h, kf.known_folder_id, mut gbuf)?
+                h = mix(h, kf.offset.to_u64())
+            },
+            .VistaAndAboveIDList(vi) => {
+                let vit: win_lnk.IDListIter = vi.iter()
+                let vc: u64 = 0u64
+                loop {
+                    let .Some(item) = vit.next()? else { break }
+                    h = mix(h, item.raw_size.to_u64())
+                    h = mix(h, item.data.len())
+                    h = fold_bytes(h, item.data)
+                    vc += 1u64
+                }
+                h = mix(h, vc)
+            },
+            .Unknown { payload, .. } => {
+                h = mix(h, payload.len())
+                h = fold_bytes(h, payload)
+            },
+        }
+        blk_count += 1u64
+    }
+    mix(h, blk_count)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { win_lnk.LnkError } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    let count: u64 = 0u64
+    let scratch: [u8; 1024] = [0u8; 1024]
+    let gbuf: [u8; 36] = [0u8; 36]
+
+    while pos < n {
+        if n - pos < 4u64 {
+            fail win_lnk.LnkError.Truncated { needed: 4u64, available: n - pos }
+        }
+        let blen: u64 = std.bytes.load_u32_be(data, pos).to_u64()
+        pos += 4u64
+        if blen == 0u64 || blen > n - pos {
+            fail win_lnk.LnkError.Truncated { needed: blen, available: n - pos }
+        }
+        let blob: [u8] = data[pos..pos + blen]
+        pos += blen
+        h = mix(h, blen)
+        h = fold_lnk(h, blob, mut scratch, mut gbuf)?
+        count += 1u64
+    }
+
+    if count == 0u64 {
+        fail win_lnk.LnkError.Truncated { needed: 4u64, available: 0u64 }
+    }
+    h = mix(h, count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        win_lnk.LnkError.Truncated { .. }
+        | win_lnk.LnkError.InvalidHeaderSize { .. }
+        | win_lnk.LnkError.InvalidLinkClsid
+        | win_lnk.LnkError.InvalidReservedField { .. }
+        | win_lnk.LnkError.InvalidIdList { .. }
+        | win_lnk.LnkError.InvalidIdListItemSize { .. }
+        | win_lnk.LnkError.InvalidLinkInfoSize { .. }
+        | win_lnk.LnkError.InvalidLinkInfoOffset { .. }
+        | win_lnk.LnkError.InvalidVolumeId { .. }
+        | win_lnk.LnkError.InvalidCommonNetworkRelativeLink { .. }
+        | win_lnk.LnkError.UnterminatedString { .. }
+        | win_lnk.LnkError.InvalidUtf16 { .. }
+        | win_lnk.LnkError.InvalidUtf8 { .. }
+        | win_lnk.LnkError.InvalidExtraBlockSize { .. }
+        | win_lnk.LnkError.InvalidTrackerBlock { .. }
+        | win_lnk.LnkError.BufferTooSmall { .. }
+        | win_lnk.LnkError.InvalidWriterInput
+        | win_lnk.LnkError.IntegerOverflow => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_win_lnk" {
+    let g1: win_lnk.Guid = win_lnk.Guid.from_fields(
+        0x20D0_4FE0u32, 0x3AEAu16, 0x1069u16,
+        [0xA2u8, 0xD8u8, 0x08u8, 0x00u8, 0x2Bu8, 0x30u8, 0x30u8, 0x9Du8],
+    )
+    let g2: win_lnk.Guid = win_lnk.Guid.from_fields(
+        0x1AC1_4E77u32, 0x02E7u16, 0x4E5Du16,
+        [0xB7u8, 0x44u8, 0x2Eu8, 0xB1u8, 0xAEu8, 0x51u8, 0x98u8, 0xB7u8],
+    )
+
+    // 1. Unicode local .lnk
+    let w1: win_lnk.ShellLinkWriter = win_lnk.ShellLinkWriter.new()
+    w1.set_file_size(4096u32)
+    w1.set_hotkey(win_lnk.HotKeyFlags.new(0x41u8, win_lnk.HOTKEYF_CONTROL))
+    w1.add_root_folder_item(0x50u8, g1)?
+    w1.add_volume_item("C:\\")?
+    w1.add_file_entry_item(false, 4096u32, 0x5841u16, 0x6000u16, 0x20u16, "APP.EXE", .Some("app.exe"))?
+    w1.set_local_link_info(.Fixed, 0x1234_5678u32, "SYS", "C:\\app.exe", "", .UnicodeAll)
+    w1.set_name("Smoke App — Café")
+    w1.set_relative_path(".\\app.exe")
+    w1.set_working_dir("C:\\")
+    w1.set_arguments("--test")
+    w1.set_icon_location("%SystemRoot%\\System32\\shell32.dll")
+    w1.add_environment_variable("%ProgramFiles%\\app.exe", .Some("%ProgramFiles%\\app.exe"))?
+    w1.add_tracker("win11-smoke", g1, g2, g1, g2)?
+    w1.add_known_folder(g2, 45u32)
+    w1.add_console(win_lnk.ConsoleConfig.default_console(), "Consolas")?
+    let b1: Vec<u8> = w1.finish()?
+
+    // 2. ANSI network .lnk
+    let w2: win_lnk.ShellLinkWriter = win_lnk.ShellLinkWriter.new()
+    w2.set_unicode(false)
+    w2.set_network_link_info(.Some(win_lnk.WNNC_NET_SMB), "\\\\srv\\share", .Some("Z:"), "tool.exe", false)
+    w2.set_name("Net € Tool™")
+    w2.set_relative_path(".\\tool.exe")
+    w2.add_special_folder(0x25u32, 20u32)
+    w2.add_icon_environment("%SystemRoot%\\explorer.exe", .None)?
+    let b2: Vec<u8> = w2.finish()?
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_u32_be(b1.len().to_u32())
+    stream.push_bytes(b1.view_of())
+    stream.push_u32_be(b2.len().to_u32())
+    stream.push_bytes(b2.view_of())
+
+    let cs: u64 = zero_alloc_one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

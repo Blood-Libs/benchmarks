@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Pure-Rust MPEG-DASH MPD XML parser extracted from `emarsden/dash-mpd-rs` at `dash-mpd 0.21.0`
+# (`dash-mpd 0.21.0` depends on `dash-mpd-core ^0.1.0` for all XML deserialization/structs and
+# removed the `fetch` feature so `dash-mpd 0.21.0` unconditionally pulls `reqwest`/`tokio`/`ffprobe`/`xattr`).
+# `default-features = false` drops optional `tracing` and `scte35`.
+dash-mpd-core = { version = "0.1.1", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

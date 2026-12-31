@@ -1,0 +1,282 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { mcap_robotics.McapError } {
+    let view: mcap_robotics.McapView = mcap_robotics.McapView.parse(data)?
+    let .Some(sv) = view.summary() else {
+        fail mcap_robotics.McapError.BadIndex { offset: 0u64, length: 0u64 }
+    }
+    let .Some(st) = sv.statistics()? else {
+        fail mcap_robotics.McapError.BadIndex { offset: 0u64, length: 0u64 }
+    }
+
+    // Phase 1a: Statistics
+    let h: u64 = FNV_OFFSET
+    h = mix(h, st.message_count)
+    h = mix(h, st.schema_count.to_u64())
+    h = mix(h, st.channel_count.to_u64())
+    h = mix(h, st.attachment_count.to_u64())
+    h = mix(h, st.metadata_count.to_u64())
+    h = mix(h, st.chunk_count.to_u64())
+    h = mix(h, st.message_start_time)
+    h = mix(h, st.message_end_time)
+
+    let cmc_it: mcap_robotics.ChannelCountIter = st.channel_message_counts()
+    let cmc_count: u64 = 0u64
+    loop {
+        let .Some(e) = cmc_it.next() else { break }
+        h = mix(h, e.channel_id.to_u64())
+        h = mix(h, e.message_count)
+        cmc_count += 1u64
+    }
+    h = mix(h, cmc_count)
+
+    // Phase 1b: Schemas (ascending id order)
+    let sit: mcap_robotics.SummarySchemaIter = sv.schemas()
+    let schema_count_seen: u64 = 0u64
+    let prev_sid: u64 = 0u64
+    loop {
+        let .Some(s) = sit.next()? else { break }
+        if schema_count_seen > 0u64 && s.id.to_u64() <= prev_sid {
+            fail mcap_robotics.McapError.ConflictingSchema { schema_id: s.id }
+        }
+        prev_sid = s.id.to_u64()
+        h = mix(h, s.id.to_u64())
+        h = mix(h, s.name.len())
+        h = fold_bytes(h, s.name)
+        h = mix(h, s.encoding.len())
+        h = fold_bytes(h, s.encoding)
+        h = mix(h, s.data.len())
+        h = fold_bytes(h, s.data)
+        schema_count_seen += 1u64
+    }
+    h = mix(h, schema_count_seen)
+
+    // Phase 1c: Channels (ascending id order) + populate zero-alloc O(1) topic cache
+    let cache: mcap_robotics.ChannelTopicCache = mcap_robotics.ChannelTopicCache.empty(sv)
+    let cit: mcap_robotics.SummaryChannelIter = sv.channels()
+    let channel_count_seen: u64 = 0u64
+    let prev_cid: u64 = 0u64
+    loop {
+        let .Some(entry) = cit.next_with_offset()? else { break }
+        let c: mcap_robotics.ChannelRecord = entry.channel
+        if channel_count_seen > 0u64 && c.id.to_u64() <= prev_cid {
+            fail mcap_robotics.McapError.ConflictingChannel { channel_id: c.id }
+        }
+        prev_cid = c.id.to_u64()
+        cache.register(entry)
+
+        h = mix(h, c.id.to_u64())
+        h = mix(h, c.schema_id.to_u64())
+        h = mix(h, c.topic.len())
+        h = fold_bytes(h, c.topic)
+        h = mix(h, c.message_encoding.len())
+        h = fold_bytes(h, c.message_encoding)
+
+        let mit: mcap_robotics.MapEntryIter = c.metadata()
+        let meta_count: u64 = 0u64
+        loop {
+            let .Some(kv) = mit.next()? else { break }
+            h = mix(h, kv.key.len())
+            h = fold_bytes(h, kv.key)
+            h = mix(h, kv.value.len())
+            h = fold_bytes(h, kv.value)
+            meta_count += 1u64
+        }
+        h = mix(h, meta_count)
+        channel_count_seen += 1u64
+    }
+    h = mix(h, channel_count_seen)
+
+    // Phase 1d: ChunkIndexes (file order)
+    let cidx_it: mcap_robotics.SummaryChunkIndexIter = sv.chunk_indexes()
+    let chunk_index_count: u64 = 0u64
+    loop {
+        let .Some(ci) = cidx_it.next()? else { break }
+        h = mix(h, ci.message_start_time)
+        h = mix(h, ci.message_end_time)
+        h = mix(h, ci.chunk_start_offset)
+        h = mix(h, ci.chunk_length)
+        h = mix(h, ci.message_index_length)
+        h = mix(h, ci.compression.len())
+        h = fold_bytes(h, ci.compression)
+        h = mix(h, ci.compressed_size)
+        h = mix(h, ci.uncompressed_size)
+
+        let mio_it: mcap_robotics.ChannelOffsetIter = ci.message_index_offsets()
+        let mio_count: u64 = 0u64
+        loop {
+            let .Some(me) = mio_it.next() else { break }
+            h = mix(h, me.channel_id.to_u64())
+            h = mix(h, me.offset)
+            mio_count += 1u64
+        }
+        h = mix(h, mio_count)
+        chunk_index_count += 1u64
+    }
+    h = mix(h, chunk_index_count)
+
+    // Phase 1e: AttachmentIndexes (file order)
+    let aidx_it: mcap_robotics.SummaryAttachmentIndexIter = sv.attachment_indexes()
+    let att_index_count: u64 = 0u64
+    loop {
+        let .Some(ai) = aidx_it.next()? else { break }
+        h = mix(h, ai.offset)
+        h = mix(h, ai.length)
+        h = mix(h, ai.log_time)
+        h = mix(h, ai.create_time)
+        h = mix(h, ai.data_size)
+        h = mix(h, ai.name.len())
+        h = fold_bytes(h, ai.name)
+        h = mix(h, ai.media_type.len())
+        h = fold_bytes(h, ai.media_type)
+        att_index_count += 1u64
+    }
+    h = mix(h, att_index_count)
+
+    // Phase 1f: MetadataIndexes (file order)
+    let midx_it: mcap_robotics.SummaryMetadataIndexIter = sv.metadata_indexes()
+    let meta_index_count: u64 = 0u64
+    loop {
+        let .Some(mi) = midx_it.next()? else { break }
+        h = mix(h, mi.offset)
+        h = mix(h, mi.length)
+        h = mix(h, mi.name.len())
+        h = fold_bytes(h, mi.name)
+        meta_index_count += 1u64
+    }
+    h = mix(h, meta_index_count)
+
+    // Phase 2: Stream all messages checking every chunk CRC-32 and resolving channel topic O(1)
+    let msg_it: mcap_robotics.MessageIter = view.messages_checked()
+    let msg_count: u64 = 0u64
+    loop {
+        let .Some(m) = msg_it.next()? else { break }
+        let .Some(topic) = cache.topic(m.channel_id)? else {
+            fail mcap_robotics.McapError.UnknownChannel { channel_id: m.channel_id }
+        }
+        h = mix(h, m.channel_id.to_u64())
+        h = mix(h, topic.len())
+        h = fold_bytes(h, topic)
+        h = mix(h, m.sequence.to_u64())
+        h = mix(h, m.log_time)
+        h = mix(h, m.publish_time)
+        h = mix(h, m.data.len())
+        h = fold_bytes(h, m.data)
+        msg_count += 1u64
+    }
+
+    if msg_count == 0u64 || msg_count != st.message_count {
+        fail mcap_robotics.McapError.BadIndex { offset: msg_count, length: st.message_count }
+    }
+    h = mix(h, msg_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        mcap_robotics.McapError.Truncated { .. }
+        | mcap_robotics.McapError.IntegerOverflow
+        | mcap_robotics.McapError.BadLeadingMagic
+        | mcap_robotics.McapError.BadTrailingMagic
+        | mcap_robotics.McapError.BadFooter { .. }
+        | mcap_robotics.McapError.BadHeader { .. }
+        | mcap_robotics.McapError.InvalidOpcode { .. }
+        | mcap_robotics.McapError.InvalidRecordLength { .. }
+        | mcap_robotics.McapError.InvalidUtf8 { .. }
+        | mcap_robotics.McapError.InvalidMapLength { .. }
+        | mcap_robotics.McapError.InvalidArrayLength { .. }
+        | mcap_robotics.McapError.DuplicateMapKey
+        | mcap_robotics.McapError.InvalidSchemaId
+        | mcap_robotics.McapError.BadSchemaLength { .. }
+        | mcap_robotics.McapError.BadChunkLength { .. }
+        | mcap_robotics.McapError.BadAttachmentLength { .. }
+        | mcap_robotics.McapError.BadChunkCrc { .. }
+        | mcap_robotics.McapError.BadDataCrc { .. }
+        | mcap_robotics.McapError.BadSummaryCrc { .. }
+        | mcap_robotics.McapError.BadAttachmentCrc { .. }
+        | mcap_robotics.McapError.UnsupportedCompression { .. }
+        | mcap_robotics.McapError.DecompressionError { .. }
+        | mcap_robotics.McapError.BadIndex { .. }
+        | mcap_robotics.McapError.UnknownChannel { .. }
+        | mcap_robotics.McapError.UnknownSchema { .. }
+        | mcap_robotics.McapError.ConflictingSchema { .. }
+        | mcap_robotics.McapError.ConflictingChannel { .. }
+        | mcap_robotics.McapError.InvalidWriterState
+        | mcap_robotics.McapError.InvalidWriterInput
+        | mcap_robotics.McapError.TooManySchemas
+        | mcap_robotics.McapError.TooManyChannels => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_mcap" {
+    let cfg: mcap_robotics.McapWriterConfig = mcap_robotics.McapWriterConfig.default()
+    cfg.chunk_size = 256u64
+    let w: mcap_robotics.McapWriter = mcap_robotics.McapWriter.with_config("ros2", "smoke/0.1", cfg)?
+    let s1: u16 = w.add_schema("sensor_msgs/msg/Imu", "ros2msg", "float64[3] gyro\n")?
+    let c1: u16 = w.add_channel(s1, "/camera/imu", "cdr", [
+        mcap_robotics.KvPair { key: "frame_id", value: "imu_link" },
+    ])?
+    let c2: u16 = w.add_channel(0u16, "/cmd_vel", "cdr", [])?
+
+    let i: u32 = 0u32
+    while i < 12u32 {
+        let cid: u16 = if i % 2u32 == 0u32 { c1 } else { c2 }
+        let ts: u64 = 1_000_000u64 + i.to_u64() * 1000u64
+        w.write_message(cid, i, ts, ts + 50u64, [(i & 0xFFu32).to_u8(), 0xAAu8, 0x55u8, 0x01u8])?
+        i += 1u32
+    }
+    w.write_attachment(2_000_000u64, 1_900_000u64, "calib.json", "application/json", "{}")?
+    w.write_metadata("hw", [mcap_robotics.KvPair { key: "rev", value: "4" }])?
+    let mcap_raw: Vec<u8> = w.finish()?
+
+    let cs: u64 = zero_alloc_one_call(mcap_raw.view_of())
+    assert cs != REJECTED
+    assert run_kernel(mcap_raw.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

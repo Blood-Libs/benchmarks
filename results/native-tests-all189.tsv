@@ -179,3 +179,12 @@ repo	exit_code	elapsed_s	summary
 178-vdf-keyvalues	0	0.84	ok listed=0 picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0
 179-win-evtx	0	1.04	ok listed=0 picked=18 executed=18 passed=18 failed=0 skipped=0 refused=0
 180-fbx-3d	0	0.70	ok listed=0 picked=23 executed=23 passed=23 failed=0 skipped=0 refused=0
+181-mcap-robotics	0	1.00	ok listed=0 picked=20 executed=20 passed=20 failed=0 skipped=0 refused=0 
+182-win-lnk	0	0.74	ok listed=0 picked=20 executed=20 passed=20 failed=0 skipped=0 refused=0
+183-dash-mpd	0	0.94	ok listed=0 picked=14 executed=14 passed=14 failed=0 skipped=0 refused=0
+184-lzfse-lzss	0	0.89	ok listed=0 picked=21 executed=21 passed=21 failed=0 skipped=0 refused=0
+185-grib2-meteo	0	0.91	ok listed=0 picked=29 executed=29 passed=29 failed=0 skipped=0 refused=0
+186-netcdf-cdf	0	1.11	ok listed=0 picked=19 executed=19 passed=19 failed=0 skipped=0 refused=0 
+187-iso9660	0	0.91	ok listed=0 picked=28 executed=28 passed=28 failed=0 skipped=0 refused=0
+188-srt-wire	0	1.57	ok listed=0 picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0
+189-shell-words	0	0.67	ok listed=0 picked=30 executed=30 passed=30 failed=0 skipped=0 refused=0

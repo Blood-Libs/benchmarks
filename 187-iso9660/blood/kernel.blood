@@ -1,0 +1,191 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_len_bytes(h0: u64, b: [u8]) -> u64 {
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_dir_name(h0: u64, nv: iso9660.DirNameView) -> u64 {
+    match nv {
+        .Dot => mix(mix(h0, 1u64), 0x2Eu64),
+        .DotDot => mix(mix(mix(h0, 2u64), 0x2Eu64), 0x2Eu64),
+        .Name { bytes } => fold_len_bytes(h0, bytes),
+    }
+}
+
+priv struct WalkStats {
+    priv subdir_count: u64
+    priv file_count: u64
+    priv total_file_bytes: u64
+}
+
+@overflow(wrap)
+priv fn walk_dir(
+    view: iso9660.Iso9660View,
+    dir: iso9660.DirRecordView,
+    depth: u64,
+    h0: u64,
+    mut stats: WalkStats,
+) -> u64 fails { iso9660.IsoError } {
+    if depth > 32u64 {
+        fail iso9660.IsoError.PathTooDeep { depth: depth }
+    }
+    let h: u64 = h0
+    let it: iso9660.DirEntryIter = view.read_dir(dir)?
+    loop {
+        let .Some(rec) = it.next()? else { break }
+        let id: iso9660.DirNameView = rec.identifier()
+        let size: u64 = rec.data_len.to_u64()
+        let lba: u64 = rec.extent_lba.to_u64()
+
+        if rec.is_dir() {
+            h = mix(h, 1u64)
+            h = mix(h, depth)
+            h = fold_dir_name(h, id)
+            h = mix(h, size)
+            h = mix(h, lba)
+            if !rec.is_dot() && !rec.is_dotdot() {
+                stats.subdir_count += 1u64
+                h = walk_dir(view, rec, depth + 1u64, h, mut stats)?
+            }
+        } else {
+            let ver: u64 = rec.file_version().to_u64()
+            h = mix(h, 2u64)
+            h = mix(h, depth)
+            h = fold_dir_name(h, id)
+            h = mix(h, size)
+            h = mix(h, lba)
+            h = mix(h, ver)
+            let content: [u8] = view.read_file_slice(rec)?
+            if content.len() != size {
+                fail iso9660.IsoError.Truncated { needed: size, available: content.len() }
+            }
+            h = fold_bytes(h, content)
+            stats.file_count += 1u64
+            stats.total_file_bytes += size
+        }
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { iso9660.IsoError } {
+    let view: iso9660.Iso9660View = iso9660.Iso9660View.parse(data)?
+    let h: u64 = FNV_OFFSET
+    h = mix(h, view.block_size().to_u64())
+    h = fold_len_bytes(h, view.primary.volume_set_id())
+    h = fold_len_bytes(h, view.primary.publisher_id())
+    h = fold_len_bytes(h, view.primary.preparer_id())
+    h = fold_len_bytes(h, view.primary.application_id())
+    h = fold_len_bytes(h, view.primary.bibliographic_file_id())
+
+    let stats: WalkStats = WalkStats {
+        subdir_count: 0u64,
+        file_count: 0u64,
+        total_file_bytes: 0u64,
+    }
+    h = walk_dir(view, view.root(), 0u64, h, mut stats)?
+    if stats.file_count == 0u64 {
+        fail iso9660.IsoError.NotAFile
+    }
+    h = mix(h, stats.subdir_count)
+    h = mix(h, stats.file_count)
+    h = mix(h, stats.total_file_bytes)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        iso9660.IsoError.Truncated { .. }
+        | iso9660.IsoError.IntegerOverflow
+        | iso9660.IsoError.InvalidMagic { .. }
+        | iso9660.IsoError.InvalidDescriptorVersion { .. }
+        | iso9660.IsoError.MissingPrimaryVolumeDescriptor
+        | iso9660.IsoError.MissingTerminator
+        | iso9660.IsoError.UnsupportedBlockSize { .. }
+        | iso9660.IsoError.BothEndianMismatch16 { .. }
+        | iso9660.IsoError.BothEndianMismatch32 { .. }
+        | iso9660.IsoError.InvalidDirRecordLength { .. }
+        | iso9660.IsoError.InvalidIdentifierLength { .. }
+        | iso9660.IsoError.InvalidDateTime
+        | iso9660.IsoError.ExtentOutOfBounds { .. }
+        | iso9660.IsoError.InvalidPathTable { .. }
+        | iso9660.IsoError.InvalidSuspEntry { .. }
+        | iso9660.IsoError.SuspContinuationLoop { .. }
+        | iso9660.IsoError.PathTooDeep { .. }
+        | iso9660.IsoError.NotADirectory
+        | iso9660.IsoError.NotAFile
+        | iso9660.IsoError.BufferTooSmall { .. }
+        | iso9660.IsoError.InvalidUtf16
+        | iso9660.IsoError.MultiExtentInvalid { .. }
+        | iso9660.IsoError.InvalidWriterInput => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_iso9660" {
+    let cfg: iso9660.Iso9660WriterConfig = iso9660.Iso9660WriterConfig.new("SMOKE_BENCH")
+    cfg.volume_set_id = "SET187"
+    cfg.publisher_id = "BLOOD_LIBS"
+    cfg.preparer_id = "SMOKE"
+    cfg.application_id = "BENCH_V1"
+    cfg.bibliographic_file_id = "BIB.TXT"
+
+    let w: iso9660.Iso9660Writer = iso9660.Iso9660Writer.new(cfg)
+    w.add_file("README.TXT", std.bytes.of_str("hello iso9660").view_of())?
+    w.add_file("sub/data.bin", [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])?
+    w.add_file("sub/empty.dat", [])?
+    let iso: Vec<u8> = w.finish()?
+
+    let cs: u64 = zero_alloc_one_call(iso.view_of())
+    assert cs != REJECTED
+    assert run_kernel(iso.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

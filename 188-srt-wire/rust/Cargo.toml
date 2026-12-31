@@ -1,0 +1,28 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Haivision SRT v1.5 / UDTv4 protocol crate (russelltg/srt-rs, Apache-2.0, 189K+ downloads).
+# Note: srt-protocol 0.5.1 unconditionally depends on `rand = "0.8.4"` (default features pulling
+# `getrandom 0.2`, which lacks a freestanding 0-import wasm32-unknown-unknown backend and predates
+# `getrandom 0.3`'s `getrandom_backend="unsupported"`), so Rust WASM32 is unsupported without JS
+# host imports (`wasm_rust_unsupported: true`), while native Linux x86_64 benchmarks both Blood
+# and Rust head-to-head identically.
+srt-protocol = "0.5.1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

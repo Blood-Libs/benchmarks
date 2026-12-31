@@ -1,0 +1,179 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_line_shell_words(
+    h0: u64,
+    line: [u8],
+    mut wbuf: [u8],
+    mut qbuf: [u8],
+) -> (u64, u64) fails { shell_words.ParseError, shell_words.QuoteError } {
+    let it: shell_words.WordIter = shell_words.WordIter.new(line)
+    let h: u64 = h0
+    let count: u64 = 0u64
+    loop {
+        let .Some(wlen) = it.next_into(mut wbuf)? else { break }
+        let arg: [u8] = wbuf[0u64..wlen]
+        h = mix(h, wlen)
+        h = fold_bytes(h, arg)
+        let qlen: u64 = shell_words.quote_into(arg, mut qbuf)?
+        h = mix(h, qlen)
+        h = fold_bytes(h, qbuf[0u64..qlen])
+        count += 1u64
+    }
+    (mix(h, count), count)
+}
+
+@overflow(wrap)
+priv fn fold_line_shlex(
+    h0: u64,
+    line: [u8],
+    mut wbuf: [u8],
+    mut qbuf: [u8],
+) -> (u64, u64) fails { shell_words.ParseError, shell_words.QuoteError } {
+    let it: shell_words.WordIter = shell_words.WordIter.shlex(line)
+    let h: u64 = h0
+    let count: u64 = 0u64
+    loop {
+        let .Some(wlen) = it.next_into(mut wbuf)? else { break }
+        let arg: [u8] = wbuf[0u64..wlen]
+        h = mix(h, wlen)
+        h = fold_bytes(h, arg)
+        let qlen: u64 = shell_words.try_quote_into(arg, mut qbuf)?
+        h = mix(h, qlen)
+        h = fold_bytes(h, qbuf[0u64..qlen])
+        count += 1u64
+    }
+    (mix(h, count), count)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(
+    data: [u8],
+) -> u64 fails { shell_words.ParseError, shell_words.QuoteError, std.Malformed } {
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    let sw_lines: u64 = 0u64
+    let shlex_lines: u64 = 0u64
+    let total_words: u64 = 0u64
+
+    // Fixed stack scratch buffers — 0 heap allocations across all 1,200 lines.
+    let wbuf: [u8; 1024] = [0u8; 1024]
+    let qbuf: [u8; 2048] = [0u8; 2048]
+
+    while pos < n {
+        if n - pos < 5u64 {
+            fail shell_words.ParseError.BufferTooSmall { needed: 5u64, capacity: n - pos }
+        }
+        let mode: u8 = data[pos]
+        let blen: u64 = std.bytes.load_u32_be(data, pos + 1u64).to_u64()
+        pos += 5u64
+        if blen == 0u64 || blen > n - pos {
+            fail shell_words.ParseError.BufferTooSmall { needed: blen, capacity: n - pos }
+        }
+        let line: [u8] = data[pos..pos + blen]
+        pos += blen
+        std.bytes.validate_utf8(line)?
+
+        h = mix(h, mode.to_u64())
+        h = mix(h, blen)
+        if mode == 0u8 {
+            let (nh, wc): (u64, u64) = fold_line_shell_words(h, line, mut wbuf, mut qbuf)?
+            h = nh
+            total_words += wc
+            sw_lines += 1u64
+        } else if mode == 1u8 {
+            let (nh, wc): (u64, u64) = fold_line_shlex(h, line, mut wbuf, mut qbuf)?
+            h = nh
+            total_words += wc
+            shlex_lines += 1u64
+        } else {
+            fail shell_words.ParseError.InvalidUtf8 { offset: pos }
+        }
+    }
+
+    let total_lines: u64 = sw_lines + shlex_lines
+    if total_lines == 0u64 {
+        fail shell_words.ParseError.BufferTooSmall { needed: 5u64, capacity: 0u64 }
+    }
+    h = mix(h, sw_lines)
+    h = mix(h, shlex_lines)
+    h = mix(h, total_lines)
+    h = mix(h, total_words)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        shell_words.ParseError.UnclosedSingleQuote { .. }
+        | shell_words.ParseError.UnclosedDoubleQuote { .. }
+        | shell_words.ParseError.TrailingBackslash { .. }
+        | shell_words.ParseError.BufferTooSmall { .. }
+        | shell_words.ParseError.InvalidUtf8 { .. }
+        | shell_words.QuoteError.NulByte { .. }
+        | shell_words.QuoteError.BufferTooSmall { .. }
+        | std.Malformed { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_shell_words_and_shlex" {
+    let line0: str = "gcc -O3 -DFOO=\"bar \\\"q\\\"\" 'single \\ path' '' # cmt\n"
+    let line1: str = "curl -H 'Auth: a+b/==' --data-raw '{\"k\":\"v^!\"}' 'a,b' '' # shlex"
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_byte(0u8)
+    stream.push_u32_be(line0.len().to_u32())
+    stream.push_bytes(line0)
+    stream.push_byte(1u8)
+    stream.push_u32_be(line1.len().to_u32())
+    stream.push_bytes(line1)
+
+    let cs: u64 = zero_alloc_one_call(stream.view_of())
+    assert cs != REJECTED
+    assert run_kernel(stream.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

@@ -1,0 +1,26 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# ISO 9660 / ECMA-119 reader (ids1024/iso9660-rs, MIT OR Apache-2.0).
+# Non-dev deps: bitflags 2.0, nom 7.1 (memchr, minimal-lexical), time 0.3 (time-core;
+# pure calendar construction only — no local-offset / OS clock / FS calls).
+# Parsed in-memory via ISO9660::new(std::io::Cursor::new(data)) with 0 host imports on wasm32.
+iso9660 = { version = "0.1.1", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

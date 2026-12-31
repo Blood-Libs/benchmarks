@@ -1,0 +1,161 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { grib2_meteo.Grib2Error } {
+    if data.len() == 0u64 {
+        fail grib2_meteo.Grib2Error.Truncated { needed: 16u64, available: 0u64 }
+    }
+    let scratch: [f32; 8192] = [0.0f32; 8192]
+    let it: grib2_meteo.Grib2StreamIter = grib2_meteo.Grib2StreamIter.new(data)
+    let h: u64 = FNV_OFFSET
+    let sub_count: u64 = 0u64
+    let total_points: u64 = 0u64
+
+    loop {
+        let .Some(sub) = it.next()? else { break }
+        let .Some(common) = sub.section4.common() else {
+            fail grib2_meteo.Grib2Error.UnsupportedProductTemplate { template: sub.section4.product_template_number }
+        }
+
+        h = mix(h, sub.msg_index)
+        h = mix(h, sub.submsg_index)
+        h = mix(h, sub.section0.discipline_raw.to_u64())
+        h = mix(h, sub.section0.total_length)
+        h = mix(h, sub.section1.originating_center.to_u64())
+        h = mix(h, sub.section1.subcenter.to_u64())
+        h = mix(h, sub.section1.master_tables_version.to_u64())
+        h = mix(h, sub.section1.local_tables_version.to_u64())
+        h = mix(h, sub.section1.ref_time.year.to_u64())
+        h = mix(h, sub.section1.ref_time.month.to_u64())
+        h = mix(h, sub.section1.ref_time.day.to_u64())
+        h = mix(h, sub.section1.ref_time.hour.to_u64())
+        h = mix(h, sub.section3.num_data_points.to_u64())
+        h = mix(h, sub.section3.grid_template_number.to_u64())
+        h = mix(h, sub.section4.product_template_number.to_u64())
+        h = mix(h, common.parameter_category.to_u64())
+        h = mix(h, common.parameter_number.to_u64())
+        h = mix(h, common.forecast_time.to_u32().to_u64())
+        h = mix(h, common.first_fixed_surface.surface_type.to_u64())
+        h = mix(h, sub.section5.num_values.to_u64())
+        h = mix(h, sub.section5.template_number.to_u64())
+        h = mix(h, sub.section6.bitmap_indicator.to_u64())
+
+        let n: u64 = grib2_meteo.decode_values_into(sub, mut scratch)?
+        let i: u64 = 0u64
+        while i < n {
+            let bits: u32 = grib2_meteo.f32_canonical_bits(scratch[i])
+            h = mix(h, bits.to_u64())
+            i += 1u64
+        }
+        total_points += n
+        sub_count += 1u64
+    }
+
+    if sub_count == 0u64 {
+        fail grib2_meteo.Grib2Error.Truncated { needed: 20u64, available: 0u64 }
+    }
+    h = mix(h, sub_count)
+    h = mix(h, total_points)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        grib2_meteo.Grib2Error.Truncated { .. }
+        | grib2_meteo.Grib2Error.IntegerOverflow
+        | grib2_meteo.Grib2Error.InvalidMagic
+        | grib2_meteo.Grib2Error.UnsupportedEdition { .. }
+        | grib2_meteo.Grib2Error.InvalidMessageLength { .. }
+        | grib2_meteo.Grib2Error.InvalidSectionLength { .. }
+        | grib2_meteo.Grib2Error.InvalidSectionNumber { .. }
+        | grib2_meteo.Grib2Error.InvalidSectionOrder { .. }
+        | grib2_meteo.Grib2Error.MissingGridDefinition
+        | grib2_meteo.Grib2Error.MissingEndMarker
+        | grib2_meteo.Grib2Error.UnsupportedGridTemplate { .. }
+        | grib2_meteo.Grib2Error.UnsupportedProductTemplate { .. }
+        | grib2_meteo.Grib2Error.UnsupportedDataTemplate { .. }
+        | grib2_meteo.Grib2Error.UnsupportedOriginalFieldType { .. }
+        | grib2_meteo.Grib2Error.UnsupportedBitmapIndicator { .. }
+        | grib2_meteo.Grib2Error.MissingPreviousBitmap
+        | grib2_meteo.Grib2Error.UnsupportedFloatPrecision { .. }
+        | grib2_meteo.Grib2Error.UnsupportedGroupSplitting { .. }
+        | grib2_meteo.Grib2Error.UnsupportedMissingValueManagement { .. }
+        | grib2_meteo.Grib2Error.UnsupportedSpatialDiffOrder { .. }
+        | grib2_meteo.Grib2Error.InvalidSpatialDiffOctets { .. }
+        | grib2_meteo.Grib2Error.InvalidBitsPerValue { .. }
+        | grib2_meteo.Grib2Error.InvalidBitmapLength { .. }
+        | grib2_meteo.Grib2Error.InconsistentBitmap { .. }
+        | grib2_meteo.Grib2Error.DataLengthMismatch { .. }
+        | grib2_meteo.Grib2Error.BufferTooSmall { .. }
+        | grib2_meteo.Grib2Error.InvalidGridGeometry
+        | grib2_meteo.Grib2Error.InvalidWriterInput => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_grib2" {
+    let dt: grib2_meteo.GribDateTime = grib2_meteo.GribDateTime {
+        year: 2026u16, month: 12u8, day: 31u8, hour: 0u8, minute: 0u8, second: 0u8,
+    }
+    let g: grib2_meteo.LatLonGrid = grib2_meteo.LatLonGrid.regular(
+        4u32, 3u32, 40_000_000i32, 0i32, 39_000_000i32, 1_500_000i32,
+        500_000u32, 500_000u32, 0x00u8,
+    )
+    let p0: grib2_meteo.ProductCommon = grib2_meteo.ProductCommon.forecast(
+        0u8, 0u8, grib2_meteo.TIME_UNIT_HOUR, 0i32, grib2_meteo.FixedSurface.new(103u8, 0i8, 2i32),
+    )
+    let p1: grib2_meteo.ProductCommon = grib2_meteo.ProductCommon.forecast(
+        3u8, 1u8, grib2_meteo.TIME_UNIT_HOUR, 6i32, grib2_meteo.FixedSurface.new(101u8, 0i8, 0i32),
+    )
+    let nan: f32 = std.f32.NAN
+    let v0: [f32; 12] = [
+        270.0f32, 270.5f32, nan, 271.5f32, 272.0f32, 272.5f32,
+        273.0f32, nan, 274.0f32, 274.5f32, 275.0f32, 275.5f32,
+    ]
+    let v1: [f32; 12] = [101325.0f32; 12]
+
+    let w: grib2_meteo.Grib2Writer = grib2_meteo.Grib2Writer.new(
+        .Meteorological, grib2_meteo.Section1Config.noaa_gfs(dt),
+    )
+    w.set_grid_latlon(g)?
+    w.add_field_simple(p0, 270.0f32, -1i16, 0i16, 12u8, v0)?
+    w.add_field_simple(p1, 101325.0f32, 0i16, 0i16, 0u8, v1)?
+    let raw: Vec<u8> = w.finish()?
+
+    let cs: u64 = zero_alloc_one_call(raw.view_of())
+    assert cs != REJECTED
+    assert run_kernel(raw.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call([0u8]) == REJECTED
+}
