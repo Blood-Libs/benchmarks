@@ -1,0 +1,28 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Flagship pure-Rust EDID parser (`emersion/rust-edid`, MIT, 112K+ downloads).
+# Note: `edid 0.3.0` depends on `nom 3.2.0` (default features enabled -> `nom/std`
+# -> `memchr 1.0.2/use_std` -> `memchr/libc` -> `libc::memchr`). Compiles cleanly
+# on Linux x86_64 native, while `wasm32-unknown-unknown` lacks `libc::memchr`
+# (`wasm_rust_unsupported: true` on Rust side; Blood compiles freestanding WASM32
+# with 0 host imports).
+edid = "0.3.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

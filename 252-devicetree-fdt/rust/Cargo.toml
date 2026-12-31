@@ -1,0 +1,30 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Permissive-licensed Flattened Device Tree (FDT v17) reader + writer:
+# - fdt-rs 0.4.5 (MIT, rs-embedded/fdt-rs, #![no_std] zero-copy reader;
+#   default-features = false compiles with 0 host imports on wasm32-unknown-unknown)
+# - vm-fdt 0.3.0 (Apache-2.0 OR BSD-3-Clause, rust-vmm/vm-fdt, canonical FDT v17 writer;
+#   features = ["std"] has 0 external crate dependencies and avoids the
+#   alloc -> hashbrown 0.14 -> ahash -> getrandom chain, compiling cleanly to
+#   freestanding wasm32-unknown-unknown with 0 host imports).
+fdt-rs = { version = "0.4.5", default-features = false }
+vm-fdt = { version = "0.3.0", default-features = false, features = ["std"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

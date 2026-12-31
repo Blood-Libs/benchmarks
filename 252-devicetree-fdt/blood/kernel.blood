@@ -1,0 +1,369 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_slice(h0: u64, b: [u8]) -> u64 {
+    fold_bytes(mix(h0, b.len()), b)
+}
+
+@overflow(wrap)
+priv fn fold_phase1_reader(h0: u64, blob: [u8], virtio_compat: [u8]) -> (u64, u64, u64) fails { devicetree_fdt.FdtError } {
+    let fdt: devicetree_fdt.FdtView = devicetree_fdt.FdtView.parse(blob)?
+    if fdt.totalsize().to_u64() != blob.len() {
+        fail .InvalidHeaderSize { totalsize: fdt.totalsize(), available: blob.len() }
+    }
+
+    let h: u64 = mix(h0, fdt.totalsize().to_u64())
+    h = mix(h, fdt.version().to_u64())
+    h = mix(h, fdt.last_comp_version().to_u64())
+    h = mix(h, fdt.boot_cpuid_phys().to_u64())
+    h = mix(h, fdt.header.size_dt_struct.to_u64())
+    h = mix(h, fdt.header.size_dt_strings.to_u64())
+
+    // Memory reservation map
+    let rsv_count: u64 = 0u64
+    let rit: devicetree_fdt.MemRsvIter = fdt.mem_reservations()
+    loop {
+        let .Some(rsv) = rit.next()? else { break }
+        h = mix(mix(h, rsv.address), rsv.size)
+        rsv_count += 1u64
+    }
+    h = mix(h, rsv_count)
+
+    // Full pre-order token stream walk (skipping FDT_NOP)
+    let cur_depth: u64 = 0u64
+    let node_count: u64 = 0u64
+    let prop_count: u64 = 0u64
+    let tit: devicetree_fdt.TokenIter = fdt.tokens()
+    loop {
+        let .Some(tok) = tit.next()? else { break }
+        match tok {
+            .BeginNode { name_bytes, depth, .. } => {
+                node_count += 1u64
+                h = fold_slice(mix(mix(h, 1u64), depth), name_bytes)
+                cur_depth = depth + 1u64
+            },
+            .Prop { name_bytes, value, .. } => {
+                prop_count += 1u64
+                h = fold_slice(fold_slice(mix(mix(h, 2u64), cur_depth), name_bytes), value)
+            },
+            .EndNode { depth } => {
+                cur_depth = depth
+                h = mix(mix(h, 3u64), depth)
+            },
+            .Nop => {},
+        }
+    }
+    if node_count == 0u64 {
+        fail .MissingRootNode
+    }
+    h = mix(mix(h, node_count), prop_count)
+
+    // Query B: /chosen (bootargs, stdout-path), /cpus (#address-cells, cpu count), /aliases (serial0)
+    match fdt.bootargs_bytes()? {
+        .Some(ba) => { h = fold_slice(mix(h, 1u64), ba) },
+        .None => { h = mix(h, 0u64) },
+    }
+    match fdt.stdout_path_bytes()? {
+        .Some(sp) => { h = fold_slice(mix(h, 1u64), sp) },
+        .None => { h = mix(h, 0u64) },
+    }
+    let cpus_ac_folded: bool = false
+    if fdt.find_node("/cpus")? is .Some(cpus_node) {
+        if cpus_node.property("#address-cells")? is .Some(ac_prop) {
+            if ac_prop.len() == 4u64 {
+                h = mix(mix(h, 1u64), ac_prop.as_u32()?.to_u64())
+                cpus_ac_folded = true
+            }
+        }
+    }
+    if !cpus_ac_folded {
+        h = mix(h, 0u64)
+    }
+    let cpu_count: u64 = 0u64
+    let cpuit: devicetree_fdt.CpuIter = fdt.cpus()?
+    loop {
+        let .Some(_) = cpuit.next()? else { break }
+        cpu_count += 1u64
+    }
+    h = mix(h, cpu_count)
+
+    let serial0_folded: bool = false
+    if fdt.aliases()? is .Some(al_node) {
+        if al_node.property("serial0")? is .Some(sp0) {
+            h = fold_slice(mix(h, 1u64), sp0.as_str_bytes()?)
+            serial0_folded = true
+        }
+    }
+    if !serial0_folded {
+        h = mix(h, 0u64)
+    }
+
+    // Query C: compatible "virtio,mmio" nodes + their reg bytes (streaming, 0 allocs)
+    let virtio_count: u64 = 0u64
+    let cit: devicetree_fdt.CompatibleNodeIter = fdt.compatible_nodes(virtio_compat)
+    loop {
+        let .Some(vn) = cit.next()? else { break }
+        virtio_count += 1u64
+        h = fold_slice(h, vn.name_bytes())
+        match vn.property("reg")? {
+            .Some(rp) => { h = fold_slice(mix(h, 1u64), rp.value) },
+            .None => { h = mix(h, 0u64) },
+        }
+    }
+    h = mix(h, virtio_count)
+
+    (h, node_count, prop_count)
+}
+
+@overflow(wrap)
+priv fn fold_phase2_writer(h0: u64, blob: [u8], expected_nodes: u64, expected_props: u64) -> u64 fails { devicetree_fdt.FdtError } {
+    let fdt: devicetree_fdt.FdtView = devicetree_fdt.FdtView.parse(blob)?
+
+    // Reconstruct the full DTB via FdtWriter (mem_rsvmap + boot_cpuid_phys + nodes + props)
+    let w: devicetree_fdt.FdtWriter = devicetree_fdt.FdtWriter.with_capacity(
+        fdt.header.size_dt_struct.to_u64() + 16u64,
+        fdt.header.size_dt_strings.to_u64() + 16u64,
+    )
+    w.set_boot_cpuid_phys(fdt.boot_cpuid_phys())
+
+    let rit: devicetree_fdt.MemRsvIter = fdt.mem_reservations()
+    loop {
+        let .Some(rsv) = rit.next()? else { break }
+        w.add_mem_reservation(rsv.address, rsv.size)?
+    }
+
+    let tit: devicetree_fdt.TokenIter = fdt.tokens()
+    loop {
+        let .Some(tok) = tit.next()? else { break }
+        match tok {
+            .BeginNode { name_bytes, .. } => {
+                let _ = w.begin_node_bytes(name_bytes)?
+            },
+            .Prop { name_bytes, value, .. } => {
+                w.property_bytes(name_bytes, value)?
+            },
+            .EndNode { .. } => {
+                w.end_node()?
+            },
+            .Nop => {},
+        }
+    }
+
+    let rebuilt: Vec<u8> = w.finish()?
+
+    // Re-parse rebuilt DTB and fold structural contents (immune to string-table ordering)
+    let re: devicetree_fdt.FdtView = devicetree_fdt.FdtView.parse(rebuilt.view_of())?
+    let h: u64 = mix(h0, 0x57u64)
+    h = mix(h, re.version().to_u64())
+    h = mix(h, re.last_comp_version().to_u64())
+    h = mix(h, re.boot_cpuid_phys().to_u64())
+
+    let re_rsv_count: u64 = 0u64
+    let rrit: devicetree_fdt.MemRsvIter = re.mem_reservations()
+    loop {
+        let .Some(rsv) = rrit.next()? else { break }
+        h = mix(mix(h, rsv.address), rsv.size)
+        re_rsv_count += 1u64
+    }
+    h = mix(h, re_rsv_count)
+
+    let cur_depth: u64 = 0u64
+    let rn: u64 = 0u64
+    let rp: u64 = 0u64
+    let rtit: devicetree_fdt.TokenIter = re.tokens()
+    loop {
+        let .Some(tok) = rtit.next()? else { break }
+        match tok {
+            .BeginNode { name_bytes, depth, .. } => {
+                rn += 1u64
+                h = fold_slice(mix(mix(h, 1u64), depth), name_bytes)
+                cur_depth = depth + 1u64
+            },
+            .Prop { name_bytes, value, .. } => {
+                rp += 1u64
+                h = fold_slice(fold_slice(mix(mix(h, 2u64), cur_depth), name_bytes), value)
+            },
+            .EndNode { depth } => {
+                cur_depth = depth
+                h = mix(mix(h, 3u64), depth)
+            },
+            .Nop => {},
+        }
+    }
+
+    if rn != expected_nodes || rp != expected_props {
+        fail .UnbalancedTree { depth: rn }
+    }
+    mix(mix(h, rn), rp)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { devicetree_fdt.FdtError } {
+    let total: u64 = data.len()
+    if total < 8u64 {
+        fail .Truncated { needed: 8u64, available: total }
+    }
+    if data[0u64] != 0x46u8 || data[1u64] != 0x44u8 || data[2u64] != 0x54u8 || data[3u64] != 0x31u8 {
+        fail .InvalidMagic { found: std.bytes.load_u32_be(data, 0u64) }
+    }
+    let count: u64 = std.bytes.load_u32_le(data, 4u64).to_u64()
+    if count == 0u64 {
+        fail .MissingRootNode
+    }
+
+    let virtio_compat: [u8; 11] = [
+        0x76u8, 0x69u8, 0x72u8, 0x74u8, 0x69u8, 0x6fu8, 0x2cu8, 0x6du8, 0x6du8, 0x69u8, 0x6fu8,
+    ]
+
+    let h: u64 = mix(FNV_OFFSET, count)
+    let pos: u64 = 8u64
+    let phase2_count: u64 = 0u64
+    let bi: u64 = 0u64
+    while bi < count {
+        if pos + 8u64 > total {
+            fail .Truncated { needed: pos + 8u64, available: total }
+        }
+        let raw_len: u64 = std.bytes.load_u32_le(data, pos).to_u64()
+        let flags: u32 = std.bytes.load_u32_le(data, pos + 4u64)
+        pos += 8u64
+        if raw_len < 40u64 || pos + raw_len > total {
+            fail .Truncated { needed: pos + raw_len, available: total }
+        }
+        let blob: [u8] = data[pos..(pos + raw_len)]
+        let next_pos: u64 = devicetree_fdt.align_up8(pos + raw_len)?
+        if next_pos > total {
+            fail .Truncated { needed: next_pos, available: total }
+        }
+        pos = next_pos
+
+        let (h1, nc, pc): (u64, u64, u64) = fold_phase1_reader(h, blob, virtio_compat)?
+        h = h1
+
+        if (flags & 1u32) != 0u32 {
+            h = fold_phase2_writer(h, blob, nc, pc)?
+            phase2_count += 1u64
+        }
+
+        bi += 1u64
+    }
+
+    if pos != total || phase2_count == 0u64 {
+        fail .UnexpectedEof
+    }
+    h = mix(h, phase2_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let r: Result<u64, devicetree_fdt.FdtError> = try { one_call_inner(data)? }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_phase1_smoke(blob: [u8]) -> u64 fails { devicetree_fdt.FdtError } {
+    let virtio_compat: [u8; 11] = [
+        0x76u8, 0x69u8, 0x72u8, 0x74u8, 0x69u8, 0x6fu8, 0x2cu8, 0x6du8, 0x6du8, 0x69u8, 0x6fu8,
+    ]
+    let (h, _, _): (u64, u64, u64) = fold_phase1_reader(FNV_OFFSET, blob, virtio_compat)?
+    h
+}
+
+test "bench_kernel_smoke_devicetree_fdt" {
+    let w: devicetree_fdt.FdtWriter = devicetree_fdt.FdtWriter.new()
+    w.set_boot_cpuid_phys(1u32)
+    w.add_mem_reservation(0x4000_0000u64, 0x10_0000u64)?
+    let root: devicetree_fdt.FdtWriterNode = w.begin_node("")?
+    w.property_u32("#address-cells", 2u32)?
+    w.property_u32("#size-cells", 2u32)?
+    let al: devicetree_fdt.FdtWriterNode = w.begin_node("aliases")?
+    w.property_string("serial0", "/uart@1000")?
+    w.end_node_checked(al)?
+    let ch: devicetree_fdt.FdtWriterNode = w.begin_node("chosen")?
+    w.property_string("bootargs", "console=ttyAMA0")?
+    w.property_string("stdout-path", "/uart@1000")?
+    w.end_node_checked(ch)?
+    let cpus: devicetree_fdt.FdtWriterNode = w.begin_node("cpus")?
+    w.property_u32("#address-cells", 1u32)?
+    w.property_u32("#size-cells", 0u32)?
+    let c0: devicetree_fdt.FdtWriterNode = w.begin_node("cpu@0")?
+    w.property_string("device_type", "cpu")?
+    w.property_u32("reg", 0u32)?
+    w.end_node_checked(c0)?
+    w.end_node_checked(cpus)?
+    let vm: devicetree_fdt.FdtWriterNode = w.begin_node("virtio_mmio@a000000")?
+    w.property_string("compatible", "virtio,mmio")?
+    w.property_array_u64("reg", [0x0a00_0000u64, 0x200u64])?
+    w.end_node_checked(vm)?
+    w.end_node_checked(root)?
+    let dtb: Vec<u8> = w.finish()?
+
+    // Prove Phase 1 Reader executes with 0 heap allocations
+    let p1h: u64 = zero_alloc_phase1_smoke(dtb.view_of())?
+    assert p1h != 0u64
+
+    // Wrap into "FDT1" bundle with flags = 1 (Reader + Writer round-trip)
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("FDT1")
+    b.push_u32_le(1u32)
+    b.push_u32_le(dtb.len().to_u32())
+    b.push_u32_le(1u32)
+    b.push_bytes(dtb.view_of())
+    let rem: u64 = b.len() & 7u64
+    if rem != 0u64 {
+        let p: u64 = 0u64
+        while p < (8u64 - rem) {
+            b.push_byte(0u8)
+            p += 1u64
+        }
+    }
+    let bundle: Vec<u8> = b.into_vec()
+
+    let cs: u64 = one_call(bundle.view_of())
+    assert cs != REJECTED
+    assert run_kernel(bundle.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

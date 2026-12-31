@@ -1,0 +1,194 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_str(h: u64, b: [u8]) -> u64 {
+    fold_bytes(mix(h, b.len()), b)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { edid_display.EdidError } {
+    let n: u64 = data.len()
+    if n < 128u64 || (n % 128u64) != 0u64 {
+        fail .Truncated { needed: 128u64, available: n }
+    }
+    let blocks: u64 = n / 128u64
+    let h: u64 = mix(FNV_OFFSET, blocks)
+    let utf8_buf: [u8; 40] = [0u8; 40]
+
+    let bi: u64 = 0u64
+    while bi < blocks {
+        let off: u64 = bi * 128u64
+        let blk: edid_display.EdidBlockView = edid_display.EdidBlockView.parse(data[off..off + 128u64])?
+
+        // 1. Identification header
+        let hdr: edid_display.EdidHeader = blk.header()
+        h = mix(h, hdr.manufacturer[0u64].to_u64())
+        h = mix(h, hdr.manufacturer[1u64].to_u64())
+        h = mix(h, hdr.manufacturer[2u64].to_u64())
+        h = mix(h, hdr.product_code.to_u64())
+        h = mix(h, hdr.serial_number.to_u64())
+        h = mix(h, hdr.manufacture_week.to_u64())
+        h = mix(h, hdr.manufacture_year_raw.to_u64())
+        h = mix(h, hdr.edid_version.to_u64())
+        h = mix(h, hdr.edid_revision.to_u64())
+
+        // 2. Basic display parameters
+        let disp: edid_display.DisplayParams = blk.display_params()
+        h = mix(h, disp.video_input_raw.to_u64())
+        h = mix(h, disp.max_h_cm.to_u64())
+        h = mix(h, disp.max_v_cm.to_u64())
+        h = mix(h, disp.gamma_raw.to_u64())
+        h = mix(h, disp.features_raw.to_u64())
+
+        // 3. All 4 18-byte descriptor slots
+        let di: u64 = 0u64
+        while di < 4u64 {
+            let .Some(desc) = blk.descriptor(di) else { fail .InvalidTimingParameter }
+            match desc {
+                .DetailedTiming(d) => {
+                    h = mix(h, 1u64)
+                    h = mix(h, d.pixel_clock_khz().to_u64())
+                    h = mix(h, d.h_active.to_u64())
+                    h = mix(h, d.h_blank.to_u64())
+                    h = mix(h, d.v_active.to_u64())
+                    h = mix(h, d.v_blank.to_u64())
+                    h = mix(h, d.h_front_porch.to_u64())
+                    h = mix(h, d.h_sync_width.to_u64())
+                    h = mix(h, d.v_front_porch.to_u64())
+                    h = mix(h, d.v_sync_width.to_u64())
+                    h = mix(h, d.h_size_mm.to_u64())
+                    h = mix(h, d.v_size_mm.to_u64())
+                    h = mix(h, d.h_border.to_u64())
+                    h = mix(h, d.v_border.to_u64())
+                    h = mix(h, d.flags.to_u64())
+                }
+                .Monitor(m) => match m {
+                    .SerialNumber(tv) => {
+                        let len: u64 = tv.write_cp437_utf8_into(mut utf8_buf)?
+                        h = fold_str(mix(h, 2u64), utf8_buf[0u64..len])
+                    }
+                    .UnspecifiedText(tv) => {
+                        let len: u64 = tv.write_cp437_utf8_into(mut utf8_buf)?
+                        h = fold_str(mix(h, 3u64), utf8_buf[0u64..len])
+                    }
+                    .RangeLimits(_) => { h = mix(h, 4u64) }
+                    .ProductName(tv) => {
+                        let len: u64 = tv.write_cp437_utf8_into(mut utf8_buf)?
+                        h = fold_str(mix(h, 5u64), utf8_buf[0u64..len])
+                    }
+                    .WhitePoint(_) => { h = mix(h, 6u64) }
+                    .StandardTimings(_) => { h = mix(h, 7u64) }
+                    .ColorManagement(_) => { h = mix(h, 8u64) }
+                    .CvtTimings(_) => { h = mix(h, 9u64) }
+                    .EstablishedTimingsIII(_) => { h = mix(h, 10u64) }
+                    .Dummy => { h = mix(h, 11u64) }
+                    .ManufacturerDefined { payload, .. } => {
+                        h = fold_bytes(mix(h, 12u64), payload)
+                    }
+                    .Unknown { payload, .. } => {
+                        h = fold_bytes(mix(h, 12u64), payload)
+                    }
+                },
+            }
+            di += 1u64
+        }
+
+        bi += 1u64
+    }
+
+    h = mix(h, blocks)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let r: Result<u64, edid_display.EdidError> = try { one_call_inner(data)? }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+pub fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_edid_display" {
+    let blk: [u8; 128] = [0u8; 128]
+    let dtd: edid_display.DetailedTimingDescriptor = edid_display.DetailedTimingDescriptor {
+        pixel_clock_10khz: 53325u16,
+        h_active: 3840u16,
+        h_blank: 160u16,
+        v_active: 2160u16,
+        v_blank: 62u16,
+        h_front_porch: 48u16,
+        h_sync_width: 32u16,
+        v_front_porch: 3u8,
+        v_sync_width: 5u8,
+        h_size_mm: 697u16,
+        v_size_mm: 392u16,
+        h_border: 0u8,
+        v_border: 0u8,
+        flags: 0x1Eu8,
+    }
+    let name: [u8; 8] = [0x55u8, 0x32u8, 0x37u8, 0x32u8, 0x33u8, 0x51u8, 0x45u8, 0x30u8]
+    let sn: [u8; 8] = [0x44u8, 0x4Cu8, 0x34u8, 0x4Bu8, 0x30u8, 0x30u8, 0x30u8, 0x31u8]
+    let _ = edid_display.SliceEdidWriter.write_base_block(mut blk, edid_display.BaseBlockSpec {
+        manufacturer: [0x44u8, 0x45u8, 0x4Cu8],
+        product_code: 0x1000u16,
+        serial_number: 0x10000000u32,
+        descriptors: [
+            .DetailedTiming(dtd),
+            .ProductName(name),
+            .SerialNumber(sn),
+            .Dummy,
+        ],
+    })?
+
+    let cs: u64 = zero_alloc_one_call(blk)
+    assert cs != REJECTED
+    assert run_kernel(blk, 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call([0u8; 64]) == REJECTED
+}

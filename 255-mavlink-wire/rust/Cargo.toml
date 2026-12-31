@@ -1,0 +1,29 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official upstream Rust MAVLink protocol stack (`mavlink/rust-mavlink`,
+# MIT OR Apache-2.0, 1M+ downloads on crates.io).
+# `default-features = false, features = ["embedded", "dialect-common", "mav2-message-extensions"]`
+# compiles purely `#![no_std]` (stack-allocated 280B FrameDecoder, `embedded-io`
+# slice `Read`, `crc-any`, `bitflags`, zero TCP/UDP/serial/tokio/fs/time deps),
+# so both native Linux x86_64 and freestanding `wasm32-unknown-unknown` compile
+# cleanly with 0 host imports.
+mavlink = { version = "0.21.1", default-features = false, features = ["embedded", "dialect-common", "mav2-message-extensions"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

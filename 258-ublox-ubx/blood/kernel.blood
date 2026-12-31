@@ -1,0 +1,274 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_str(h: u64, s: [u8]) -> u64 {
+    fold_bytes(mix(h, s.len()), s)
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { ublox_ubx.UbxError } {
+    let it: ublox_ubx.UbxFrameIter = ublox_ubx.UbxFrameIter.strict(data)
+    let h: u64 = FNV_OFFSET
+    let count: u64 = 0u64
+
+    loop {
+        let .Some(frame) = it.next()? else { break }
+        count += 1u64
+        let tag: u64 = (frame.msg_class.to_u64() << 8u64) | frame.msg_id.to_u64()
+        h = mix(h, tag)
+        h = mix(h, frame.payload.len())
+
+        match frame.decode()? {
+            .NavPvt(p) => {
+                h = mix(h, p.itow().to_u64())
+                h = mix(h, p.year().to_u64())
+                h = mix(h, p.month().to_u64())
+                h = mix(h, p.day().to_u64())
+                h = mix(h, p.hour().to_u64())
+                h = mix(h, p.min().to_u64())
+                h = mix(h, p.sec().to_u64())
+                h = mix(h, p.valid_raw().to_u64())
+                h = mix(h, p.time_accuracy_ns().to_u64())
+                h = mix(h, p.nanosec().to_u32().to_u64())
+                h = mix(h, p.fix_type_raw().to_u64())
+                h = mix(h, p.flags_raw().to_u64())
+                h = mix(h, p.flags2_raw().to_u64())
+                h = mix(h, p.num_satellites().to_u64())
+                h = mix(h, p.lon_raw().to_u32().to_u64())
+                h = mix(h, p.lat_raw().to_u32().to_u64())
+                h = mix(h, p.height_mm().to_u32().to_u64())
+                h = mix(h, p.height_msl_mm().to_u32().to_u64())
+                h = mix(h, p.h_acc_mm().to_u64())
+                h = mix(h, p.v_acc_mm().to_u64())
+                h = mix(h, p.vel_north_mms().to_u32().to_u64())
+                h = mix(h, p.vel_east_mms().to_u32().to_u64())
+                h = mix(h, p.vel_down_mms().to_u32().to_u64())
+                h = mix(h, p.g_speed_mms().to_u32().to_u64())
+                h = mix(h, p.head_mot_raw().to_u32().to_u64())
+                h = mix(h, p.s_acc_mms().to_u64())
+                h = mix(h, p.head_acc_raw().to_u64())
+                h = mix(h, p.pdop_raw().to_u64())
+                h = mix(h, p.flags3_raw().to_u64())
+                h = mix(h, p.head_veh_raw().to_u32().to_u64())
+                h = mix(h, p.mag_dec_raw().to_u16().to_u64())
+                h = mix(h, p.mag_acc_raw().to_u64())
+            }
+            .NavPosLlh(p) => {
+                h = mix(h, p.itow().to_u64())
+                h = mix(h, p.lon_raw().to_u32().to_u64())
+                h = mix(h, p.lat_raw().to_u32().to_u64())
+                h = mix(h, p.height_mm().to_u32().to_u64())
+                h = mix(h, p.height_msl_mm().to_u32().to_u64())
+                h = mix(h, p.h_acc_mm().to_u64())
+                h = mix(h, p.v_acc_mm().to_u64())
+            }
+            .NavStatus(p) => {
+                h = mix(h, p.itow().to_u64())
+                h = mix(h, p.fix_type_raw().to_u64())
+                h = mix(h, p.flags_raw().to_u64())
+                h = mix(h, p.fix_stat_raw().to_u64())
+                h = mix(h, p.flags2_raw().to_u64())
+                h = mix(h, p.ttff_ms().to_u64())
+                h = mix(h, p.uptime_ms().to_u64())
+            }
+            .NavDop(p) => {
+                h = mix(h, p.itow().to_u64())
+                h = mix(h, p.gdop_raw().to_u64())
+                h = mix(h, p.pdop_raw().to_u64())
+                h = mix(h, p.tdop_raw().to_u64())
+                h = mix(h, p.vdop_raw().to_u64())
+                h = mix(h, p.hdop_raw().to_u64())
+                h = mix(h, p.ndop_raw().to_u64())
+                h = mix(h, p.edop_raw().to_u64())
+            }
+            .NavVelNed(p) => {
+                h = mix(h, p.itow().to_u64())
+                h = mix(h, p.vel_north_cms().to_u32().to_u64())
+                h = mix(h, p.vel_east_cms().to_u32().to_u64())
+                h = mix(h, p.vel_down_cms().to_u32().to_u64())
+                h = mix(h, p.speed_3d_cms().to_u64())
+                h = mix(h, p.g_speed_cms().to_u64())
+                h = mix(h, p.heading_raw().to_u32().to_u64())
+                h = mix(h, p.s_acc_cms().to_u64())
+                h = mix(h, p.c_acc_raw().to_u64())
+            }
+            .NavTimeUtc(p) => {
+                h = mix(h, p.itow().to_u64())
+                h = mix(h, p.t_acc_ns().to_u64())
+                h = mix(h, p.nanos().to_u32().to_u64())
+                h = mix(h, p.year().to_u64())
+                h = mix(h, p.month().to_u64())
+                h = mix(h, p.day().to_u64())
+                h = mix(h, p.hour().to_u64())
+                h = mix(h, p.min().to_u64())
+                h = mix(h, p.sec().to_u64())
+                h = mix(h, p.valid_raw().to_u64())
+            }
+            .NavSat(s) => {
+                h = mix(h, s.itow().to_u64())
+                h = mix(h, s.version().to_u64())
+                h = mix(h, s.num_svs().to_u64())
+                let sit: ublox_ubx.NavSatItemIter = s.svs()
+                let n_sv: u64 = 0u64
+                loop {
+                    let .Some(sv) = sit.next() else { break }
+                    n_sv += 1u64
+                    h = mix(h, sv.gnss_id_raw().to_u64())
+                    h = mix(h, sv.sv_id().to_u64())
+                    h = mix(h, sv.cno().to_u64())
+                    h = mix(h, sv.elev().to_u8().to_u64())
+                    h = mix(h, sv.azim().to_u16().to_u64())
+                    h = mix(h, sv.pr_res().to_u16().to_u64())
+                    h = mix(h, sv.flags_raw().to_u64())
+                }
+                h = mix(h, n_sv)
+            }
+            .RxmRawx(r) => {
+                h = mix(h, r.rcv_tow_bits())
+                h = mix(h, r.week().to_u64())
+                h = mix(h, r.leap_s().to_u8().to_u64())
+                h = mix(h, r.num_meas().to_u64())
+                h = mix(h, r.rec_stat_raw().to_u64())
+                h = mix(h, r.version().to_u64())
+                let mit: ublox_ubx.RxmRawxMeasIter = r.measurements()
+                let n_meas: u64 = 0u64
+                loop {
+                    let .Some(m) = mit.next() else { break }
+                    n_meas += 1u64
+                    h = mix(h, m.pr_mes_bits())
+                    h = mix(h, m.cp_mes_bits())
+                    h = mix(h, m.do_mes_bits().to_u64())
+                    h = mix(h, m.gnss_id_raw().to_u64())
+                    h = mix(h, m.sv_id().to_u64())
+                    h = mix(h, m.freq_id().to_u64())
+                    h = mix(h, m.lock_time_ms().to_u64())
+                    h = mix(h, m.cno().to_u64())
+                    h = mix(h, m.pr_stdev_raw().to_u64())
+                    h = mix(h, m.cp_stdev_raw().to_u64())
+                    h = mix(h, m.do_stdev_raw().to_u64())
+                    h = mix(h, m.trk_stat_raw().to_u64())
+                }
+                h = mix(h, n_meas)
+            }
+            .MonVer(mv) => {
+                h = fold_str(h, mv.sw_version_bytes())
+                h = fold_str(h, mv.hw_version_bytes())
+                let eit: ublox_ubx.MonVerExtIter = mv.extensions()
+                let n_ext: u64 = 0u64
+                loop {
+                    let .Some(ext) = eit.next() else { break }
+                    n_ext += 1u64
+                    h = fold_str(h, ext)
+                }
+                h = mix(h, n_ext)
+            }
+            .AckAck(a) => {
+                h = mix(h, a.ack_class().to_u64())
+                h = mix(h, a.ack_id().to_u64())
+            }
+            .AckNak(n) => {
+                h = mix(h, n.nak_class().to_u64())
+                h = mix(h, n.nak_id().to_u64())
+            }
+            .TimTp(tp) => {
+                h = mix(h, tp.tow_ms().to_u64())
+                h = mix(h, tp.tow_sub_ms().to_u64())
+                h = mix(h, tp.q_err_ps().to_u32().to_u64())
+                h = mix(h, tp.week().to_u64())
+                h = mix(h, tp.flags_raw().to_u64())
+                h = mix(h, tp.ref_info_raw().to_u64())
+            }
+            _ => {
+                fail .UnknownPacket { msg_class: frame.msg_class, msg_id: frame.msg_id }
+            }
+        }
+    }
+
+    if count == 0u64 {
+        return REJECTED
+    }
+    h = mix(h, count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let r: Result<u64, ublox_ubx.UbxError> = try { one_call_inner(data)? }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let seed64: u64 = seed.to_u64()
+    let i: u64 = 0u64
+    let limit: u64 = iters.to_u64()
+    while i < limit {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ seed64 ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_and_zero_alloc_proof" {
+    let buf: [u8; 1024] = [0u8; 1024]
+    let w: ublox_ubx.SliceUbxWriter = ublox_ubx.SliceUbxWriter.new()
+    w.write_nav_pvt(mut buf, ublox_ubx.NavPvtSpec { itow: 345_600_000u32, num_satellites: 18u8 })?
+    w.write_nav_pos_llh(mut buf, ublox_ubx.NavPosLlhSpec { itow: 345_600_000u32 })?
+    w.write_nav_status(mut buf, ublox_ubx.NavStatusSpec { itow: 345_600_000u32 })?
+    w.write_nav_dop(mut buf, ublox_ubx.NavDopSpec { itow: 345_600_000u32 })?
+    w.write_nav_vel_ned(mut buf, ublox_ubx.NavVelNedSpec { itow: 345_600_000u32 })?
+    w.write_nav_time_utc(mut buf, ublox_ubx.NavTimeUtcSpec { itow: 345_600_000u32 })?
+    w.write_nav_sat(mut buf, 345_600_000u32, 1u8, [ublox_ubx.NavSatItemSpec {}])?
+    w.write_rxm_rawx(
+        mut buf,
+        ublox_ubx.RxmRawxHeaderSpec { rcv_tow_bits: std.f64.to_bits(345_600.0f64) },
+        [ublox_ubx.RxmRawxMeasSpec { pr_mes_bits: std.f64.to_bits(20_100_000.0f64) }],
+    )?
+    w.write_mon_ver(mut buf, b"EXT CORE 1.00", b"00190000", [b"PROTVER=27.31"])?
+    w.write_ack_ack(mut buf, ublox_ubx.CLASS_CFG, ublox_ubx.MSG_CFG_RATE)?
+    w.write_ack_nak(mut buf, ublox_ubx.CLASS_CFG, ublox_ubx.MSG_CFG_MSG)?
+    w.write_tim_tp(mut buf, ublox_ubx.TimTpSpec { tow_ms: 345_600_000u32 })?
+
+    let sample: [u8] = buf[0u64..w.written_len()]
+    let cs: u64 = zero_alloc_one_call(sample)
+    assert cs != REJECTED
+    assert run_kernel(sample, 0u32, 1u32) == cs
+    let bad: [u8; 1] = [0u8]
+    assert one_call(bad) == REJECTED
+}

@@ -1,0 +1,28 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official DMTF SMBIOS Rust library (`jrgerber/smbios-lib`, MIT, 2.59M+ downloads).
+# `smbios-lib 0.9.4` declares no optional feature flags; platform OS deps (`libc`,
+# `core-foundation`, `io-kit-sys`, `mach2`) are strictly cfg-gated to Windows/macOS/iOS,
+# so in-memory parsing (`SMBiosEntryPoint64::try_from` + `SMBiosData::from_vec_and_version`)
+# compiles cleanly on both Linux x86_64 and freestanding `wasm32-unknown-unknown`
+# with 0 host imports.
+smbios-lib = { version = "0.9.4", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

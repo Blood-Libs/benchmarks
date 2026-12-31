@@ -1,0 +1,89 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { deb822_dpkg.DebError } {
+    if data.is_empty() {
+        return REJECTED
+    }
+    let (h, para_count): (u64, u64) = deb822_dpkg.fold_deb822_stream_counted(data, FNV_OFFSET)?
+    if para_count == 0u64 {
+        return REJECTED
+    }
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        deb822_dpkg.DebError.InvalidUtf8 { .. }
+        | deb822_dpkg.DebError.InvalidVersion { .. }
+        | deb822_dpkg.DebError.EpochOverflow { .. }
+        | deb822_dpkg.DebError.UnexpectedIndent { .. }
+        | deb822_dpkg.DebError.MissingColon { .. }
+        | deb822_dpkg.DebError.InvalidFieldName { .. }
+        | deb822_dpkg.DebError.EmptyContinuationLine { .. }
+        | deb822_dpkg.DebError.InvalidRelation { .. }
+        | deb822_dpkg.DebError.BufferTooSmall { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_deb822_dpkg" {
+    let sample: str = """
+# Synthetic Debian Packages smoke fixture
+Package: libdemo-core1
+Version: 1:2.0+dfsg-1~bpo12+1
+Architecture: amd64
+Maintainer: Example Maintainer <pkg-maint@example.org>
+Installed-Size: 512
+Depends:
+ libc6 (>= 2.36),
+ libssl3 (>= 3.0.0)
+Section: libs
+Priority: optional
+Homepage: https://packages.example.org/libdemo-core1
+Description: core library for Deb822 benchmarks
+ Provides fast streaming parsers for Debian control files.
+ .
+ Includes strict dpkg version comparison.
+
+Package: demo-cli
+Version: 2:5.10.0-1~bpo12+1
+Architecture: amd64
+Maintainer: Example Maintainer <pkg-maint@example.org>
+Installed-Size: 204
+Depends: libdemo-core1 (= 1:2.0+dfsg-1~bpo12+1)
+Section: utils
+Priority: optional
+Description: command-line tool for package inspection
+"""
+    let cs: u64 = zero_alloc_one_call(sample)
+    assert cs != REJECTED
+    assert run_kernel(sample, 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("# only comments\n") == REJECTED
+}

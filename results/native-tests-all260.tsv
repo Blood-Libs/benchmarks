@@ -249,3 +249,13 @@ repo	exit_code	elapsed_s	summary
 248-oci-spec	0	1.23	ok listed=0 picked=48 executed=48 passed=48 failed=0 skipped=0 refused=0
 249-git-mailmap	0	0.97	ok listed=0 picked=42 executed=42 passed=42 failed=0 skipped=0 refused=0
 250-proguard-map	0	1.14	ok listed=0 picked=47 executed=47 passed=47 failed=0 skipped=0 refused=0
+251-grok-patterns	0	3.47	ok listed=0 picked=56 executed=56 passed=56 failed=0 skipped=0 refused=0 
+252-devicetree-fdt	0	1.11	ok listed=0 picked=51 executed=51 passed=51 failed=0 skipped=0 refused=0
+253-smbios-dmi	0	1.09	ok listed=0 picked=51 executed=51 passed=51 failed=0 skipped=0 refused=0
+254-netrc-auth	0	0.75	ok listed=0 picked=42 executed=42 passed=42 failed=0 skipped=0 refused=0
+255-mavlink-wire	0	0.90	ok listed=0 picked=48 executed=48 passed=48 failed=0 skipped=0 refused=0
+256-logfmt-kv	0	0.92	ok listed=0 picked=46 executed=46 passed=46 failed=0 skipped=0 refused=0
+257-deb822-dpkg	0	1.02	ok listed=0 picked=50 executed=50 passed=50 failed=0 skipped=0 refused=0
+258-ublox-ubx	0	1.33	ok listed=0 picked=54 executed=54 passed=54 failed=0 skipped=0 refused=0
+259-edid-display	0	1.06	ok listed=0 picked=52 executed=52 passed=52 failed=0 skipped=0 refused=0
+260-someip-wire	0	0.99	ok listed=0 picked=48 executed=48 passed=48 failed=0 skipped=0 refused=0

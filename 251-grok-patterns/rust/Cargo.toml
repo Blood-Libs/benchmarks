@@ -1,0 +1,27 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Upstream `grok 2.4.1` (`mmastrac/grok`, Apache-2.0, 10.5M+ downloads on crates.io).
+# `default-features = false, features = ["regex"]` disables C `onig` and selects the
+# pure-Rust linear `regex 1` engine (`std`, `unicode`, `perf`, `perf-dfa-full`); `glob`
+# is build-dependency only (`build.rs`), so `grok 2.4.1` compiles freestanding to
+# `wasm32-unknown-unknown` with 0 host imports.
+grok = { version = "2.4.1", default-features = false, features = ["regex"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

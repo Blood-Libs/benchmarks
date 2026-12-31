@@ -1,0 +1,379 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_str(h: u64, s: [u8]) -> u64 {
+    fold_bytes(mix(h, s.len()), s)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_str(h: u64, s: Option<[u8]>) -> u64 {
+    match s {
+        .Some(b) => fold_str(h, b),
+        .None => mix(h, 0xFFFF_FFFFu64),
+    }
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { smbios_dmi.SmbiosError } {
+    let n: u64 = data.len()
+    if n < 8u64 {
+        fail .Truncated { needed: 8u64, available: n }
+    }
+    if data[0u64] != 0x53u8
+        || data[1u64] != 0x4Du8
+        || data[2u64] != 0x42u8
+        || data[3u64] != 0x31u8
+    {
+        fail .InvalidAnchor
+    }
+
+    let machine_count: u64 = std.bytes.load_u32_le(data, 4u64).to_u64()
+    let pos: u64 = 8u64
+    let h: u64 = FNV_OFFSET
+    h = mix(h, machine_count)
+    let total_structs: u64 = 0u64
+
+    let m: u64 = 0u64
+    while m < machine_count {
+        if pos + 6u64 > n {
+            fail .Truncated { needed: pos + 6u64, available: n }
+        }
+        let ep_len: u64 = std.bytes.load_u16_le(data, pos).to_u64()
+        let tbl_len: u64 = std.bytes.load_u32_le(data, pos + 2u64).to_u64()
+        pos += 6u64
+        if pos + ep_len + tbl_len > n {
+            fail .Truncated { needed: pos + ep_len + tbl_len, available: n }
+        }
+        let ep_bytes: [u8] = data[pos..pos + ep_len]
+        pos += ep_len
+        let tbl_bytes: [u8] = data[pos..pos + tbl_len]
+        pos += tbl_len
+
+        // 1. Validate 64-bit SMBIOS 3.x Entry Point (`_SM3_`, checksum + version)
+        let ep: smbios_dmi.SmbiosEntryPoint64 = smbios_dmi.SmbiosEntryPoint64.parse(ep_bytes)?
+        h = mix(h, ep.major.to_u64())
+        h = mix(h, ep.minor.to_u64())
+        h = mix(h, ep.docrev.to_u64())
+        h = mix(h, ep.table_max_size.to_u64())
+        h = mix(h, ep.table_address)
+
+        // 2. Zero-alloc table traversal & typed dispatch across all SMBIOS structures
+        let tbl: smbios_dmi.SmbiosTableView = smbios_dmi.SmbiosTableView.from_entry_point64(ep, tbl_bytes)
+        let it: smbios_dmi.StructureIter = tbl.iter()
+        let m_structs: u64 = 0u64
+
+        loop {
+            let .Some(raw) = it.next() else { break }
+            m_structs += 1u64
+            h = mix(h, raw.struct_type().to_u64())
+            h = mix(h, raw.length().to_u64())
+            h = mix(h, raw.handle().to_u64())
+
+            match raw.to_typed() {
+                .BiosInfo(b) => {
+                    h = fold_opt_str(h, b.vendor())
+                    h = fold_opt_str(h, b.version())
+                    h = fold_opt_str(h, b.release_date())
+                    h = mix(h, (b.starting_address_segment() ?? 0u16).to_u64())
+                    let rom_kb: u64 = match b.rom_size() {
+                        .Some(.Kilobytes(kb)) => kb.to_u64(),
+                        .Some(.SeeExtendedRomSize) => match b.extended_rom_size() {
+                            .Some(.Megabytes(mb)) => mb.to_u64() * 1024u64,
+                            .Some(.Gigabytes(gb)) => gb.to_u64() * 1024u64 * 1024u64,
+                            _ => 0u64,
+                        },
+                        _ => 0u64,
+                    }
+                    h = mix(h, rom_kb)
+                    h = mix(h, (b.characteristics_low() ?? 0u32).to_u64())
+                    h = mix(h, (b.characteristics_ext1() ?? 0u8).to_u64())
+                    h = mix(h, (b.characteristics_ext2() ?? 0u8).to_u64())
+                    h = mix(h, (b.major_release() ?? 0u8).to_u64())
+                    h = mix(h, (b.minor_release() ?? 0u8).to_u64())
+                    h = mix(h, (b.ec_major_release() ?? 0u8).to_u64())
+                    h = mix(h, (b.ec_minor_release() ?? 0u8).to_u64())
+                }
+                .SystemInfo(s) => {
+                    h = fold_opt_str(h, s.manufacturer())
+                    h = fold_opt_str(h, s.product_name())
+                    h = fold_opt_str(h, s.version())
+                    h = fold_opt_str(h, s.serial_number())
+                    h = fold_opt_str(h, s.sku_number())
+                    h = fold_opt_str(h, s.family())
+                    if s.uuid() is .Some(u) {
+                        h = fold_bytes(h, u.bytes)
+                        h = mix(h, u.time_low().to_u64())
+                        h = mix(h, u.time_mid().to_u64())
+                        h = mix(h, u.time_hi_and_version().to_u64())
+                    }
+                    h = mix(h, (s.wake_up_type() ?? 0u8).to_u64())
+                }
+                .BaseboardInfo(bb) => {
+                    h = fold_opt_str(h, bb.manufacturer())
+                    h = fold_opt_str(h, bb.product())
+                    h = fold_opt_str(h, bb.version())
+                    h = fold_opt_str(h, bb.serial_number())
+                    h = fold_opt_str(h, bb.asset_tag())
+                    h = fold_opt_str(h, bb.location_in_chassis())
+                    h = mix(h, (bb.feature_flags() ?? 0u8).to_u64())
+                    h = mix(h, (bb.chassis_handle() ?? 0u16).to_u64())
+                    h = mix(h, (bb.board_type() ?? 0u8).to_u64())
+                }
+                .ChassisInfo(ch) => {
+                    h = fold_opt_str(h, ch.manufacturer())
+                    h = fold_opt_str(h, ch.version())
+                    h = fold_opt_str(h, ch.serial_number())
+                    h = fold_opt_str(h, ch.asset_tag())
+                    h = fold_opt_str(h, ch.sku_number())
+                    h = mix(h, (ch.chassis_type_raw() ?? 0u8).to_u64())
+                    h = mix(h, (ch.bootup_state() ?? 0u8).to_u64())
+                    h = mix(h, (ch.power_supply_state() ?? 0u8).to_u64())
+                    h = mix(h, (ch.thermal_state() ?? 0u8).to_u64())
+                    h = mix(h, (ch.security_status() ?? 0u8).to_u64())
+                    h = mix(h, (ch.oem_defined() ?? 0u32).to_u64())
+                    h = mix(h, (ch.height() ?? 0u8).to_u64())
+                    h = mix(h, (ch.power_cords() ?? 0u8).to_u64())
+                }
+                .ProcessorInfo(cpu) => {
+                    h = fold_opt_str(h, cpu.socket_designation())
+                    h = fold_opt_str(h, cpu.manufacturer())
+                    h = fold_opt_str(h, cpu.version())
+                    h = fold_opt_str(h, cpu.serial_number())
+                    h = fold_opt_str(h, cpu.asset_tag())
+                    h = fold_opt_str(h, cpu.part_number())
+                    h = mix(h, (cpu.processor_type() ?? 0u8).to_u64())
+                    h = mix(h, (cpu.family() ?? 0u8).to_u64())
+                    if cpu.processor_id_bytes() is .Some(pid) {
+                        h = fold_bytes(h, pid)
+                    }
+                    h = mix(h, (cpu.external_clock() ?? 0u16).to_u64())
+                    h = mix(h, (cpu.max_speed() ?? 0u16).to_u64())
+                    h = mix(h, (cpu.current_speed() ?? 0u16).to_u64())
+                    h = mix(h, (cpu.status() ?? 0u8).to_u64())
+                    h = mix(h, (cpu.upgrade() ?? 0u8).to_u64())
+                    h = mix(h, (cpu.l1_cache_handle() ?? 0u16).to_u64())
+                    h = mix(h, (cpu.l2_cache_handle() ?? 0u16).to_u64())
+                    h = mix(h, (cpu.l3_cache_handle() ?? 0u16).to_u64())
+                    h = mix(h, (cpu.effective_core_count() ?? 0u16).to_u64())
+                    h = mix(h, (cpu.effective_core_enabled() ?? 0u16).to_u64())
+                    h = mix(h, (cpu.effective_thread_count() ?? 0u16).to_u64())
+                    h = mix(h, (cpu.family2() ?? 0u16).to_u64())
+                }
+                .CacheInfo(c) => {
+                    h = fold_opt_str(h, c.socket_designation())
+                    h = mix(h, (c.config() ?? 0u16).to_u64())
+                    h = mix(h, c.effective_max_size_kb() ?? 0u64)
+                    h = mix(h, c.effective_installed_size_kb() ?? 0u64)
+                    h = mix(h, (c.error_correction() ?? 0u8).to_u64())
+                    h = mix(h, (c.cache_type() ?? 0u8).to_u64())
+                    h = mix(h, (c.associativity() ?? 0u8).to_u64())
+                }
+                .SystemSlot(sl) => {
+                    h = fold_opt_str(h, sl.designation())
+                    h = mix(h, (sl.slot_type() ?? 0u8).to_u64())
+                    h = mix(h, (sl.data_bus_width() ?? 0u8).to_u64())
+                    h = mix(h, (sl.current_usage() ?? 0u8).to_u64())
+                    h = mix(h, (sl.slot_length() ?? 0u8).to_u64())
+                    if sl.slot_id_bytes() is .Some(sid) {
+                        h = fold_bytes(h, sid)
+                    }
+                    h = mix(h, (sl.segment_group() ?? 0xFFFFu16).to_u64())
+                    h = mix(h, (sl.bus() ?? 0xFFu8).to_u64())
+                    h = mix(h, (sl.device_function() ?? 0xFFu8).to_u64())
+                }
+                .OemStrings(oem) => {
+                    h = mix(h, (oem.count() ?? 0u8).to_u64())
+                    let sit: smbios_dmi.StringIter = oem.iter()
+                    loop {
+                        let .Some(s) = sit.next() else { break }
+                        h = fold_str(h, s)
+                    }
+                }
+                .PhysicalMemoryArray(ma) => {
+                    h = mix(h, (ma.location() ?? 0u8).to_u64())
+                    h = mix(h, (ma.use_kind() ?? 0u8).to_u64())
+                    h = mix(h, (ma.error_correction() ?? 0u8).to_u64())
+                    h = mix(h, ma.effective_max_capacity_bytes() ?? 0u64)
+                    h = mix(h, (ma.number_of_devices() ?? 0u16).to_u64())
+                }
+                .MemoryDevice(d) => {
+                    h = fold_opt_str(h, d.device_locator())
+                    h = fold_opt_str(h, d.bank_locator())
+                    h = fold_opt_str(h, d.manufacturer())
+                    h = fold_opt_str(h, d.serial_number())
+                    h = fold_opt_str(h, d.asset_tag())
+                    h = fold_opt_str(h, d.part_number())
+                    h = mix(h, (d.array_handle() ?? 0u16).to_u64())
+                    h = mix(h, (d.total_width() ?? 0u16).to_u64())
+                    h = mix(h, (d.data_width() ?? 0u16).to_u64())
+                    h = mix(h, d.size_mb() ?? 0xFFFF_FFFFu64)
+                    h = mix(h, (d.form_factor() ?? 0u8).to_u64())
+                    h = mix(h, (d.memory_type() ?? 0u8).to_u64())
+                    h = mix(h, (d.speed_mts() ?? 0u16).to_u64())
+                    h = mix(h, (d.attributes() ?? 0u8).to_u64())
+                    h = mix(h, (d.configured_speed_mts() ?? 0u16).to_u64())
+                    h = mix(h, (d.min_voltage_mv() ?? 0u16).to_u64())
+                    h = mix(h, (d.max_voltage_mv() ?? 0u16).to_u64())
+                    h = mix(h, (d.configured_voltage_mv() ?? 0u16).to_u64())
+                }
+                .MemoryArrayMappedAddr(mm) => {
+                    h = mix(h, (mm.starting_address_kb() ?? 0u32).to_u64())
+                    h = mix(h, (mm.ending_address_kb() ?? 0u32).to_u64())
+                    h = mix(h, (mm.array_handle() ?? 0u16).to_u64())
+                    h = mix(h, (mm.partition_width() ?? 0u8).to_u64())
+                    h = mix(h, mm.ext_starting_address() ?? 0u64)
+                    h = mix(h, mm.ext_ending_address() ?? 0u64)
+                }
+                .SystemBootInfo(sb) => {
+                    h = fold_opt_str(h, sb.boot_status_bytes())
+                }
+                .OnboardExtended(ob) => {
+                    h = fold_opt_str(h, ob.reference_designation())
+                    h = mix(h, (ob.device_type_raw() ?? 0u8).to_u64())
+                    h = mix(h, (ob.device_type_instance() ?? 0u8).to_u64())
+                    h = mix(h, (ob.segment_group() ?? 0xFFFFu16).to_u64())
+                    h = mix(h, (ob.bus() ?? 0xFFu8).to_u64())
+                    h = mix(h, (ob.device_function() ?? 0xFFu8).to_u64())
+                }
+                .TpmDevice(tpm) => {
+                    if tpm.vendor_id() is .Some(vid) {
+                        h = fold_bytes(h, vid)
+                    }
+                    h = mix(h, (tpm.major_spec_version() ?? 0u8).to_u64())
+                    h = mix(h, (tpm.minor_spec_version() ?? 0u8).to_u64())
+                    h = mix(h, (tpm.firmware_version_1() ?? 0u32).to_u64())
+                    h = mix(h, (tpm.firmware_version_2() ?? 0u32).to_u64())
+                    h = fold_opt_str(h, tpm.description())
+                    h = mix(h, tpm.characteristics() ?? 0u64)
+                    h = mix(h, (tpm.oem_defined() ?? 0u32).to_u64())
+                }
+                .EndOfTable(_) => {
+                    h = mix(h, 0x7Fu64)
+                }
+                _ => {}
+            }
+        }
+        h = mix(h, m_structs)
+        total_structs += m_structs
+        m += 1u64
+    }
+
+    h = mix(h, total_structs)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    let r: Result<u64, smbios_dmi.SmbiosError> = try { one_call_inner(data)? }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+pub fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_smbios_dmi" {
+    let w: smbios_dmi.SmbiosWriter = smbios_dmi.SmbiosWriter.new()
+    w.write_bios_info(smbios_dmi.BiosInfoSpec {
+        handle: 0x0000u16,
+        vendor: "AMI",
+        version: "3.6",
+        release_date: "01/01/2026",
+        rom_size_raw: 0xFFu8,
+        extended_rom_size_raw: 0x0020u16,
+    })?
+    w.write_system_info(smbios_dmi.SystemInfoSpec {
+        handle: 0x0001u16,
+        manufacturer: "Supermicro",
+        product_name: "AS-2125HS",
+        uuid: smbios_dmi.SystemUuid {
+            bytes: [
+                0x33u8, 0x22u8, 0x11u8, 0x00u8,
+                0x55u8, 0x44u8, 0x77u8, 0x66u8,
+                0x88u8, 0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8,
+            ],
+        },
+    })?
+    w.write_processor_info(smbios_dmi.ProcessorInfoSpec {
+        handle: 0x0004u16,
+        socket_designation: "CPU0",
+        core_count: 0xFFu8,
+        core_enabled: 0xFFu8,
+        thread_count: 0xFFu8,
+        core_count2: 288u16,
+        core_enabled2: 288u16,
+        thread_count2: 576u16,
+    })?
+    w.write_memory_device(smbios_dmi.MemoryDeviceSpec {
+        handle: 0x0011u16,
+        device_locator: "DIMMA1",
+        size_raw: 0x7FFFu16,
+        extended_size_mb: 65536u32,
+    })?
+    w.write_tpm_device(smbios_dmi.TpmDeviceSpec {
+        handle: 0x002Bu16,
+        description: "TPM 2.0",
+    })?
+    w.write_end_of_table(0x007Fu16)
+
+    let ep: [u8; 24] = w.encode_entry_point64(3u8, 6u8, 0u8, 0x7E00_0000u64)?
+    let tbl: Vec<u8> = w.into_vec()
+
+    let bundle: std.bytes.Bytes = std.bytes.Bytes.new()
+    bundle.push_str("SMB1")
+    bundle.push_u32_le(1u32)
+    bundle.push_u16_le(24u16)
+    bundle.push_u32_le(tbl.len().to_u32())
+    bundle.push_bytes(ep)
+    bundle.push_bytes(tbl.view_of())
+
+    let cs: u64 = zero_alloc_one_call(bundle.view_of())
+    assert cs != REJECTED
+    assert run_kernel(bundle.view_of(), 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+}

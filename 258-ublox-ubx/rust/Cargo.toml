@@ -1,0 +1,29 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official upstream u-blox UBX GNSS protocol crate (`ublox-rs/ublox`, MIT, 128K+ downloads).
+# `default-features = false, features = ["ubx_proto27"]` selects `#![no_std]` mode with
+# UBX Protocol Version 27 (u-blox 9 / ZED-F9P) and disables `std`/`alloc`/`serde`.
+# Runtime dependencies (`bitflags 2`, `num-traits 0.2` no-std, `chrono 0.4` no-std with
+# features = []) contain zero OS/FS/clock/RNG syscalls and zero JS/WASM bindings, so
+# `Parser::new(FixedLinearBuffer::new(&mut scratch))` compiles freestanding on both
+# Linux x86_64 and `wasm32-unknown-unknown` with 0 host imports and 0 heap allocations.
+ublox = { version = "0.10.0", default-features = false, features = ["ubx_proto27"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

@@ -1,0 +1,27 @@
+[package]
+name = "bench_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "bench_rust"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "native"
+path = "src/bin/native.rs"
+
+[dependencies]
+# Official AUTOSAR SOME/IP + SOME/IP-TP + SOME/IP-SD Rust parser
+# (`JulianSchmid/someip-parse-rs`, MIT OR Apache-2.0, 63K+ downloads).
+# `default-features = false` compiles in pure `#![no_std]` with zero heap
+# allocations (single pure-Rust dep `arrayvec 0.7.8`), supporting both Linux
+# x86_64 and freestanding `wasm32-unknown-unknown` with 0 host imports.
+someip_parse = { version = "0.7.2", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

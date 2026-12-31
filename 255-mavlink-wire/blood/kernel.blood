@@ -1,0 +1,372 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix_i8(h: u64, v: i8) -> u64 {
+    mix(h, v.to_u8().to_u64())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix_i16(h: u64, v: i16) -> u64 {
+    mix(h, v.to_u16().to_u64())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix_i32(h: u64, v: i32) -> u64 {
+    mix(h, v.to_u32().to_u64())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix_f32(h: u64, v: f32) -> u64 {
+    mix(h, v.to_bits().to_u64())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fold_common_message(h0: u64, msg: mavlink_wire.CommonMessage) -> u64 {
+    let h: u64 = h0
+    match msg {
+        .Heartbeat(m) => {
+            h = mix(h, m.custom_mode.to_u64())
+            h = mix(h, m.mav_type.to_u64())
+            h = mix(h, m.autopilot.to_u64())
+            h = mix(h, m.base_mode.to_u64())
+            h = mix(h, m.system_status.to_u64())
+            h = mix(h, m.mavlink_version.to_u64())
+        },
+        .SysStatus(m) => {
+            h = mix(h, m.onboard_control_sensors_present.to_u64())
+            h = mix(h, m.onboard_control_sensors_enabled.to_u64())
+            h = mix(h, m.onboard_control_sensors_health.to_u64())
+            h = mix(h, m.load.to_u64())
+            h = mix(h, m.voltage_battery.to_u64())
+            h = mix_i16(h, m.current_battery)
+            h = mix(h, m.drop_rate_comm.to_u64())
+            h = mix(h, m.errors_comm.to_u64())
+            h = mix(h, m.errors_count1.to_u64())
+            h = mix(h, m.errors_count2.to_u64())
+            h = mix(h, m.errors_count3.to_u64())
+            h = mix(h, m.errors_count4.to_u64())
+            h = mix_i8(h, m.battery_remaining)
+            h = mix(h, m.onboard_control_sensors_present_extended.to_u64())
+            h = mix(h, m.onboard_control_sensors_enabled_extended.to_u64())
+            h = mix(h, m.onboard_control_sensors_health_extended.to_u64())
+        },
+        .SystemTime(m) => {
+            h = mix(h, m.time_unix_usec)
+            h = mix(h, m.time_boot_ms.to_u64())
+        },
+        .Ping(m) => {
+            h = mix(h, m.time_usec)
+            h = mix(h, m.seq.to_u64())
+            h = mix(h, m.target_system.to_u64())
+            h = mix(h, m.target_component.to_u64())
+        },
+        .ParamRequestRead(m) => {
+            h = mix_i16(h, m.param_index)
+            h = mix(h, m.target_system.to_u64())
+            h = mix(h, m.target_component.to_u64())
+            h = fold_bytes(h, m.param_id)
+        },
+        .ParamValue(m) => {
+            h = mix_f32(h, m.param_value)
+            h = mix(h, m.param_count.to_u64())
+            h = mix(h, m.param_index.to_u64())
+            h = fold_bytes(h, m.param_id)
+            h = mix(h, m.param_type.to_u64())
+        },
+        .GpsRawInt(m) => {
+            h = mix(h, m.time_usec)
+            h = mix_i32(h, m.lat)
+            h = mix_i32(h, m.lon)
+            h = mix_i32(h, m.alt)
+            h = mix(h, m.eph.to_u64())
+            h = mix(h, m.epv.to_u64())
+            h = mix(h, m.vel.to_u64())
+            h = mix(h, m.cog.to_u64())
+            h = mix(h, m.fix_type.to_u64())
+            h = mix(h, m.satellites_visible.to_u64())
+            h = mix_i32(h, m.alt_ellipsoid)
+            h = mix(h, m.h_acc.to_u64())
+            h = mix(h, m.v_acc.to_u64())
+            h = mix(h, m.vel_acc.to_u64())
+            h = mix(h, m.hdg_acc.to_u64())
+            h = mix(h, m.yaw.to_u64())
+        },
+        .RawImu(m) => {
+            h = mix(h, m.time_usec)
+            h = mix_i16(h, m.xacc)
+            h = mix_i16(h, m.yacc)
+            h = mix_i16(h, m.zacc)
+            h = mix_i16(h, m.xgyro)
+            h = mix_i16(h, m.ygyro)
+            h = mix_i16(h, m.zgyro)
+            h = mix_i16(h, m.xmag)
+            h = mix_i16(h, m.ymag)
+            h = mix_i16(h, m.zmag)
+            h = mix(h, m.id.to_u64())
+            h = mix_i16(h, m.temperature)
+        },
+        .Attitude(m) => {
+            h = mix(h, m.time_boot_ms.to_u64())
+            h = mix_f32(h, m.roll)
+            h = mix_f32(h, m.pitch)
+            h = mix_f32(h, m.yaw)
+            h = mix_f32(h, m.rollspeed)
+            h = mix_f32(h, m.pitchspeed)
+            h = mix_f32(h, m.yawspeed)
+        },
+        .LocalPositionNed(m) => {
+            h = mix(h, m.time_boot_ms.to_u64())
+            h = mix_f32(h, m.x)
+            h = mix_f32(h, m.y)
+            h = mix_f32(h, m.z)
+            h = mix_f32(h, m.vx)
+            h = mix_f32(h, m.vy)
+            h = mix_f32(h, m.vz)
+        },
+        .GlobalPositionInt(m) => {
+            h = mix(h, m.time_boot_ms.to_u64())
+            h = mix_i32(h, m.lat)
+            h = mix_i32(h, m.lon)
+            h = mix_i32(h, m.alt)
+            h = mix_i32(h, m.relative_alt)
+            h = mix_i16(h, m.vx)
+            h = mix_i16(h, m.vy)
+            h = mix_i16(h, m.vz)
+            h = mix(h, m.hdg.to_u64())
+        },
+        .ServoOutputRaw(m) => {
+            h = mix(h, m.time_usec.to_u64())
+            h = mix(h, m.servo1_raw.to_u64())
+            h = mix(h, m.servo2_raw.to_u64())
+            h = mix(h, m.servo3_raw.to_u64())
+            h = mix(h, m.servo4_raw.to_u64())
+            h = mix(h, m.servo5_raw.to_u64())
+            h = mix(h, m.servo6_raw.to_u64())
+            h = mix(h, m.servo7_raw.to_u64())
+            h = mix(h, m.servo8_raw.to_u64())
+            h = mix(h, m.port.to_u64())
+            h = mix(h, m.servo9_raw.to_u64())
+            h = mix(h, m.servo10_raw.to_u64())
+            h = mix(h, m.servo11_raw.to_u64())
+            h = mix(h, m.servo12_raw.to_u64())
+            h = mix(h, m.servo13_raw.to_u64())
+            h = mix(h, m.servo14_raw.to_u64())
+            h = mix(h, m.servo15_raw.to_u64())
+            h = mix(h, m.servo16_raw.to_u64())
+        },
+        .MissionItemInt(m) => {
+            h = mix_f32(h, m.param1)
+            h = mix_f32(h, m.param2)
+            h = mix_f32(h, m.param3)
+            h = mix_f32(h, m.param4)
+            h = mix_i32(h, m.x)
+            h = mix_i32(h, m.y)
+            h = mix_f32(h, m.z)
+            h = mix(h, m.seq.to_u64())
+            h = mix(h, m.command.to_u64())
+            h = mix(h, m.target_system.to_u64())
+            h = mix(h, m.target_component.to_u64())
+            h = mix(h, m.frame.to_u64())
+            h = mix(h, m.current.to_u64())
+            h = mix(h, m.autocontinue.to_u64())
+            h = mix(h, m.mission_type.to_u64())
+        },
+        .VfrHud(m) => {
+            h = mix_f32(h, m.airspeed)
+            h = mix_f32(h, m.groundspeed)
+            h = mix_f32(h, m.alt)
+            h = mix_f32(h, m.climb)
+            h = mix_i16(h, m.heading)
+            h = mix(h, m.throttle.to_u64())
+        },
+        .CommandLong(m) => {
+            h = mix_f32(h, m.param1)
+            h = mix_f32(h, m.param2)
+            h = mix_f32(h, m.param3)
+            h = mix_f32(h, m.param4)
+            h = mix_f32(h, m.param5)
+            h = mix_f32(h, m.param6)
+            h = mix_f32(h, m.param7)
+            h = mix(h, m.command.to_u64())
+            h = mix(h, m.target_system.to_u64())
+            h = mix(h, m.target_component.to_u64())
+            h = mix(h, m.confirmation.to_u64())
+        },
+        .CommandAck(m) => {
+            h = mix(h, m.command.to_u64())
+            h = mix(h, m.result.to_u64())
+            h = mix(h, m.progress.to_u64())
+            h = mix_i32(h, m.result_param2)
+            h = mix(h, m.target_system.to_u64())
+            h = mix(h, m.target_component.to_u64())
+        },
+        .HighresImu(m) => {
+            h = mix(h, m.time_usec)
+            h = mix_f32(h, m.xacc)
+            h = mix_f32(h, m.yacc)
+            h = mix_f32(h, m.zacc)
+            h = mix_f32(h, m.xgyro)
+            h = mix_f32(h, m.ygyro)
+            h = mix_f32(h, m.zgyro)
+            h = mix_f32(h, m.xmag)
+            h = mix_f32(h, m.ymag)
+            h = mix_f32(h, m.zmag)
+            h = mix_f32(h, m.abs_pressure)
+            h = mix_f32(h, m.diff_pressure)
+            h = mix_f32(h, m.pressure_alt)
+            h = mix_f32(h, m.temperature)
+            h = mix(h, m.fields_updated.to_u64())
+            h = mix(h, m.id.to_u64())
+        },
+        .BatteryStatus(m) => {
+            h = mix_i32(h, m.current_consumed)
+            h = mix_i32(h, m.energy_consumed)
+            h = mix_i16(h, m.temperature)
+            let i: u64 = 0u64
+            while i < 10u64 {
+                h = mix(h, m.voltages[i].to_u64())
+                i += 1u64
+            }
+            h = mix_i16(h, m.current_battery)
+            h = mix(h, m.id.to_u64())
+            h = mix(h, m.battery_function.to_u64())
+            h = mix(h, m.battery_type.to_u64())
+            h = mix_i8(h, m.battery_remaining)
+            h = mix_i32(h, m.time_remaining)
+            h = mix(h, m.charge_state.to_u64())
+            let j: u64 = 0u64
+            while j < 4u64 {
+                h = mix(h, m.voltages_ext[j].to_u64())
+                j += 1u64
+            }
+            h = mix(h, m.mode.to_u64())
+            h = mix(h, m.fault_bitmask.to_u64())
+        },
+        .StatusText(m) => {
+            h = mix(h, m.severity.to_u64())
+            h = fold_bytes(h, m.text)
+            h = mix(h, m.id.to_u64())
+            h = mix(h, m.chunk_seq.to_u64())
+        },
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn one_call_inner(data: [u8]) -> u64 fails { mavlink_wire.MavlinkError } {
+    let it: mavlink_wire.MavlinkFrameIter = mavlink_wire.MavlinkFrameIter.new(data)
+    let h: u64 = FNV_OFFSET
+    let frame_count: u64 = 0u64
+
+    loop {
+        let .Some(frame) = it.next_common()? else { break }
+        h = mix(h, frame.header.seq.to_u64())
+        h = mix(h, frame.header.system_id.to_u64())
+        h = mix(h, frame.header.component_id.to_u64())
+        h = mix(h, frame.header.message_id.to_u64())
+        let msg: mavlink_wire.CommonMessage = mavlink_wire.CommonMessage.decode_frame(frame)?
+        h = fold_common_message(h, msg)
+        frame_count += 1u64
+    }
+
+    if frame_count == 0u64 {
+        fail mavlink_wire.MavlinkError.Truncated { needed: 8u64, available: 0u64 }
+    }
+    h = mix(h, frame_count)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    one_call_inner(data) catch {
+        mavlink_wire.MavlinkError.Truncated { .. }
+        | mavlink_wire.MavlinkError.BadMagic { .. }
+        | mavlink_wire.MavlinkError.BadChecksum { .. }
+        | mavlink_wire.MavlinkError.UnsupportedIncompatFlags { .. }
+        | mavlink_wire.MavlinkError.BadSignature
+        | mavlink_wire.MavlinkError.BufferTooSmall { .. }
+        | mavlink_wire.MavlinkError.UnknownMessageId { .. }
+        | mavlink_wire.MavlinkError.InvalidVersionForMessage { .. }
+        | mavlink_wire.MavlinkError.PayloadTooLarge { .. }
+        | mavlink_wire.MavlinkError.InvalidKeyLength { .. } => REJECTED,
+    }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_mavlink" {
+    let sample: [u8; 256] = [0u8; 256]
+    let w: mavlink_wire.SliceMavlinkWriter = mavlink_wire.SliceMavlinkWriter.new()
+    let hb: mavlink_wire.Heartbeat = mavlink_wire.Heartbeat {
+        custom_mode: 5u32,
+        mav_type: mavlink_wire.MAV_TYPE_QUADROTOR,
+        autopilot: mavlink_wire.MAV_AUTOPILOT_PX4,
+        base_mode: 0x81u8,
+        system_status: mavlink_wire.MAV_STATE_ACTIVE,
+        mavlink_version: 3u8,
+    }
+    let att: mavlink_wire.Attitude = mavlink_wire.Attitude {
+        time_boot_ms: 12000u32,
+        roll: 0.1f32,
+        pitch: -0.05f32,
+        yaw: 1.25f32,
+        rollspeed: 0.01f32,
+        pitchspeed: -0.01f32,
+        yawspeed: 0.0f32,
+    }
+    let _ = w.write_common(mut sample, .V1, 0u8, 1u8, 1u8, .Heartbeat(hb))?
+    let _ = w.write_common(mut sample, .V2, 1u8, 1u8, 1u8, .Attitude(att))?
+    let n: u64 = w.written_len()
+
+    let cs: u64 = zero_alloc_one_call(sample[0u64..n])
+    assert cs != REJECTED
+    assert run_kernel(sample[0u64..n], 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call([0u8]) == REJECTED
+}

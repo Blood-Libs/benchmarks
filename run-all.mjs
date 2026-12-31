@@ -266,6 +266,16 @@ const ALL_SLUGS = [
   '248-oci-spec',
   '249-git-mailmap',
   '250-proguard-map',
+  '251-grok-patterns',
+  '252-devicetree-fdt',
+  '253-smbios-dmi',
+  '254-netrc-auth',
+  '255-mavlink-wire',
+  '256-logfmt-kv',
+  '257-deb822-dpkg',
+  '258-ublox-ubx',
+  '259-edid-display',
+  '260-someip-wire',
 ];
 
 const P = 0x100000001b3n;

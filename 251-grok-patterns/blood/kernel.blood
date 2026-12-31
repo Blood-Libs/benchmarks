@@ -1,0 +1,232 @@
+namespace bench_kernel;
+
+priv const FNV_PRIME: u64 = 0x0000_0100_0000_01b3u64
+priv const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+pub const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+priv fn fold_bytes(h0: u64, bytes: [u8]) -> u64 {
+    let h: u64 = h0
+    let n: u64 = bytes.len()
+    for i in 0u64..n {
+        h = (h ^ bytes[i].to_u64()) * FNV_PRIME
+    }
+    h
+}
+
+priv fn read_u16_le(data: [u8], mut off: u64) -> Option<u64> {
+    if off + 2u64 > data.len() {
+        return .None
+    }
+    let v: u64 = data[off].to_u64() | (data[off + 1u64].to_u64() << 8u64)
+    off += 2u64
+    .Some(v)
+}
+
+priv fn read_u32_le(data: [u8], mut off: u64) -> Option<u64> {
+    if off + 4u64 > data.len() {
+        return .None
+    }
+    let v: u64 = data[off].to_u64()
+        | (data[off + 1u64].to_u64() << 8u64)
+        | (data[off + 2u64].to_u64() << 16u64)
+        | (data[off + 3u64].to_u64() << 24u64)
+    off += 4u64
+    .Some(v)
+}
+
+priv fn read_str16(data: [u8], mut off: u64) -> Option<str> {
+    let .Some(slen) = read_u16_le(data, mut off) else {
+        return .None
+    }
+    if off + slen > data.len() {
+        return .None
+    }
+    let s: Option<str> = try {
+        .Some(std.text.from_utf8_slice(data[off..off + slen])?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    off += slen
+    s
+}
+
+priv struct CompiledRule {
+    priv pattern: grok_patterns.Pattern,
+    priv field_names: Vec<str>,
+    priv field_groups: Vec<u64>,
+}
+
+pub fn one_call(data: [u8]) -> u64 {
+    if data.len() < 12u64 {
+        return REJECTED
+    }
+    if data[0u64] != 'G' || data[1u64] != 'R' || data[2u64] != 'K' || data[3u64] != '1' {
+        return REJECTED
+    }
+    let off: u64 = 4u64
+    let .Some(num_defs) = read_u16_le(data, mut off) else { return REJECTED }
+    let .Some(num_rules) = read_u16_le(data, mut off) else { return REJECTED }
+    let .Some(num_lines) = read_u32_le(data, mut off) else { return REJECTED }
+    if num_rules == 0u64 || num_lines == 0u64 {
+        return REJECTED
+    }
+
+    let grok: grok_patterns.Grok = grok_patterns.Grok.empty()
+    for _ in 0u64..num_defs {
+        let .Some(name) = read_str16(data, mut off) else { return REJECTED }
+        let .Some(expr) = read_str16(data, mut off) else { return REJECTED }
+        grok.add_pattern(name, expr)
+    }
+
+    let rules: Vec<CompiledRule> = Vec.with_capacity<CompiledRule>(num_rules)
+    let scratches: Vec<grok_patterns.MatchScratch> = Vec.with_capacity<grok_patterns.MatchScratch>(num_rules)
+    for _ in 0u64..num_rules {
+        let .Some(pat_src) = read_str16(data, mut off) else { return REJECTED }
+        let .Some(nfields) = read_u16_le(data, mut off) else { return REJECTED }
+        let pat: grok_patterns.Pattern = try {
+            grok.compile(pat_src, true)?
+        } catch {
+            _ => return REJECTED,
+        }
+        let field_names: Vec<str> = Vec.with_capacity<str>(nfields)
+        let field_groups: Vec<u64> = Vec.with_capacity<u64>(nfields)
+        for _f in 0u64..nfields {
+            let .Some(fname) = read_str16(data, mut off) else { return REJECTED }
+            let gidx: u64 = pat.field_group(fname) ?? 0u64
+            field_names.push(move fname)
+            field_groups.push(gidx)
+        }
+        let sc: grok_patterns.MatchScratch = pat.scratch()
+        rules.push(CompiledRule {
+            pattern: move pat,
+            field_names: move field_names,
+            field_groups: move field_groups,
+        })
+        scratches.push(move sc)
+    }
+
+    let h: u64 = FNV_OFFSET
+    h = mix(h, num_defs)
+    h = mix(h, num_rules)
+    h = mix(h, num_lines)
+
+    let matched_lines: u64 = 0u64
+    let matched_fields: u64 = 0u64
+
+    for line_idx in 0u64..num_lines {
+        if off >= data.len() {
+            return REJECTED
+        }
+        let ridx: u64 = data[off].to_u64()
+        off += 1u64
+        if ridx >= num_rules {
+            return REJECTED
+        }
+        let .Some(line) = read_str16(data, mut off) else { return REJECTED }
+
+        h = mix(h, line_idx)
+        h = mix(h, ridx)
+
+        match rules[ridx].pattern.match_into(line, mut scratches[ridx]) {
+            .Some(cm) => {
+                matched_lines += 1u64
+                h = mix(h, 1u64)
+                let nf: u64 = rules[ridx].field_names.len()
+                for fi in 0u64..nf {
+                    let gidx: u64 = rules[ridx].field_groups[fi]
+                    if gidx > 0u64 {
+                        match cm.view(line, gidx) {
+                            .Some(val) => {
+                                matched_fields += 1u64
+                                let fb: [u8] = rules[ridx].field_names[fi]
+                                let vb: [u8] = val
+                                h = mix(h, 2u64)
+                                h = mix(h, fi)
+                                h = fold_bytes(h, fb)
+                                h = mix(h, fb.len())
+                                h = fold_bytes(h, vb)
+                                h = mix(h, vb.len())
+                            },
+                            .None => {
+                                h = mix(h, 3u64)
+                                h = mix(h, fi)
+                            },
+                        }
+                    } else {
+                        h = mix(h, 3u64)
+                        h = mix(h, fi)
+                    }
+                }
+            },
+            .None => {
+                h = mix(h, 0u64)
+            },
+        }
+    }
+
+    if off != data.len() {
+        return REJECTED
+    }
+
+    h = mix(h, matched_lines)
+    h = mix(h, matched_fields)
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let s: u64 = seed.to_u64()
+    let n: u64 = iters.to_u64()
+    for i in 0u64..n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+    }
+    h
+}
+
+priv fn push_str16_test(mut b: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    b.push_u16_le(raw.len().to_u16())
+    b.push_bytes(raw)
+}
+
+test "bench_kernel_smoke" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("GRK1")
+    b.push_u16_le(3u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(2u32)
+
+    push_str16_test(mut b, "WORD")
+    push_str16_test(mut b, "[A-Za-z]+")
+    push_str16_test(mut b, "INT")
+    push_str16_test(mut b, "[0-9]+")
+    push_str16_test(mut b, "LINE")
+    push_str16_test(mut b, "%{WORD:verb} %{INT:code:int}(?: %{WORD:tag})?")
+
+    push_str16_test(mut b, "^%{LINE}$")
+    b.push_u16_le(3u16)
+    push_str16_test(mut b, "verb")
+    push_str16_test(mut b, "code")
+    push_str16_test(mut b, "tag")
+
+    b.push_byte(0u8)
+    push_str16_test(mut b, "GET 200 ok")
+    b.push_byte(0u8)
+    push_str16_test(mut b, "INVALID_LINE")
+
+    let sample: [u8] = b.view_of()
+    let cs: u64 = one_call(sample)
+    assert cs != REJECTED
+    assert run_kernel(sample, 0u32, 1u32) == cs
+}

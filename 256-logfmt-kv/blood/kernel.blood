@@ -1,0 +1,53 @@
+namespace bench_kernel
+
+const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+const REJECTED: u64 = 0xdead_beef_dead_beefu64
+
+@overflow(wrap)
+pub fn one_call(data: [u8]) -> u64 {
+    if data.len() == 0u64 {
+        return REJECTED
+    }
+    let res: (u64, u64, u64) = logfmt_kv.fold_logfmt_stream_strict_counts(data, FNV_OFFSET) catch {
+        logfmt_kv.LogfmtError { .. } => return REJECTED,
+    }
+    let (h, line_count, _): (u64, u64, u64) = res
+    if line_count == 0u64 {
+        return REJECTED
+    }
+    if h == REJECTED { h ^ 1u64 } else { h }
+}
+
+@overflow(wrap)
+pub fn run_kernel(data: [u8], seed: u32, iters: u32) -> u64 {
+    let h: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = iters.to_u64()
+    let s: u64 = seed.to_u64()
+    while i < n {
+        let payload: u64 = one_call(data)
+        if payload == REJECTED {
+            return REJECTED
+        }
+        h = (h * FNV_PRIME) ^ (payload ^ s ^ i)
+        i += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_one_call(data: [u8]) -> u64 {
+    one_call(data)
+}
+
+test "bench_kernel_smoke_zero_alloc_logfmt" {
+    let sample: str = "ts=2026-12-31T12:00:00.000Z level=info svc=api-gateway method=POST path=\"/api/v2/items?a=1&b=2\" status=200 latency_ms=14.25 retryable cached msg=\"request \\\"completed\\\" with \\\\ok\\\\ status\" err=\"\"\nts=2026-12-31T12:00:03.100Z  level=debug  svc=edge-cdn  ƒ=2h3s  r=\"esc\t\"  compressed  err=\r\n"
+    let cs: u64 = zero_alloc_one_call(sample)
+    assert cs != REJECTED
+    assert run_kernel(sample, 0u32, 1u32) == cs
+    assert one_call([]) == REJECTED
+    assert one_call("\n\r\n") == REJECTED
+    let bad_utf8: [u8; 4] = [0x61u8, 0x3Du8, 0xFFu8, 0xFEu8]
+    assert one_call(bad_utf8) == REJECTED
+}
