@@ -1,0 +1,13 @@
+# Blood-Libs Benchmarks (Blood v0.0.26 vs Rust 1.101)
+
+> Reproducible native Linux x86_64 and freestanding wasm32-unknown-unknown benchmarks across 340 pure-Blood libraries.
+
+- Native LLVM tests: 12,050/12,050 passed (547.3s)
+- Native x86_64 wins: Blood 315/340 (2.52x geometric mean)
+- WASM32 freestanding (0 host imports): Blood 340/340 vs Rust 302/340
+- WASM32 speed wins (302 shared pairs): Blood 277/302 (2.41x geometric mean)
+- WASM32 Oz gzip size: Blood 279/302 smaller (-60% geometric mean)
+- Native ELF size: Blood 336/340 smaller (-57% geometric mean)
+- Peak RSS: Blood 330/340 lower (-27% geometric mean)
+- Source repo: https://github.com/Blood-Libs/benchmarks
+- Live page: https://blood-libs.github.io/benchmarks/
