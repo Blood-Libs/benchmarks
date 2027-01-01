@@ -14,6 +14,10 @@
   <a href="https://github.com/Blood-Libs">Blood-Libs Org</a>
 </p>
 
+<!-- blood-libs:sponsor-badge:start -->
+<p align="center"><a href="https://nerdofertas.com/"><img src="./assets/badges/sponsor-nerd-ofertas.svg" alt="sponsor: Nerd Ofertas"></a></p>
+<!-- blood-libs:sponsor-badge:end -->
+
 ---
 
 Reproducible, anti-cheat-verified **Native Linux x86_64** and **Freestanding `wasm32-unknown-unknown`** benchmark suite comparing all **340 benchmarked pure-Blood libraries** in [`Blood-Libs`](https://github.com/Blood-Libs) against their upstream Rust `1.101` crates.
@@ -853,6 +857,22 @@ Run the full native LLVM test ledger across all repositories:
 ```sh
 bash run-native-tests.sh
 ```
+
+<!-- blood-libs:sponsor:start -->
+## Sponsor
+
+<p align="center">
+  <a href="https://nerdofertas.com/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./assets/sponsor-card-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="./assets/sponsor-card-light.svg">
+      <img alt="Sponsor and Maintainer: Nerd Ofertas (nerdofertas.com)" src="./assets/sponsor-card-light.svg" width="100%">
+    </picture>
+  </a>
+</p>
+
+Benchmarks and infrastructure for Blood-Libs are sponsored by [Nerd Ofertas](https://nerdofertas.com/) ([about the maintainer](https://nerdofertas.com/sobre)).
+<!-- blood-libs:sponsor:end -->
 
 ## License
 
