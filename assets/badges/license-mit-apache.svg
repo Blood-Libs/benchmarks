@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="189" height="22" viewBox="0 0 189 22" role="img" aria-label="license: MIT / Apache-2.0">
+  <rect width="189" height="22" rx="4" fill="#24292f"/>
+  <path d="M64 0h121a4 4 0 0 1 4 4v14a4 4 0 0 1-4 4h-121z" fill="#3b434b"/>
+  <g font-family="'SFMono-Regular', ui-monospace, 'SF Mono', 'Liberation Mono', Menlo, Consolas, monospace" font-size="11" font-weight="600" text-anchor="middle">
+    <text x="32" y="15" fill="#f6f8fa">license</text>
+    <text x="126.5" y="15" fill="#ffffff">MIT / Apache-2.0</text>
+  </g>
+</svg>

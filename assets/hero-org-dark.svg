@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 290" width="1280" height="290">
+  <title>Blood-Libs</title>
+  <rect width="1280" height="290" rx="12" fill="#161315"/>
+  <rect x="0.5" y="0.5" width="1279" height="289" rx="11.5" fill="none" stroke="#2f282c"/>
+  <rect x="0" y="0" width="1280" height="4" rx="2" fill="#ff5c74"/>
+  <g transform="translate(44,58) scale(0.140625)">
+    <rect width="512" height="512" rx="96" fill="#141012"/>
+    <path d="M256 64 C256 64 388 214 388 308 C388 384 329 444 256 444 C183 444 124 384 124 308 C124 214 256 64 256 64 Z" fill="#dc1f3a"/>
+    <path d="M256 64 C256 64 388 214 388 308 C388 384 329 444 256 444 L256 64 Z" fill="#b8142d"/>
+    <g fill="none" stroke="#faf9f7" stroke-width="26" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M222 248 C198 248 196 264 196 286 C196 300 184 308 176 308 C184 308 196 316 196 330 C196 352 198 368 222 368"/>
+      <path d="M290 248 C314 248 316 264 316 286 C316 300 328 308 336 308 C328 308 316 316 316 330 C316 352 314 368 290 368"/>
+    </g>
+  </g>
+  <text x="136" y="102" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="48" font-weight="800" letter-spacing="-0.03em" fill="#f3efed">Blood-Libs</text>
+  <text x="44" y="166" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="19.5" font-weight="500" fill="#b8aeb2">Independent, capability-free, zero-unsafe</text>
+  <text x="44" y="192" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="19.5" font-weight="500" fill="#b8aeb2">libraries for the Blood language</text>
+  <line x1="44" y1="218" x2="620" y2="218" stroke="#2f282c" stroke-width="1"/>
+  <text x="44" y="246" font-family="'SFMono-Regular', ui-monospace, 'SF Mono', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12.5" fill="#968c90">Blood v0.0.26 · Catalog v0.33.0 · MIT / Apache-2.0</text>
+  <line x1="654" y1="44" x2="654" y2="246" stroke="#2f282c" stroke-width="1"/>
+  <g transform="translate(684,62)">
+        <line x1="0" y1="0" x2="260" y2="0" stroke="#f0425c" stroke-width="2"/>
+        <text x="0" y="24" font-family="'SFMono-Regular', ui-monospace, 'SF Mono', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12" font-weight="600" letter-spacing="0.06em" fill="#968c90">LIBRARIES</text>
+        <text x="0" y="60" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="36" font-weight="800" fill="#f3efed" style="font-variant-numeric: tabular-nums">347</text>
+        <text x="0" y="81" font-family="'SFMono-Regular', ui-monospace, 'SF Mono', 'Liberation Mono', Menlo, Consolas, monospace" font-size="13" fill="#b8aeb2">340 benchmarked</text>
+      </g>
+<g transform="translate(972,62)">
+        <line x1="0" y1="0" x2="260" y2="0" stroke="#f0425c" stroke-width="2"/>
+        <text x="0" y="24" font-family="'SFMono-Regular', ui-monospace, 'SF Mono', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12" font-weight="600" letter-spacing="0.06em" fill="#968c90">NATIVE TESTS</text>
+        <text x="0" y="60" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="36" font-weight="800" fill="#f3efed" style="font-variant-numeric: tabular-nums">12,050</text>
+        <text x="0" y="81" font-family="'SFMono-Regular', ui-monospace, 'SF Mono', 'Liberation Mono', Menlo, Consolas, monospace" font-size="13" fill="#b8aeb2">340/340 repos pass</text>
+      </g>
+<g transform="translate(684,164)">
+        <line x1="0" y1="0" x2="260" y2="0" stroke="#473d42" stroke-width="1"/>
+        <text x="0" y="24" font-family="'SFMono-Regular', ui-monospace, 'SF Mono', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12" font-weight="600" letter-spacing="0.06em" fill="#968c90">NATIVE SPEED</text>
+        <text x="0" y="60" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="36" font-weight="800" fill="#f3efed" style="font-variant-numeric: tabular-nums">2.52×</text>
+        <text x="0" y="81" font-family="'SFMono-Regular', ui-monospace, 'SF Mono', 'Liberation Mono', Menlo, Consolas, monospace" font-size="13" fill="#b8aeb2">Blood 315/340 vs Rust</text>
+      </g>
+<g transform="translate(972,164)">
+        <line x1="0" y1="0" x2="260" y2="0" stroke="#473d42" stroke-width="1"/>
+        <text x="0" y="24" font-family="'SFMono-Regular', ui-monospace, 'SF Mono', 'Liberation Mono', Menlo, Consolas, monospace" font-size="12" font-weight="600" letter-spacing="0.06em" fill="#968c90">WASM32 OZ GZ</text>
+        <text x="0" y="60" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Liberation Sans', Helvetica, Arial, sans-serif" font-size="36" font-weight="800" fill="#f3efed" style="font-variant-numeric: tabular-nums">-60.1%</text>
+        <text x="0" y="81" font-family="'SFMono-Regular', ui-monospace, 'SF Mono', 'Liberation Mono', Menlo, Consolas, monospace" font-size="13" fill="#b8aeb2">0 host imports</text>
+      </g>
+</svg>

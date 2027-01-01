@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>Blood-Libs Mark B: Layered Pure Drop</title>
+  <defs>
+    <clipPath id="dropClip">
+      <path d="M256 64 C256 64 394 216 394 312 C394 388 332 448 256 448 C180 448 118 388 118 312 C118 216 256 64 256 64 Z"/>
+    </clipPath>
+  </defs>
+  <rect width="512" height="512" rx="96" fill="#faf9f7"/>
+  <rect x="10" y="10" width="492" height="492" rx="86" fill="none" stroke="#ded8d3" stroke-width="6"/>
+  <g clip-path="url(#dropClip)">
+    <rect x="100" y="64" width="312" height="156" fill="#dc1f3a"/>
+    <rect x="100" y="242" width="312" height="84" fill="#b8142d"/>
+    <rect x="100" y="348" width="312" height="110" fill="#141012"/>
+  </g>
+</svg>
